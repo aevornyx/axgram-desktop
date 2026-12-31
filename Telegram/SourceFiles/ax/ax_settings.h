@@ -15,10 +15,9 @@
 #include <map>
 #include <unordered_set>
 
-
 namespace Main {
 class Session;
-}
+} // namespace Main
 
 enum class PeerIdDisplay {
 	Hidden = 0,
@@ -30,6 +29,7 @@ enum class ChannelBottomButton {
 	Hidden = 0,
 	MuteUnmute = 1,
 	DiscussWithFallback = 2,
+	AddToNews = 3,
 };
 
 enum class ContextMenuVisibility {
@@ -43,6 +43,7 @@ enum class TranslationProvider {
 	Google = 1,
 	Yandex = 2,
 	Native = 3,
+	Microsoft = 4,
 };
 
 enum class SendWithoutSoundOption {
@@ -61,6 +62,7 @@ NLOHMANN_JSON_SERIALIZE_ENUM(ChannelBottomButton, {
 	{ChannelBottomButton::Hidden, 0},
 	{ChannelBottomButton::MuteUnmute, 1},
 	{ChannelBottomButton::DiscussWithFallback, 2},
+	{ChannelBottomButton::AddToNews, 3},
 })
 
 NLOHMANN_JSON_SERIALIZE_ENUM(ContextMenuVisibility, {
@@ -74,6 +76,7 @@ NLOHMANN_JSON_SERIALIZE_ENUM(TranslationProvider, {
 	{TranslationProvider::Google, "google"},
 	{TranslationProvider::Yandex, "yandex"},
 	{TranslationProvider::Native, "native"},
+	{TranslationProvider::Microsoft, "microsoft"},
 })
 
 NLOHMANN_JSON_SERIALIZE_ENUM(SendWithoutSoundOption, {
@@ -176,6 +179,7 @@ private:
 	rpl::variable<bool> _sendOnlinePacketsLocked = false;
 	rpl::variable<bool> _sendUploadProgressLocked = false;
 	rpl::variable<bool> _sendOfflinePacketAfterOnlineLocked = false;
+
 };
 
 void to_json(nlohmann::json &j, const GhostModeAccountSettings &s);
@@ -205,7 +209,12 @@ public:
 	void setRevealSpoilers(bool val);
 
 	void setEmbeddedTheme(int type, uint32 accentColor = 0);
-	void setCloudTheme(uint64 accountId, uint64 id, uint64 accessHash, uint64 documentId, const QString &title);
+	void setCloudTheme(
+		uint64 accountId,
+		uint64 id,
+		uint64 accessHash,
+		uint64 documentId,
+		const QString &title);
 	void clearTheme();
 
 	friend void to_json(nlohmann::json &j, const MessageShotSettings &s);
@@ -213,6 +222,7 @@ public:
 
 private:
 	friend class AxSettings;
+
 	[[nodiscard]] bool isCloudThemeEmpty() const;
 	void clearCloudThemeData();
 
@@ -290,6 +300,7 @@ public:
 	[[nodiscard]] bool increaseWebviewWidth() const { return _increaseWebviewWidth.current(); }
 	[[nodiscard]] bool materialSwitches() const { return _materialSwitches.current(); }
 	[[nodiscard]] bool removeMessageTail() const { return _removeMessageTail.current(); }
+	[[nodiscard]] bool showForwardsCount() const { return _showForwardsCount.current(); }
 	[[nodiscard]] bool disableNotificationsDelay() const { return _disableNotificationsDelay.current(); }
 	[[nodiscard]] bool localPremium() const { return _localPremium.current(); }
 	[[nodiscard]] bool showChannelReactions() const { return _showChannelReactions.current(); }
@@ -327,6 +338,8 @@ public:
 	[[nodiscard]] bool showSavedMessagesInDrawer() const { return _showSavedMessagesInDrawer.current(); }
 	[[nodiscard]] bool showLReadToggleInDrawer() const { return _showLReadToggleInDrawer.current(); }
 	[[nodiscard]] bool showSReadToggleInDrawer() const { return _showSReadToggleInDrawer.current(); }
+	[[nodiscard]] bool showMoneyInDrawer() const { return _showMoneyInDrawer.current(); }
+	[[nodiscard]] bool showNewsInDrawer() const { return _showNewsInDrawer.current(); }
 	[[nodiscard]] bool showNightModeToggleInDrawer() const { return _showNightModeToggleInDrawer.current(); }
 	[[nodiscard]] bool showGhostToggleInDrawer() const { return _showGhostToggleInDrawer.current(); }
 	[[nodiscard]] bool showStreamerToggleInDrawer() const { return _showStreamerToggleInDrawer.current(); }
@@ -340,6 +353,7 @@ public:
 	[[nodiscard]] ChannelBottomButton channelBottomButton() const { return _channelBottomButton.current(); }
 	[[nodiscard]] bool quickAdminShortcuts() const { return _quickAdminShortcuts.current(); }
 	[[nodiscard]] bool disableGreetingSticker() const { return _disableGreetingSticker.current(); }
+	[[nodiscard]] bool autoRunWidgets() const { return _autoRunWidgets.current(); }
 	[[nodiscard]] PeerIdDisplay showPeerId() const { return _showPeerId.current(); }
 	[[nodiscard]] bool showMessageSeconds() const { return _showMessageSeconds.current(); }
 	[[nodiscard]] bool showMessageShot() const { return _showMessageShot.current(); }
@@ -352,6 +366,7 @@ public:
 	[[nodiscard]] bool adaptiveCoverColor() const { return _adaptiveCoverColor.current(); }
 	[[nodiscard]] bool improveLinkPreviews() const { return _improveLinkPreviews.current(); }
 	[[nodiscard]] bool crashReporting() const { return _crashReporting.current(); }
+	[[nodiscard]] bool reduceNetworkActivity() const { return _reduceNetworkActivity.current(); }
 	[[nodiscard]] int avatarCorners() const { return _avatarCorners.current(); }
 	[[nodiscard]] bool singleCornerRadius() const { return _singleCornerRadius.current(); }
 	[[nodiscard]] bool streamerMode() const { return _streamerMode.current(); }
@@ -379,6 +394,7 @@ public:
 	void setIncreaseWebviewWidth(bool val);
 	void setMaterialSwitches(bool val);
 	void setRemoveMessageTail(bool val);
+	void setShowForwardsCount(bool val);
 	void setDisableNotificationsDelay(bool val);
 	void setLocalPremium(bool val);
 	void setShowChannelReactions(bool val);
@@ -416,6 +432,8 @@ public:
 	void setShowSavedMessagesInDrawer(bool val);
 	void setShowLReadToggleInDrawer(bool val);
 	void setShowSReadToggleInDrawer(bool val);
+	void setShowMoneyInDrawer(bool val);
+	void setShowNewsInDrawer(bool val);
 	void setShowNightModeToggleInDrawer(bool val);
 	void setShowGhostToggleInDrawer(bool val);
 	void setShowStreamerToggleInDrawer(bool val);
@@ -429,6 +447,7 @@ public:
 	void setChannelBottomButton(ChannelBottomButton val);
 	void setQuickAdminShortcuts(bool val);
 	void setDisableGreetingSticker(bool val);
+	void setAutoRunWidgets(bool val);
 	void setShowPeerId(PeerIdDisplay val);
 	void setShowMessageSeconds(bool val);
 	void setShowMessageShot(bool val);
@@ -441,6 +460,7 @@ public:
 	void setAdaptiveCoverColor(bool val);
 	void setImproveLinkPreviews(bool val);
 	void setCrashReporting(bool val);
+	void setReduceNetworkActivity(bool val);
 	void setAvatarCorners(int val);
 	void setSingleCornerRadius(bool val);
 	void setStreamerMode(bool val);
@@ -491,6 +511,8 @@ public:
 	[[nodiscard]] rpl::producer<bool> materialSwitchesChanges() const { return _materialSwitches.changes(); }
 	[[nodiscard]] rpl::producer<bool> removeMessageTailValue() const { return _removeMessageTail.value(); }
 	[[nodiscard]] rpl::producer<bool> removeMessageTailChanges() const { return _removeMessageTail.changes(); }
+	[[nodiscard]] rpl::producer<bool> showForwardsCountValue() const { return _showForwardsCount.value(); }
+	[[nodiscard]] rpl::producer<bool> showForwardsCountChanges() const { return _showForwardsCount.changes(); }
 	[[nodiscard]] rpl::producer<bool> disableNotificationsDelayValue() const { return _disableNotificationsDelay.value(); }
 	[[nodiscard]] rpl::producer<bool> disableNotificationsDelayChanges() const { return _disableNotificationsDelay.changes(); }
 	[[nodiscard]] rpl::producer<bool> localPremiumValue() const { return _localPremium.value(); }
@@ -565,6 +587,10 @@ public:
 	[[nodiscard]] rpl::producer<bool> showLReadToggleInDrawerChanges() const { return _showLReadToggleInDrawer.changes(); }
 	[[nodiscard]] rpl::producer<bool> showSReadToggleInDrawerValue() const { return _showSReadToggleInDrawer.value(); }
 	[[nodiscard]] rpl::producer<bool> showSReadToggleInDrawerChanges() const { return _showSReadToggleInDrawer.changes(); }
+	[[nodiscard]] rpl::producer<bool> showMoneyInDrawerValue() const { return _showMoneyInDrawer.value(); }
+	[[nodiscard]] rpl::producer<bool> showMoneyInDrawerChanges() const { return _showMoneyInDrawer.changes(); }
+	[[nodiscard]] rpl::producer<bool> showNewsInDrawerValue() const { return _showNewsInDrawer.value(); }
+	[[nodiscard]] rpl::producer<bool> showNewsInDrawerChanges() const { return _showNewsInDrawer.changes(); }
 	[[nodiscard]] rpl::producer<bool> showNightModeToggleInDrawerValue() const { return _showNightModeToggleInDrawer.value(); }
 	[[nodiscard]] rpl::producer<bool> showNightModeToggleInDrawerChanges() const { return _showNightModeToggleInDrawer.changes(); }
 	[[nodiscard]] rpl::producer<bool> showGhostToggleInDrawerValue() const { return _showGhostToggleInDrawer.value(); }
@@ -590,6 +616,8 @@ public:
 	[[nodiscard]] rpl::producer<bool> quickAdminShortcutsChanges() const { return _quickAdminShortcuts.changes(); }
 	[[nodiscard]] rpl::producer<bool> disableGreetingStickerValue() const { return _disableGreetingSticker.value(); }
 	[[nodiscard]] rpl::producer<bool> disableGreetingStickerChanges() const { return _disableGreetingSticker.changes(); }
+	[[nodiscard]] rpl::producer<bool> autoRunWidgetsValue() const { return _autoRunWidgets.value(); }
+	[[nodiscard]] rpl::producer<bool> autoRunWidgetsChanges() const { return _autoRunWidgets.changes(); }
 	[[nodiscard]] rpl::producer<PeerIdDisplay> showPeerIdValue() const { return _showPeerId.value(); }
 	[[nodiscard]] rpl::producer<PeerIdDisplay> showPeerIdChanges() const { return _showPeerId.changes(); }
 	[[nodiscard]] rpl::producer<bool> showMessageSecondsValue() const { return _showMessageSeconds.value(); }
@@ -614,6 +642,8 @@ public:
 	[[nodiscard]] rpl::producer<bool> improveLinkPreviewsChanges() const { return _improveLinkPreviews.changes(); }
 	[[nodiscard]] rpl::producer<bool> crashReportingValue() const { return _crashReporting.value(); }
 	[[nodiscard]] rpl::producer<bool> crashReportingChanges() const { return _crashReporting.changes(); }
+	[[nodiscard]] rpl::producer<bool> reduceNetworkActivityValue() const { return _reduceNetworkActivity.value(); }
+	[[nodiscard]] rpl::producer<bool> reduceNetworkActivityChanges() const { return _reduceNetworkActivity.changes(); }
 	[[nodiscard]] rpl::producer<int> avatarCornersValue() const { return _avatarCorners.value(); }
 	[[nodiscard]] rpl::producer<int> avatarCornersChanges() const { return _avatarCorners.changes(); }
 	[[nodiscard]] rpl::producer<bool> singleCornerRadiusValue() const { return _singleCornerRadius.value(); }
@@ -652,6 +682,7 @@ private:
 	rpl::variable<bool> _increaseWebviewWidth = false;
 	rpl::variable<bool> _materialSwitches = true;
 	rpl::variable<bool> _removeMessageTail = false;
+	rpl::variable<bool> _showForwardsCount = false;
 	rpl::variable<bool> _disableNotificationsDelay = false;
 	rpl::variable<bool> _localPremium = false;
 	rpl::variable<bool> _showChannelReactions = true;
@@ -689,6 +720,8 @@ private:
 	rpl::variable<bool> _showSavedMessagesInDrawer = true;
 	rpl::variable<bool> _showLReadToggleInDrawer = false;
 	rpl::variable<bool> _showSReadToggleInDrawer = true;
+	rpl::variable<bool> _showMoneyInDrawer = true;
+	rpl::variable<bool> _showNewsInDrawer = true;
 	rpl::variable<bool> _showNightModeToggleInDrawer = true;
 	rpl::variable<bool> _showGhostToggleInDrawer = true;
 	rpl::variable<bool> _showStreamerToggleInDrawer = false;
@@ -703,6 +736,7 @@ private:
 	rpl::variable<ChannelBottomButton> _channelBottomButton = ChannelBottomButton::DiscussWithFallback;
 	rpl::variable<bool> _quickAdminShortcuts = true;
 	rpl::variable<bool> _disableGreetingSticker = false;
+	rpl::variable<bool> _autoRunWidgets = false;
 	rpl::variable<PeerIdDisplay> _showPeerId = PeerIdDisplay::BotApi;
 	rpl::variable<bool> _showMessageSeconds = false;
 	rpl::variable<bool> _showMessageShot = true;
@@ -715,6 +749,7 @@ private:
 	rpl::variable<bool> _adaptiveCoverColor = true;
 	rpl::variable<bool> _improveLinkPreviews = false;
 	rpl::variable<bool> _crashReporting = true;
+	rpl::variable<bool> _reduceNetworkActivity = false;
 	rpl::variable<int> _avatarCorners = 23;
 	rpl::variable<bool> _singleCornerRadius = false;
 	rpl::variable<bool> _streamerMode = false;
@@ -723,6 +758,7 @@ private:
 	std::map<uint64, std::unique_ptr<GhostModeAccountSettings>> _ghostAccounts;
 
 	MessageShotSettings _messageShotSettings;
+
 };
 
 void to_json(nlohmann::json &j, const AxSettings &s);

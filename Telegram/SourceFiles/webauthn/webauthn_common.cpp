@@ -7,21 +7,19 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "webauthn/webauthn_common.h"
 
-#if !defined Q_OS_WIN && !defined Q_OS_MAC
+#if !defined Q_OS_WIN && !defined Q_OS_MACOS
 #include "base/platform/linux/base_linux_library.h"
-#endif // !Q_OS_WIN && !Q_OS_MAC
+#endif // !Q_OS_WIN && !Q_OS_MACOS
 #include "base/weak_qptr.h"
 #include "core/application.h"
 #include "data/data_passkey_deserialize.h"
 #include "lang/lang_keys.h"
 #include "platform/platform_webauthn.h"
-#include "settings/cloud_password/settings_cloud_password_common.h"
 #include "ui/layers/generic_box.h"
 #include "ui/layers/show.h"
 #include "ui/widgets/fields/password_input.h"
 #include "ui/widgets/buttons.h"
 #include "ui/widgets/labels.h"
-#include "ui/wrap/vertical_layout.h"
 #include "webauthn/cable.h"
 #include "window/window_controller.h"
 
@@ -34,11 +32,11 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include <mutex>
 #include <vector>
 
-#if !defined Q_OS_WIN && !defined Q_OS_MAC
+#if !defined Q_OS_WIN && !defined Q_OS_MACOS
 extern "C" {
 void _libudev_so_tramp_resolve_all(void) __attribute__((weak));
 } // extern "C"
-#endif // !Q_OS_WIN && !Q_OS_MAC
+#endif // !Q_OS_WIN && !Q_OS_MACOS
 
 namespace Platform::WebAuthn {
 namespace {
@@ -46,13 +44,13 @@ namespace {
 constexpr auto kDefaultTimeout = 60000;
 
 [[nodiscard]] bool UdevLibraryAvailable() {
-#if !defined Q_OS_WIN && !defined Q_OS_MAC
+#if !defined Q_OS_WIN && !defined Q_OS_MACOS
 	static const auto available = !_libudev_so_tramp_resolve_all
 		|| base::Platform::LoadLibrary("libudev.so.1");
 	return available;
-#else // !Q_OS_WIN && !Q_OS_MAC
+#else // !Q_OS_WIN && !Q_OS_MACOS
 	return true;
-#endif // Q_OS_WIN || Q_OS_MAC
+#endif // Q_OS_WIN || Q_OS_MACOS
 }
 
 enum class Outcome {
@@ -170,17 +168,28 @@ void ShowMessage(const QString &text) {
 				? tr::lng_passkey_pin_invalid()
 				: tr::lng_passkey_pin_about()),
 			st::boxLabel));
-		const auto field = Settings::CloudPassword::AddPasswordField(
-			box->verticalLayout(),
-			tr::lng_passkey_pin_placeholder(),
-			QString());
+		const auto &fieldSt = st::defaultInputField;
+		const auto row = box->addRow(object_ptr<Ui::RpWidget>(box));
+		row->resize(row->width(), fieldSt.heightMin);
+		const auto field = Ui::CreateChild<Ui::PasswordInput>(
+			row,
+			fieldSt,
+			tr::lng_passkey_pin_placeholder());
+		row->sizeValue() | rpl::on_next([=](QSize size) {
+			field->resize(size.width(), field->height());
+		}, row->lifetime());
 		box->setFocusCallback([=] { field->setFocusFast(); });
-		box->addButton(tr::lng_passkey_confirm(), [=] {
+		const auto confirm = [=] {
 			const auto pin = field->getLastText();
-			if (!pin.isEmpty()) {
-				submit(pin);
+			if (pin.isEmpty()) {
+				field->setFocus();
+				field->showError();
+				return;
 			}
-		});
+			submit(pin);
+		};
+		QObject::connect(field, &Ui::MaskedInputField::submitted, confirm);
+		box->addButton(tr::lng_passkey_confirm(), confirm);
 		box->addButton(tr::lng_cancel(), [=] { box->closeBox(); });
 		box->boxClosing() | rpl::on_next([=] {
 			cancel();
@@ -284,10 +293,49 @@ void CloseBox(const std::shared_ptr<State> &state) {
 	return Outcome::Other;
 }
 
+struct LoginChoice {
+	QString label;
+	LoginResult result;
+};
+
+[[nodiscard]] std::vector<LoginChoice> ReadLoginChoices(
+		const fido_assert_t *assert,
+		const QByteArray &json) {
+	auto choices = std::vector<LoginChoice>();
+	const auto count = fido_assert_count(assert);
+	choices.reserve(count);
+	for (auto i = size_t(0); i != count; ++i) {
+		auto &choice = choices.emplace_back();
+		auto &result = choice.result;
+		result.clientDataJSON = json;
+		result.credentialId = QByteArray(
+			reinterpret_cast<const char*>(fido_assert_id_ptr(assert, i)),
+			fido_assert_id_len(assert, i));
+		result.authenticatorData = QByteArray(
+			reinterpret_cast<const char*>(
+				fido_assert_authdata_raw_ptr(assert, i)),
+			fido_assert_authdata_raw_len(assert, i));
+		result.signature = QByteArray(
+			reinterpret_cast<const char*>(fido_assert_sig_ptr(assert, i)),
+			fido_assert_sig_len(assert, i));
+		result.userHandle = QByteArray(
+			reinterpret_cast<const char*>(fido_assert_user_id_ptr(assert, i)),
+			fido_assert_user_id_len(assert, i));
+		const auto name = QString::fromUtf8(fido_assert_user_name(assert, i));
+		const auto display = QString::fromUtf8(
+			fido_assert_user_display_name(assert, i));
+		choice.label = name.isEmpty() ? display : name;
+		if (!display.isEmpty() && !name.isEmpty() && display != name) {
+			choice.label = display + u" ("_q + name + u")"_q;
+		}
+	}
+	return choices;
+}
+
 [[nodiscard]] Outcome RunLoginCeremony(
 		const LoginState &state,
 		const QString &pin,
-		LoginResult &out) {
+		std::vector<LoginChoice> &out) {
 	const auto paths = DevicePaths();
 	if (paths.empty()) {
 		return Outcome::NoDevice;
@@ -337,21 +385,9 @@ void CloseBox(const std::shared_ptr<State> &state) {
 		fido_dev_free(&dev);
 
 		if (code == FIDO_OK && fido_assert_count(assert) > 0) {
-			out.clientDataJSON = QByteArray::fromStdString(clientData);
-			out.credentialId = QByteArray(
-				reinterpret_cast<const char*>(fido_assert_id_ptr(assert, 0)),
-				fido_assert_id_len(assert, 0));
-			out.authenticatorData = QByteArray(
-				reinterpret_cast<const char*>(
-					fido_assert_authdata_raw_ptr(assert, 0)),
-				fido_assert_authdata_raw_len(assert, 0));
-			out.signature = QByteArray(
-				reinterpret_cast<const char*>(fido_assert_sig_ptr(assert, 0)),
-				fido_assert_sig_len(assert, 0));
-			out.userHandle = QByteArray(
-				reinterpret_cast<const char*>(
-					fido_assert_user_id_ptr(assert, 0)),
-				fido_assert_user_id_len(assert, 0));
+			out = ReadLoginChoices(
+				assert,
+				QByteArray::fromStdString(clientData));
 			fido_assert_free(&assert);
 			return Outcome::Success;
 		}
@@ -463,6 +499,54 @@ void FinishLogin(std::shared_ptr<LoginState> state, LoginResult result) {
 	state->done(result);
 }
 
+void ChooseLogin(
+		const std::shared_ptr<LoginState> &state,
+		const std::vector<LoginChoice> &choices) {
+	if (choices.size() == 1) {
+		FinishLogin(state, choices.front().result);
+		return;
+	}
+	CloseBox(state);
+	const auto cancel = [state] {
+		if (!state->finished) {
+			auto result = LoginResult();
+			result.error = Error::Cancelled;
+			FinishLogin(state, result);
+		}
+	};
+	const auto show = ActiveShow();
+	if (!show) {
+		cancel();
+		return;
+	}
+	state->box = show->show(Box([=](not_null<Ui::GenericBox*> box) {
+		box->setTitle(tr::lng_passkey_cable_login_title());
+		auto counts = QHash<QString, int>();
+		for (const auto &choice : choices) {
+			++counts[choice.label];
+		}
+		auto index = 0;
+		for (const auto &choice : choices) {
+			++index;
+			auto label = choice.label;
+			if (label.isEmpty() || counts.value(label) > 1) {
+				if (label.isEmpty()) {
+					label = tr::lng_settings_passkey_unknown(tr::now);
+				}
+				label += u" #"_q + QString::number(index);
+			}
+			const auto button = box->addRow(
+				object_ptr<Ui::SettingsButton>(box, rpl::single(label)),
+				style::margins());
+			button->setClickedCallback([state, result = choice.result] {
+				FinishLogin(state, result);
+			});
+		}
+		box->addButton(tr::lng_cancel(), [=] { box->closeBox(); });
+		box->boxClosing() | rpl::on_next(cancel, box->lifetime());
+	}));
+}
+
 void AttemptLogin(std::shared_ptr<LoginState> state, QString pin) {
 	CloseBox(state);
 	state->box = ShowTouchBox([state] {
@@ -477,9 +561,9 @@ void AttemptLogin(std::shared_ptr<LoginState> state, QString pin) {
 		});
 	});
 	crl::async([state, pin] {
-		auto result = LoginResult();
-		const auto outcome = RunLoginCeremony(*state, pin, result);
-		crl::on_main([state, outcome, result] {
+		auto choices = std::vector<LoginChoice>();
+		const auto outcome = RunLoginCeremony(*state, pin, choices);
+		crl::on_main([state, outcome, choices = std::move(choices)] {
 			if (state->finished) {
 				return;
 			} else if (state->ceremony->cancelled()) {
@@ -490,7 +574,7 @@ void AttemptLogin(std::shared_ptr<LoginState> state, QString pin) {
 			}
 			switch (outcome) {
 			case Outcome::Success:
-				FinishLogin(state, result);
+				ChooseLogin(state, choices);
 				return;
 			case Outcome::NeedPin:
 			case Outcome::PinInvalid:
@@ -655,6 +739,7 @@ void LoginViaLibfido2(
 }
 
 void RegisterViaCable(
+		not_null<QWidget*> parent,
 		const Data::Passkey::RegisterData &data,
 		Fn<void(RegisterResult)> callback) {
 	const auto clientDataJson = std::make_shared<std::string>(
@@ -673,9 +758,9 @@ void RegisterViaCable(
 	if (request.algorithms.empty()) {
 		request.algorithms.push_back(COSE_ES256);
 	}
-	Cable::Register(std::move(request), [=](Cable::RegisterResult cable) {
+	auto done = crl::guard(parent, [=](Cable::RegisterResult cable) {
 		if (cable.outcome == Cable::Outcome::SecurityKey) {
-			RegisterViaSecurityKey(data, callback);
+			RegisterViaSecurityKey(parent, data, callback);
 			return;
 		}
 		auto result = RegisterResult();
@@ -690,9 +775,11 @@ void RegisterViaCable(
 		}
 		callback(result);
 	});
+	Cable::Register(std::move(request), std::move(done));
 }
 
 void LoginViaCable(
+		not_null<QWidget*> parent,
 		const Data::Passkey::LoginData &data,
 		Fn<void(LoginResult)> callback) {
 	const auto clientDataJson = std::make_shared<std::string>(
@@ -704,9 +791,9 @@ void LoginViaCable(
 	for (const auto &cred : data.allowCredentials) {
 		request.allowCredentialIds.push_back(ToCableBytes(cred.id));
 	}
-	Cable::Login(std::move(request), [=](Cable::LoginResult cable) {
+	auto done = crl::guard(parent, [=](Cable::LoginResult cable) {
 		if (cable.outcome == Cable::Outcome::SecurityKey) {
-			LoginViaSecurityKey(data, callback);
+			LoginViaSecurityKey(parent, data, callback);
 			return;
 		}
 		auto result = LoginResult();
@@ -721,6 +808,45 @@ void LoginViaCable(
 		}
 		callback(result);
 	});
+	Cable::Login(std::move(request), std::move(done));
 }
+
+#ifndef Q_OS_WIN
+bool IsSupported() {
+	return true;
+}
+
+void RegisterKey(
+		not_null<QWidget*> parent,
+		const Data::Passkey::RegisterData &data,
+		Fn<void(RegisterResult result)> callback) {
+	RegisterViaCable(parent, data, std::move(callback));
+}
+
+void Login(
+		not_null<QWidget*> parent,
+		const Data::Passkey::LoginData &data,
+		Fn<void(LoginResult result)> callback) {
+	LoginViaCable(parent, data, std::move(callback));
+}
+
+bool SecurityKeyPresent() {
+	return Libfido2DevicePresent();
+}
+
+void RegisterViaSecurityKey(
+		not_null<QWidget*>,
+		const Data::Passkey::RegisterData &data,
+		Fn<void(RegisterResult)> callback) {
+	RegisterViaLibfido2(data, std::move(callback));
+}
+
+void LoginViaSecurityKey(
+		not_null<QWidget*>,
+		const Data::Passkey::LoginData &data,
+		Fn<void(LoginResult)> callback) {
+	LoginViaLibfido2(data, std::move(callback));
+}
+#endif // !Q_OS_WIN
 
 } // namespace Platform::WebAuthn

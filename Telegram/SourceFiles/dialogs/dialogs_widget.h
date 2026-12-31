@@ -8,14 +8,14 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #pragma once
 
 #include "api/api_peer_search.h"
+#include "api/api_single_message_search.h"
 #include "base/timer.h"
 #include "dialogs/dialogs_key.h"
-#include "window/section_widget.h"
+#include "mtproto/sender.h"
 #include "ui/controls/swipe_handler_data.h"
 #include "ui/effects/animations.h"
 #include "ui/userpic_view.h"
-#include "mtproto/sender.h"
-#include "api/api_single_message_search.h"
+#include "window/section_widget.h"
 
 class ChannelData;
 
@@ -81,6 +81,7 @@ namespace Dialogs {
 
 extern const char kOptionForumHideChatsList[];
 
+class BottomButton;
 struct RowDescriptor;
 class Row;
 class FakeRow;
@@ -111,16 +112,19 @@ public:
 	void setGeometryWithTopMoved(const QRect &newGeometry, int topDelta);
 
 	void updateDragInScroll(bool inScroll);
+	void setUndoToastHeight(int height);
 
 	void showForum(
 		not_null<Data::Forum*> forum,
 		const Window::SectionShow &params);
 	void setInnerFocus(bool unfocusSearch = false);
 	[[nodiscard]] bool searchHasFocus() const;
+	[[nodiscard]] bool searchOpened() const;
 
 	[[nodiscard]] Data::Forum *openedForum() const;
 
 	void jumpToTop(bool belowPinned = false);
+	void checkActivation();
 	void raiseWithTooltip();
 
 	[[nodiscard]] QPixmap grabNonNarrowScrollFrame();
@@ -167,6 +171,11 @@ protected:
 
 private:
 	void refreshSearchStyle();
+	[[nodiscard]] bool updateStoriesDrag(not_null<QDragMoveEvent*> e);
+	[[nodiscard]] bool addStoryDragAccepted(
+		not_null<QDropEvent*> e) const;
+	[[nodiscard]] bool updateAddStoryDrag(not_null<QDragMoveEvent*> e);
+	void addStoryDragLeft();
 	struct SearchProcessState {
 		base::flat_map<QString, MTPmessages_Messages> cache;
 		base::flat_map<mtpRequestId, QString> queries;
@@ -217,9 +226,17 @@ private:
 	void setupConnectingWidget();
 	void setupMainMenuToggle();
 	void setupMoreChatsBar();
+	void switchToChatsFilter(FilterId id);
+	[[nodiscard]] QPixmap grabForChatsFilterSlide();
+	void startChatsFilterSlide(
+		QPixmap wasCache,
+		QPixmap nowCache,
+		bool slideLeft,
+		crl::time duration);
 	void setupDownloadBar();
 	void setupShortcuts();
 	void setupStories();
+	void setupAddStory();
 	void setupSwipeBack();
 	void setupTopBarSuggestions();
 #ifdef _DEBUG
@@ -234,6 +251,7 @@ private:
 
 	// Child list may be unable to set specific search state.
 	bool applySearchState(SearchState state);
+	void trackSearchInChatDestroyed();
 
 	void showCalendar();
 	void showSearchFrom();
@@ -247,17 +265,18 @@ private:
 	[[nodiscard]] bool communityOverlaysShown() const;
 	void updateFrozenAccountBar();
 	void updateControlsVisibility(bool fast = false);
-	void updateLockUnlockVisibility(
-		anim::type animated = anim::type::instant);
+	[[nodiscard]] bool showingSuggestionsDuringWidthAnimation() const;
+	void updateTopBarActionsVisibility(anim::type animated);
 	void updateLoadMoreChatsVisibility();
-	void updateStoriesVisibility();
+	void updateStoriesVisibility(anim::type animated
+		= anim::type::normal);
 	void updateStoriesTitleShown();
 	void updateJumpToDateVisibility(bool fast = false);
 	void updateSearchFromVisibility(bool fast = false);
 	void updateControlsGeometry();
 	void refreshTopBars();
 	void showSearchInTopBar(anim::type animated);
-	void checkUpdateStatus();
+	void checkUpdateStatus(bool ready, std::optional<int> percent);
 	void openBotMainApp(not_null<UserData*> bot);
 	void changeOpenedSubsection(
 		FnMut<void()> change,
@@ -303,10 +322,11 @@ private:
 	void updateScrollUpVisibility();
 	void startScrollUpButtonAnimation(bool shown);
 	void updateScrollUpPosition();
-	void updateLockUnlockPosition();
+	void updateTopBarActionsPosition();
 	void updateSuggestions(anim::type animated);
 	void processSearchFocusChange();
 	void closeSuggestions();
+	[[nodiscard]] bool suggestionsCoverList() const;
 	[[nodiscard]] bool searchActive() const;
 
 	[[nodiscard]] bool redirectToSearchPossible() const;
@@ -316,8 +336,10 @@ private:
 	struct CancelSearchOptions {
 		bool forceFullCancel = false;
 		bool jumpBackToSearchedChat = false;
+		bool leaveSearch = false;
 	};
 	bool cancelSearch(CancelSearchOptions options);
+	void escape(CancelSearchOptions options);
 
 	MTP::Sender _api;
 
@@ -343,6 +365,7 @@ private:
 	object_ptr<Ui::FadeWrapScaled<Ui::IconButton>> _jumpToDate;
 	object_ptr<Ui::CrossButton> _cancelSearch;
 	object_ptr<Ui::FadeWrapScaled<Ui::IconButton>> _lockUnlock;
+	object_ptr<Ui::FadeWrapScaled<Ui::IconButton>> _addStory;
 
 	std::unique_ptr<Ui::MoreChatsBar> _moreChatsBar;
 
@@ -367,14 +390,14 @@ private:
 	rpl::event_stream<> _communityAddChatRefresh;
 	rpl::event_stream<bool> _searchStateForTopBarSuggestion;
 	rpl::event_stream<> _prepareTopBarSnapshot;
-	rpl::event_stream<bool> _openedFolderOrForumChanges;
+	rpl::variable<bool> _openedFolderOrForum;
+	rpl::variable<FilterId> _chatsFilterForTopBarSuggestion;
 
 	object_ptr<Ui::ElasticScroll> _scroll;
 	Ui::VerticalLayout *_innerList = nullptr;
 	InnerWidget *_inner = nullptr;
 	std::unique_ptr<Suggestions> _suggestions;
 	std::vector<std::unique_ptr<Suggestions>> _hidingSuggestions;
-	class BottomButton;
 	object_ptr<BottomButton> _updateTelegram = { nullptr };
 	object_ptr<BottomButton> _loadMoreChats = { nullptr };
 	std::unique_ptr<Ui::DownloadBar> _downloadBar;
@@ -388,6 +411,7 @@ private:
 	Ui::Animations::Simple _scrollToTopShown;
 	object_ptr<Ui::JumpDownButton> _scrollToTop;
 	bool _scrollToTopIsShown = false;
+	int _undoToastHeight = 0;
 	bool _forumSearchRequested = false;
 	HashOrCashtag _searchHashOrCashtag = {};
 	bool _searchWithPostsPreview = false;
@@ -398,6 +422,7 @@ private:
 	SearchState _searchState;
 	History *_searchInMigrated = nullptr;
 	rpl::lifetime _searchTagsLifetime;
+	rpl::lifetime _searchInChatLifetime;
 	QString _lastSearchText;
 	bool _searchSuggestionsLocked = false;
 	bool _searchHasFocus = false;
@@ -434,12 +459,15 @@ private:
 	bool _searchQueryFromArchive = true;
 
 	Ui::Controls::SwipeBackResult _swipeBackData;
+	bool _chatsFilterSwipeSwitch = false;
 	bool _swipeBackMirrored = false;
 	bool _swipeBackIconMirrored = false;
+	bool _swipeSearchTabs = false;
 
 	SearchProcessState _searchProcess;
 	SearchProcessState _migratedProcess;
 	SearchProcessState _postsProcess;
+	uint64 _searchGeneration = 0;
 	int _historiesRequest = 0; // Not real mtpRequestId.
 
 	Api::PeerSearch _peerSearch;
@@ -456,7 +484,9 @@ private:
 	std::unique_ptr<Ui::RpWidget> _childListShadow;
 	rpl::variable<float64> _childListShown;
 	rpl::variable<PeerId> _childListPeerId;
+	bool _childListPostponed = false;
 	std::unique_ptr<Ui::RpWidget> _hideChildListCanvas;
+	base::unique_qptr<Ui::RpWidget> _chatsFilterSlideCanvas;
 
 };
 

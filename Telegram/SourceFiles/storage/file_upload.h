@@ -42,6 +42,12 @@ struct UploadSecureProgress {
 	int64 size = 0;
 };
 
+struct UploadFileProgress {
+	FullMsgId fullId;
+	int64 offset = 0;
+	int64 size = 0;
+};
+
 struct UploadSecureDone {
 	FullMsgId fullId;
 	uint64 fileId = 0;
@@ -70,6 +76,9 @@ public:
 	[[nodiscard]] rpl::producer<UploadedMedia> documentReady() const {
 		return _documentReady.events();
 	}
+	[[nodiscard]] rpl::producer<UploadedMedia> secondaryFileReady() const {
+		return _secondaryFileReady.events();
+	}
 	[[nodiscard]] rpl::producer<UploadSecureDone> secureReady() const {
 		return _secureReady.events();
 	}
@@ -83,11 +92,18 @@ public:
 	-> rpl::producer<UploadSecureProgress> {
 		return _secureProgress.events();
 	}
+	[[nodiscard]] auto secondaryFileProgress() const
+	-> rpl::producer<UploadFileProgress> {
+		return _secondaryFileProgress.events();
+	}
 	[[nodiscard]] rpl::producer<FullMsgId> photoFailed() const {
 		return _photoFailed.events();
 	}
 	[[nodiscard]] rpl::producer<FullMsgId> documentFailed() const {
 		return _documentFailed.events();
+	}
+	[[nodiscard]] rpl::producer<FullMsgId> secondaryFileFailed() const {
+		return _secondaryFileFailed.events();
 	}
 	[[nodiscard]] rpl::producer<FullMsgId> secureFailed() const {
 		return _secureFailed.events();
@@ -110,20 +126,33 @@ private:
 		DcIndexFull,
 	};
 
+	struct PrepareQueue {
+		std::deque<FullMsgId> list;
+		bool running = false;
+	};
+
 	void maybeSend();
+	void startTranscode(FullMsgId itemId);
+	void maybeStartTranscode();
+	void maybeStartTranscode(PrepareQueue &queue);
+	void runTranscode(FullMsgId itemId);
+	void updatePrepareProgress(FullMsgId itemId, float64 progress);
+	void finishTranscode(
+		FullMsgId itemId,
+		QByteArray bytes,
+		const QString &path);
 	[[nodiscard]] bool canAddDcIndex() const;
 	[[nodiscard]] std::optional<uchar> chooseDcIndexForNextRequest(
 		const base::flat_set<uchar> &used);
 	[[nodiscard]] Entry *chooseEntryForNextRequest();
 	[[nodiscard]] SendResult sendPart(not_null<Entry*> entry, uchar dcIndex);
-	[[nodiscard]] auto sendPendingPart(not_null<Entry*> entry, uchar dcIndex)
-		-> SendResult;
 	[[nodiscard]] auto sendDocPart(not_null<Entry*> entry, uchar dcIndex)
 		-> SendResult;
 	[[nodiscard]] auto sendSlicedPart(not_null<Entry*> entry, uchar dcIndex)
 		-> SendResult;
 	[[nodiscard]] QByteArray readDocPart(not_null<Entry*> entry);
 	void removeDcIndex();
+	void retireDcIndex(int dcIndex);
 
 	template <typename Prepared>
 	void sendPreparedRequest(Prepared &&prepared, Request &&request);
@@ -131,6 +160,7 @@ private:
 	void maybeFinishFront();
 	void finishFront();
 
+	void classifyRequest(const Request &request);
 	void partLoaded(const MTPBool &result, mtpRequestId requestId);
 	void partFailed(const MTP::Error &error, mtpRequestId requestId);
 	Request finishRequest(mtpRequestId requestId);
@@ -159,15 +189,17 @@ private:
 	const not_null<ApiWrap*> _api;
 
 	std::vector<Entry> _queue;
+	PrepareQueue _transcodeQueue;
+	PrepareQueue _archiveQueue;
 
 	base::flat_map<mtpRequestId, Request> _requests;
 	std::vector<int> _sentPerDcIndex;
+	int _activeDcIndicesCount = 0;
 
 	// Fast requests since the latest dc index addition.
 	base::flat_set<uchar> _dcIndicesWithFastRequests;
 	crl::time _latestDcIndexAdded = 0;
 	crl::time _latestDcIndexRemoved = 0;
-	std::vector<Request> _pendingFromRemovedDcIndices;
 
 	base::flat_map<FullMsgId, FullMsgId> _videoIdToCoverId;
 	base::flat_map<FullMsgId, UploadedMedia> _videoWaitingCover;
@@ -177,12 +209,15 @@ private:
 
 	rpl::event_stream<UploadedMedia> _photoReady;
 	rpl::event_stream<UploadedMedia> _documentReady;
+	rpl::event_stream<UploadedMedia> _secondaryFileReady;
 	rpl::event_stream<UploadSecureDone> _secureReady;
 	rpl::event_stream<FullMsgId> _photoProgress;
 	rpl::event_stream<FullMsgId> _documentProgress;
+	rpl::event_stream<UploadFileProgress> _secondaryFileProgress;
 	rpl::event_stream<UploadSecureProgress> _secureProgress;
 	rpl::event_stream<FullMsgId> _photoFailed;
 	rpl::event_stream<FullMsgId> _documentFailed;
+	rpl::event_stream<FullMsgId> _secondaryFileFailed;
 	rpl::event_stream<FullMsgId> _secureFailed;
 	rpl::event_stream<FullMsgId> _nonPremiumDelays;
 

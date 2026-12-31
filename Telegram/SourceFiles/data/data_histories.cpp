@@ -8,8 +8,14 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "data/data_histories.h"
 
 #include "api/api_text_entities.h"
+#include "apiwrap.h"
+#include "base/random.h"
+#include "base/unixtime.h"
+#include "core/application.h"
 #include "data/business/data_shortcut_messages.h"
+#include "data/components/ephemeral_messages.h"
 #include "data/components/scheduled_messages.h"
+#include "data/components/welcome_messages.h"
 #include "data/notify/data_notify_settings.h"
 #include "data/data_channel.h"
 #include "data/data_chat.h"
@@ -21,16 +27,14 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "data/data_saved_sublist.h"
 #include "data/data_session.h"
 #include "data/data_user.h"
-#include "base/unixtime.h"
-#include "base/random.h"
-#include "main/main_session.h"
-#include "window/notifications_manager.h"
+#include "history/view/history_view_element.h"
 #include "history/history.h"
 #include "history/history_item.h"
+#include "history/history_item_components.h"
 #include "history/history_item_helpers.h"
-#include "history/view/history_view_element.h"
-#include "core/application.h"
-#include "apiwrap.h"
+#include "iv/iv_rich_page.h"
+#include "main/main_session.h"
+#include "window/notifications_manager.h"
 
 // AxGram includes
 #include "ax/ax_settings.h"
@@ -83,16 +87,27 @@ MTPInputReplyTo ReplyToForMTP(
 		const auto external = replyTo.messageId
 			&& (replyTo.messageId.peer != history->peer->id
 				|| replyingToTopicId != replyToTopicId);
-		const auto textNormalized = reverseLocalPremiumEmoji(replyTo.quote, history, true);
-		const auto quoteEntities = Api::EntitiesToMTP(
-			&history->session(),
-			textNormalized.entities,
-			Api::ConvertOption::SkipLocal);
+		const auto textNormalized = reverseLocalPremiumEmoji(
+			replyTo.quote,
+			history,
+			true);
+		const auto rich = replyTo.messageId
+			? replyTo.richQuote.get()
+			: nullptr;
+		const auto quoteEntities = rich
+			? MTPVector<MTPMessageEntity>()
+			: Api::EntitiesToMTP(
+				&history->session(),
+				textNormalized.entities,
+				Api::ConvertOption::SkipLocal);
 		using Flag = MTPDinputReplyToMessage::Flag;
 		return MTP_inputReplyToMessage(
 			MTP_flags((replyTo.topicRootId ? Flag::f_top_msg_id : Flag())
 				| (external ? Flag::f_reply_to_peer_id : Flag())
-				| (textNormalized.text.isEmpty()
+				| (rich
+					? (Flag::f_quote_rich
+						| (rich->offset ? Flag::f_quote_offset : Flag()))
+					: textNormalized.text.isEmpty()
 					? Flag()
 					: (Flag::f_quote_text | Flag::f_quote_offset))
 				| (replyToMonoforumPeerId
@@ -112,12 +127,13 @@ MTPInputReplyTo ReplyToForMTP(
 				: MTPInputPeer()),
 			MTP_string(textNormalized.text),
 			quoteEntities,
-			MTP_int(replyTo.quoteOffset),
+			MTP_int(rich ? rich->offset.value_or(0) : replyTo.quoteOffset),
 			(replyToMonoforumPeerId
 				? history->owner().peer(replyToMonoforumPeerId)->input()
 				: MTPInputPeer()),
 			MTP_int(replyTo.todoItemId),
-			MTP_bytes(replyTo.pollOption));
+			MTP_bytes(replyTo.pollOption),
+			(rich ? rich->fragments : MTPVector<MTPRichText>()));
 	} else if (history->peer->amMonoforumAdmin()
 		&& replyTo.monoforumPeerId) {
 		const auto replyToMonoforumPeer = replyTo.monoforumPeerId
@@ -212,6 +228,7 @@ void Histories::readInbox(not_null<History*> history) {
 }
 
 void Histories::readInboxTill(not_null<HistoryItem*> item) {
+	const auto shown = item;
 	const auto history = item->history();
 	if (!item->isRegular()) {
 		readClientSideMessage(item);
@@ -246,7 +263,7 @@ void Histories::readInboxTill(not_null<HistoryItem*> item) {
 			return;
 		}
 	}
-	readInboxTill(history, item->id);
+	readShownTill(shown, item->id, false);
 }
 
 void Histories::readInboxTill(not_null<History*> history, MsgId tillId) {
@@ -280,7 +297,7 @@ void Histories::readInboxTill(
 		}
 	});
 
-	Core::App().notifications().clearIncomingFromHistory(history);
+	Core::App().notifications().clearIncomingFromHistory(history, tillId);
 
 	const auto needsRequest = history->readInboxTillNeedsRequest(tillId);
 	if (!needsRequest && !force) {
@@ -351,8 +368,29 @@ void Histories::readInboxOnNewMessage(not_null<HistoryItem*> item) {
 	if (!item->isRegular()) {
 		readClientSideMessage(item);
 	} else {
-		readInboxTill(item->history(), item->id, true);
+		readShownTill(item, item->id, true);
 	}
+}
+
+void Histories::readShownTill(
+		not_null<HistoryItem*> shown,
+		MsgId tillId,
+		bool force) {
+	const auto history = shown->history();
+	const auto wasReadTill = history->inboxReadTillId();
+	readInboxTill(history, tillId, force);
+	const auto readTill = history->inboxReadTillId();
+	if (readTill > wasReadTill) {
+		_shownReads.fire({
+			.shown = shown,
+			.wasReadTill = wasReadTill,
+			.readTill = readTill,
+		});
+	}
+}
+
+rpl::producer<Histories::ShownRead> Histories::shownReads() const {
+	return _shownReads.events();
 }
 
 void Histories::readClientSideMessage(not_null<HistoryItem*> item) {
@@ -492,12 +530,17 @@ void Histories::dialogEntryApplied(not_null<History*> history) {
 	}
 }
 
+bool Histories::dialogEntryQueued(not_null<History*> history) const {
+	return _dialogRequestsPending.contains(history);
+}
+
 void Histories::applyPeerDialogs(const MTPmessages_PeerDialogs &dialogs) {
 	Expects(dialogs.type() == mtpc_messages_peerDialogs);
 
 	const auto &data = dialogs.c_messages_peerDialogs();
 	_owner->processUsers(data.vusers());
 	_owner->processChats(data.vchats());
+	ApplyResponseTopics(_owner, data.vtopics(), data.vmessages().v);
 	_owner->processMessages(data.vmessages(), NewMessageType::Last);
 	for (const auto &dialog : data.vdialogs().v) {
 		dialog.match([&](const MTPDdialog &data) {
@@ -524,6 +567,10 @@ void Histories::applyPeerDialogs(const MTPmessages_PeerDialogs &dialogs) {
 void Histories::changeDialogUnreadMark(
 		not_null<History*> history,
 		bool unread) {
+	if (unread && history->pendingReadTill()) {
+		history->setPendingReadTill(0);
+		return;
+	}
 	history->setUnreadMark(unread);
 
 	using Flag = MTPmessages_MarkDialogUnread::Flag;
@@ -598,8 +645,55 @@ void Histories::requestGroupAround(not_null<HistoryItem*> item) {
 			_chatListGroupRequests.erase(i);
 		}
 	}
+	const auto requestId = sendGroupAroundRequest(item, [=](
+			const MTPmessages_Messages *result) {
+		if (result) {
+			_owner->processExistingMessages(
+				history->peer->asChannel(),
+				*result);
+		}
+		_chatListGroupRequests.remove(key);
+		if (result) {
+			history->migrateToOrMe()->applyChatListGroup(
+				history->peer->id,
+				*result);
+		}
+	});
+	_chatListGroupRequests.emplace(
+		key,
+		ChatListGroupRequest{ .aroundId = id, .requestId = requestId });
+}
+
+void Histories::loadGroup(not_null<HistoryItem*> item, Fn<void()> done) {
+	const auto groupId = item->groupId().raw();
+	sendGroupAroundRequest(item, [=](const MTPmessages_Messages *result) {
+		if (result) {
+			result->match([](const MTPDmessages_messagesNotModified &) {
+			}, [&](const auto &data) {
+				_owner->processUsers(data.vusers());
+				_owner->processChats(data.vchats());
+				auto list = QVector<MTPMessage>();
+				for (const auto &message : data.vmessages().v) {
+					if (message.type() == mtpc_message
+						&& (message.c_message().vgrouped_id().value_or_empty()
+							== groupId)) {
+						list.push_back(message);
+					}
+				}
+				_owner->processMessages(list, NewMessageType::Existing);
+			});
+		}
+		done();
+	});
+}
+
+int Histories::sendGroupAroundRequest(
+		not_null<HistoryItem*> item,
+		Fn<void(const MTPmessages_Messages*)> done) {
+	const auto history = item->history();
+	const auto id = item->id;
 	constexpr auto kMaxAlbumCount = 10;
-	const auto requestId = sendRequest(history, RequestType::History, [=](
+	return sendRequest(history, RequestType::History, [=](
 			Fn<void()> finish) {
 		return session().api().request(MTPmessages_GetHistory(
 			history->peer->input(),
@@ -611,22 +705,13 @@ void Histories::requestGroupAround(not_null<HistoryItem*> item) {
 			MTP_int(0), // min_id
 			MTP_long(0) // hash
 		)).done([=](const MTPmessages_Messages &result) {
-			_owner->processExistingMessages(
-				history->peer->asChannel(),
-				result);
-			_chatListGroupRequests.remove(key);
-			history->migrateToOrMe()->applyChatListGroup(
-				history->peer->id,
-				result);
+			done(&result);
 			finish();
 		}).fail([=] {
-			_chatListGroupRequests.remove(key);
+			done(nullptr);
 			finish();
 		}).send();
 	});
-	_chatListGroupRequests.emplace(
-		key,
-		ChatListGroupRequest{ .aroundId = id, .requestId = requestId });
 }
 
 void Histories::sendPendingReadInbox(not_null<History*> history) {
@@ -700,7 +785,17 @@ void Histories::sendReadRequests() {
 	const auto &ghost = AxSettings::ghost(&_owner->session());
 	if (!ghost.sendReadMessages()) {
 		DEBUG_LOG(("[AxGram] Don't read messages"));
-		_states.clear();
+		_readRequestsTimer.cancel();
+		auto histories = std::vector<not_null<History*>>();
+		histories.reserve(_states.size());
+		for (auto &[history, state] : _states) {
+			state.willReadTill = 0;
+			state.willReadWhen = 0;
+			histories.push_back(history);
+		}
+		for (const auto history : histories) {
+			checkEmptyState(history);
+		}
 		return;
 	}
 
@@ -741,11 +836,8 @@ void Histories::sendReadRequest(not_null<History*> history, State &state) {
 		DEBUG_LOG(("Reading: sending request invoked with till %1."
 			).arg(tillId.bare));
 		const auto finished = [=] {
-			auto state = lookup(history);
-			if (state == nullptr) {
-				// don’t care + didn’t ask + cry about it + who asked + stay mad + get real + L + bleed + mald seethe cope harder + dilate + incorrect + hoes mad + pound sand + basic skill issue + typo + ratio + ur dad left + you fell off + no u + the audacity + triggered + repelled + ur a minor + k. + any askers + get a life + ok and? + cringe + copium + go outside + touch grass + kick rocks + quote tweet + think again + not based + not funny didn’t laugh + social credits -999, 999, 999, 999 + get good + reported + ad hominem + ok boomer + small pp + ur allergic to sunlight + GG! + get rekt + trolled + your loss + muted + banned + kicked + permaban + useless + i slept with ur mom + yo momma + yo momma so fat + redpilled + no bitches allowed + i said it better + tiktok fan + get a life + unsubscribed + plundered + go tell reddit + donowalled + simp + get sticked bug LOL + talk nonsense + trump supporter + your’re a full time discord mod + you’re* + grammar issue + nerd + get clapped + kys + lorem ipsum dolor sit amet + go outside + bleach + lol + gay + retard + autistic + reported + ask deez + ez clap + straight cash + idgaf + ratio again + stay mad + read FAQ + youre lost + you “re” + stay pressed + reverse double take back + pedophile + cancelled + done for + don't give a damn + get a job + sus + baka + sussy baka + get blocked + mad free + freer than air + furry + rip bozo + you're a (insert stereotype) + slight_smile + aired + cringe again + Super Idol的笑容 + mad cuz bad + my pronouns are xe, xem & xyr + irrelevant + deal with it + screencapped your bio + karen/kyle + jealous + you're deaf + balls + i'll be right back + go ahead whine about it + not straight + eat paper + you lose + count to three + your problem + no one cares + log off + don't care even more + sex offender + sex defender + get religion + not okay + glhf + NFT owner + you make bad memes + problematic + fall in line + dog water + you look like a wall + you don’t know 2 + 2 with yo head ass + you are going to my cringe compilation + you can’t count to five + try again + you failed kindergarten + rickrolled + no lifer + guten freunden schickt man einen deutschen panzer + you have a anime profile picture + an* + fatherless + motherless + sisterless + brotherless + orphan + you can't catch this ratio + catch some bitches + I don't care about your opinion + genshin player + you dress like garbage + 日本語がお上手ですね + get fucked + you can’t understand what the word intelligence means with your dumb ass + you have hair + queued + put some thought into what you're going to do with that + stfu + go to bed + yes, i'm taller than you + i think your joke is funny + i rejected your mother's advances + marooned + you can’t read + I win + final ratio
-				state = &_states[history];
-			}
+			const auto state = lookup(history);
+			Assert(state != nullptr);
 
 			if (state->sentReadTill == tillId) {
 				state->sentReadDone = true;
@@ -838,7 +930,7 @@ void Histories::deleteAllMessages(
 		MsgId deleteTillId,
 		bool justClear,
 		bool revoke) {
-	sendRequest(history, RequestType::Delete, [=](Fn<void()> finish) {
+	const auto remove = [=](Fn<void()> finish) {
 		const auto peer = history->peer;
 		const auto chat = peer->asChat();
 		const auto channel = peer->asChannel();
@@ -847,11 +939,12 @@ void Histories::deleteAllMessages(
 				channel->inputChannel()
 			)).done([=](const MTPUpdates &result) {
 				session().api().applyUpdates(result);
+				finish();
 			//}).fail([=](const MTP::Error &error) {
 			//	if (error.type() == u"CHANNEL_TOO_LARGE"_q) {
 			//		Ui::show(Box<Ui::InformBox>(tr::lng_cant_delete_channel(tr::now)));
 			//	}
-			}).send();
+			}).fail(finish).send();
 		} else if (channel) {
 			using Flag = MTPchannels_DeleteHistory::Flag;
 			return session().api().request(MTPchannels_DeleteHistory(
@@ -890,7 +983,7 @@ void Histories::deleteAllMessages(
 			return session().api().request(MTPmessages_DeleteHistory(
 				MTP_flags(flags),
 				peer->input(),
-				MTP_int(0),
+				MTP_int(deleteTillId),
 				MTPint(), // min_date
 				MTPint() // max_date
 			)).done([=](const MTPmessages_AffectedHistory &result) {
@@ -907,25 +1000,8 @@ void Histories::deleteAllMessages(
 				finish();
 			}).fail(finish).send();
 		}
-	});
-}
-
-void Histories::deleteMessagesByDates(
-		not_null<History*> history,
-		QDate firstDayToDelete,
-		QDate lastDayToDelete,
-		bool revoke) {
-	const auto firstSecondToDelete = base::unixtime::serialize(
-		{ firstDayToDelete, QTime(0, 0) }
-	);
-	const auto lastSecondToDelete = base::unixtime::serialize(
-		{ lastDayToDelete, QTime(23, 59, 59) }
-	);
-	deleteMessagesByDates(
-		history,
-		firstSecondToDelete - 1,
-		lastSecondToDelete + 1,
-		revoke);
+	};
+	sendRequest(history, RequestType::Delete, remove);
 }
 
 void Histories::deleteMessagesByDates(
@@ -993,11 +1069,23 @@ void Histories::deleteMessages(const MessageIdsList &ids, bool revoke) {
 					_owner->shortcutMessages().removeSending(item);
 				}
 				continue;
+			} else if (item->isWelcomeTemplate()) {
+				auto &welcome = _owner->session().welcomeMessages();
+				if (item->isSending() || item->hasFailed()) {
+					welcome.removeSending(item);
+				} else {
+					welcome.deleteTemplate(item);
+				}
+				continue;
+			} else if (item->isEphemeral()) {
+				_owner->session().ephemeralMessages().deleteMessage(item);
+				continue;
 			}
 			remove.push_back(item);
 			if (item->isDeleted()) {
 				AxMessages::removeDeletedMessage(item);
 			} else if (item->isRegular()) {
+				history->rememberDeletedMessage(itemId.msg);
 				idsByPeer[history].push_back(MTP_int(itemId.msg));
 			}
 		}
@@ -1124,6 +1212,48 @@ bool Histories::isCreatingTopic(
 	return forum && forum->creating(rootId);
 }
 
+PaidSend *Histories::collectingPaidSend(PeerId peerId) const {
+	return (_collectingPaidSend && _collectingPaidSend->peerId() == peerId)
+		? _collectingPaidSend
+		: nullptr;
+}
+
+void Histories::commitPendingPaidSend(PeerId peerId) {
+	if (const auto pending = _pendingPaidSends.take(peerId)) {
+		(*pending)->commit();
+	}
+}
+
+void Histories::collectPaidSend(
+		std::shared_ptr<PaidSend> batch,
+		Fn<void()> prepare) {
+	commitPendingPaidSend(batch->peerId());
+	const auto was = std::exchange(_collectingPaidSend, batch.get());
+	const auto guard = gsl::finally([&] { _collectingPaidSend = was; });
+	prepare();
+	if (!batch->empty()) {
+		_pendingPaidSends.emplace(batch->peerId(), batch);
+	}
+}
+
+void Histories::finishPaidSend(std::shared_ptr<PaidSend> batch, bool commit) {
+	const auto i = _pendingPaidSends.find(batch->peerId());
+	if (i == end(_pendingPaidSends) || i->second != batch) {
+		return;
+	}
+	_pendingPaidSends.erase(i);
+	if (commit) {
+		batch->commit();
+	} else {
+		batch->cancel();
+	}
+}
+
+bool Histories::inPaidSendBatch(FullMsgId id) const {
+	const auto i = _pendingPaidSends.find(id.peer);
+	return i != end(_pendingPaidSends) && i->second->groups(id);
+}
+
 int Histories::sendPreparedMessage(
 		not_null<History*> history,
 		FullReplyTo replyTo,
@@ -1131,6 +1261,18 @@ int Histories::sendPreparedMessage(
 		Fn<PreparedMessage(not_null<History*>, FullReplyTo)> message,
 		Fn<void(const MTPUpdates&, const MTP::Response&)> done,
 		Fn<void(const MTP::Error&, const MTP::Response&)> fail) {
+	if (const auto batch = collectingPaidSend(history->peer->id)) {
+		batch->postpone([=] {
+			sendPreparedMessage(
+				history,
+				replyTo,
+				randomId,
+				message,
+				done,
+				fail);
+		});
+		return 0;
+	}
 	markReadAfterAction(history);
 	if (isCreatingTopic(history, replyTo.topicRootId)) {
 		const auto id = ++_requestAutoincrement;
@@ -1144,7 +1286,7 @@ int Histories::sendPreparedMessage(
 		}
 		i->second.push_back({
 			.randomId = randomId,
-			.replyTo = replyTo.messageId,
+			.replyTo = std::move(replyTo),
 			.message = std::move(message),
 			.done = std::move(done),
 			.fail = std::move(fail),
@@ -1159,6 +1301,26 @@ int Histories::sendPreparedMessage(
 	};
 	realReplyTo.messageId = topicReplyToId(replyTo.messageId);
 	realReplyTo.topicRootId = topicReplyToId(replyTo.topicRootId);
+	if (IsClientMsgId(realReplyTo.topicRootId)) {
+		discardCreatingTopic(history, realReplyTo.topicRootId);
+		return 0;
+	}
+	const auto targetId = realReplyTo.messageId;
+	if (IsClientMsgId(targetId.msg) && targetId.peer == history->peer->id) {
+		const auto target = _owner->message(targetId);
+		if (target && target->isSending()) {
+			const auto id = ++_requestAutoincrement;
+			_delayedByReplyTarget[targetId].push_back({
+				.randomId = randomId,
+				.replyTo = std::move(replyTo),
+				.message = std::move(message),
+				.done = std::move(done),
+				.fail = std::move(fail),
+				.requestId = id,
+			});
+			return id;
+		}
+	}
 	return v::match(message(history, realReplyTo), [&](const auto &request) {
 		const auto type = RequestType::Send;
 		return sendRequest(history, type, [=](Fn<void()> finish) {
@@ -1201,12 +1363,11 @@ void Histories::checkTopicCreated(FullMsgId rootId, MsgId realRoot) {
 
 		for (auto &entry : scheduled) {
 			_creatingTopicRequests.erase(entry.requestId);
+			auto replyTo = std::move(entry.replyTo);
+			replyTo.topicRootId = realRoot;
 			sendPreparedMessage(
 				history,
-				FullReplyTo{
-					.messageId = entry.replyTo,
-					.topicRootId = realRoot,
-				},
+				std::move(replyTo),
 				entry.randomId,
 				std::move(entry.message),
 				std::move(entry.done),
@@ -1224,6 +1385,60 @@ void Histories::checkTopicCreated(FullMsgId rootId, MsgId realRoot) {
 			}
 		}
 	}
+}
+
+void Histories::checkReplyTargetSent(FullMsgId localId, MsgId realId) {
+	const auto i = _delayedByReplyTarget.find(localId);
+	if (i == end(_delayedByReplyTarget)) {
+		return;
+	}
+	auto delayed = base::take(i->second);
+	_delayedByReplyTarget.erase(i);
+
+	const auto history = _owner->history(localId.peer);
+	for (auto &entry : delayed) {
+		const auto itemId = _owner->messageIdByRandomId(entry.randomId);
+		const auto item = itemId ? _owner->message(itemId) : nullptr;
+		if (!realId || (itemId && !item)) {
+			_owner->unregisterMessageRandomId(entry.randomId);
+			if (item) {
+				item->destroy();
+			}
+			continue;
+		} else if (item) {
+			const auto reply = item->Get<HistoryMessageReply>();
+			item->setReplyFields(
+				realId,
+				item->topicRootId(),
+				reply && reply->topicPost());
+		}
+		entry.replyTo.messageId.msg = realId;
+		sendPreparedMessage(
+			history,
+			std::move(entry.replyTo),
+			entry.randomId,
+			std::move(entry.message),
+			std::move(entry.done),
+			std::move(entry.fail));
+	}
+}
+
+void Histories::discardCreatingTopic(
+		not_null<History*> history,
+		MsgId rootId) {
+	const auto i = _creatingTopics.find({ history->peer->id, rootId });
+	if (i != end(_creatingTopics)) {
+		const auto discarded = base::take(i->second);
+		_creatingTopics.erase(i);
+		for (const auto &entry : discarded) {
+			_creatingTopicRequests.remove(entry.requestId);
+		}
+	}
+	// WHY: discards run inside ~ChatWidget() or a history switch, where
+	// removing items would notify the topic's half-destroyed chat.
+	crl::on_main(&session(), [=] {
+		history->destroyMessagesByTopic(rootId);
+	});
 }
 
 FullMsgId Histories::convertTopicReplyToId(

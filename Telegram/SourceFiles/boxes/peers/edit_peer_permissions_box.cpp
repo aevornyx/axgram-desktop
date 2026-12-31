@@ -7,45 +7,46 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "boxes/peers/edit_peer_permissions_box.h"
 
-#include "lang/lang_keys.h"
-#include "history/admin_log/history_admin_log_filter.h"
-#include "core/ui_integration.h"
-#include "data/stickers/data_custom_emoji.h"
-#include "data/business/data_business_chatbots.h"
-#include "data/data_channel.h"
-#include "data/data_chat.h"
-#include "data/data_session.h"
-#include "ui/effects/toggle_arrow.h"
-#include "ui/wrap/slide_wrap.h"
-#include "ui/wrap/vertical_layout.h"
-#include "ui/layers/generic_box.h"
-#include "ui/painter.h"
-#include "ui/vertical_list.h"
-#include "ui/widgets/labels.h"
-#include "ui/widgets/checkbox.h"
-#include "ui/widgets/buttons.h"
-#include "ui/widgets/continuous_sliders.h"
-#include "ui/widgets/box_content_divider.h"
-#include "ui/text/text_utilities.h"
-#include "ui/toast/toast.h"
-#include "info/profile/info_profile_icon.h"
-#include "info/profile/info_profile_values.h"
+#include "apiwrap.h"
 #include "boxes/peers/edit_participants_box.h"
 #include "boxes/peers/edit_peer_info_box.h"
 #include "boxes/edit_privacy_box.h"
-#include "settings/settings_power_saving.h"
-#include "window/window_session_controller.h"
-#include "window/window_controller.h"
+#include "core/ui_integration.h"
+#include "data/business/data_business_chatbots.h"
+#include "data/stickers/data_custom_emoji.h"
+#include "data/data_channel.h"
+#include "data/data_chat.h"
+#include "data/data_session.h"
+#include "history/admin_log/history_admin_log_filter.h"
+#include "info/profile/info_profile_values.h"
+#include "lang/lang_keys.h"
 #include "main/main_session.h"
 #include "mtproto/mtproto_config.h" // megagroupSizeMax
-#include "apiwrap.h"
 #include "settings/settings_common.h"
+#include "settings/settings_power_saving.h"
+#include "ui/controls/slider_tick_labels.h"
+#include "ui/effects/toggle_arrow.h"
+#include "ui/layers/generic_box.h"
+#include "ui/text/text_utilities.h"
+#include "ui/toast/toast.h"
+#include "ui/widgets/box_content_divider.h"
+#include "ui/widgets/buttons.h"
+#include "ui/widgets/checkbox.h"
+#include "ui/widgets/continuous_sliders.h"
+#include "ui/widgets/labels.h"
+#include "ui/wrap/slide_wrap.h"
+#include "ui/wrap/vertical_layout.h"
+#include "ui/painter.h"
+#include "ui/vertical_list.h"
+#include "window/window_controller.h"
+#include "window/window_session_controller.h"
+
 #include "styles/style_background_preview_box.h"
-#include "styles/style_edit_peer_members.h"
-#include "styles/style_layers.h"
 #include "styles/style_boxes.h"
 #include "styles/style_chat.h"
+#include "styles/style_edit_peer_members.h"
 #include "styles/style_info.h"
+#include "styles/style_layers.h"
 #include "styles/style_menu_icons.h"
 #include "styles/style_settings.h"
 
@@ -137,6 +138,12 @@ constexpr auto kDefaultChargeStars = 10;
 	} else if (options.isGroup) {
 		auto first = std::vector<AdminRightLabel>{
 			{ Flag::ChangeInfo, tr::lng_rights_group_info(tr::now) },
+			{
+				Flag::ManageWelcomeMessages,
+				(options.isBot
+					? tr::lng_rights_group_send_welcome_messages
+					: tr::lng_rights_manage_welcome_messages)(tr::now),
+			},
 			{ Flag::DeleteMessages, tr::lng_rights_group_delete(tr::now) },
 			{ Flag::BanUsers, tr::lng_rights_group_ban(tr::now) },
 			{ Flag::InviteByLinkOrAdd, options.anyoneCanAddMembers
@@ -178,6 +185,12 @@ constexpr auto kDefaultChargeStars = 10;
 	}
 	auto first = std::vector<AdminRightLabel>{
 		{ Flag::ChangeInfo, tr::lng_rights_channel_info(tr::now) },
+		{
+			Flag::ManageWelcomeMessages,
+			(options.isBot
+				? tr::lng_rights_send_welcome_messages
+				: tr::lng_rights_manage_welcome_messages)(tr::now),
+		},
 	};
 	auto messages = std::vector<AdminRightLabel>{
 		{ Flag::PostMessages, tr::lng_rights_channel_post(tr::now) },
@@ -484,19 +497,19 @@ not_null<Ui::RpWidget*> AddInnerToggle(
 	const auto totalInnerChecks = state->innerChecks.size();
 	const auto label = Ui::CreateChild<Ui::FlatLabel>(
 		button,
-		rpl::combine(
-			std::move(buttonLabel),
-			state->anyChanges.events_starting_with(
-				rpl::empty_value()
-			) | rpl::map(countChecked)
-		) | rpl::map([=](const QString &t, int checked) {
-			auto count = tr::bold("  "
-				+ QString::number(checked)
+		std::move(buttonLabel),
+		st::rightsButtonNameLabel);
+	label->setAttribute(Qt::WA_TransparentForMouseEvents);
+	const auto counter = Ui::CreateChild<Ui::FlatLabel>(
+		button,
+		state->anyChanges.events_starting_with(
+			rpl::empty_value()
+		) | rpl::map(countChecked) | rpl::map([=](int checked) {
+			return tr::bold(QString::number(checked)
 				+ '/'
 				+ QString::number(totalInnerChecks));
-			return TextWithEntities::Simple(t).append(std::move(count));
 		}));
-	label->setAttribute(Qt::WA_TransparentForMouseEvents);
+	counter->setAttribute(Qt::WA_TransparentForMouseEvents);
 	const auto arrow = Ui::CreateChild<Ui::RpWidget>(button);
 	{
 		const auto &icon = st::permissionsExpandIcon;
@@ -525,19 +538,33 @@ not_null<Ui::RpWidget*> AddInnerToggle(
 		const auto labelRight = s.width() - toggleButton->width();
 
 		const auto arrowSkip = st::rightsButtonArrowSkip;
-		label->resizeToWidth(
-			labelRight - labelLeft - arrow->width() - arrowSkip);
+		const auto counterSkip = 2 * counter->st().style.font->bold()->spacew;
+		const auto available = labelRight
+			- labelLeft
+			- arrow->width()
+			- arrowSkip;
+		counter->resizeToNaturalWidth(available);
+		label->resizeToWidth(std::max(
+			std::min(
+				label->textMaxWidth(),
+				available - counterSkip - counter->width()),
+			0));
 		label->moveToLeft(
 			labelLeft,
 			(s.height() - label->height()) / 2);
+		const auto counterLeft = labelLeft + label->width() + counterSkip;
+		counter->moveToLeft(
+			counterLeft,
+			(s.height() - counter->height()) / 2);
 		arrow->moveToLeft(
 			std::min(
-				labelLeft + label->textMaxWidth() + arrowSkip,
+				counterLeft + counter->width() + arrowSkip,
 				labelRight - arrow->width()),
 			(s.height() - arrow->height()) / 2);
 	};
 	rpl::merge(
 		button->sizeValue() | rpl::to_empty,
+		label->naturalWidthValue() | rpl::to_empty,
 		state->anyChanges.events_starting_with(rpl::empty_value())
 	) | rpl::on_next([=] {
 		reposition();
@@ -639,6 +666,8 @@ template <typename Flags>
 		ApplyDependencies(state->checkViews, dependencies, view);
 	};
 
+	auto highlightWidget = QPointer<Ui::RpWidget>();
+	const auto highlightFlags = descriptor.highlightFlags;
 	const auto addCheckbox = [&](
 			not_null<Ui::VerticalLayout*> verticalLayout,
 			bool isInner,
@@ -656,16 +685,32 @@ template <typename Flags>
 
 		const auto checkView = [&]() -> not_null<Ui::AbstractCheckView*> {
 			if (isInner) {
+				using Check = Ui::CheckView;
+				using Round = Ui::RoundCheckView;
+				using View = Ui::AbstractCheckView;
+				auto check = std::unique_ptr<View>();
+				if (descriptor.roundNestedCheckboxes) {
+					check = std::make_unique<Round>(
+						st::defaultCheck,
+						toggled);
+				} else {
+					check = std::make_unique<Check>(
+						st::defaultCheck,
+						toggled);
+				}
 				const auto checkbox = verticalLayout->add(
 					object_ptr<Ui::Checkbox>(
 						verticalLayout,
 						entry.label,
-						toggled,
-						st::settingsCheckbox),
+						st::settingsCheckbox,
+						std::move(check)),
 					st.padding);
 				const auto button = Ui::CreateChild<Ui::RippleButton>(
 					verticalLayout.get(),
 					st::defaultRippleAnimation);
+				if (descriptor.expandHighlighted && highlightFlags == flags) {
+					highlightWidget = button;
+				}
 				button->stackUnder(checkbox);
 				rpl::combine(
 					verticalLayout->widthValue(),
@@ -688,6 +733,9 @@ template <typename Flags>
 					rpl::single(entry.label),
 					st,
 					{ entry.icon });
+				if (highlightFlags && highlightFlags == flags) {
+					highlightWidget = button.get();
+				}
 				const auto toggle = Ui::CreateChild<Ui::RpWidget>(
 					button.get());
 
@@ -753,8 +801,6 @@ template <typename Flags>
 
 		return checkView;
 	};
-	auto highlightWidget = QPointer<Ui::RpWidget>();
-	const auto highlightFlags = descriptor.highlightFlags;
 	for (const auto &nestedWithLabel : descriptor.labels) {
 		Assert(!nestedWithLabel.nested.empty());
 
@@ -776,7 +822,9 @@ template <typename Flags>
 		}
 		if (wrap) {
 			const auto raw = wrap.data();
-			raw->hide(anim::type::instant);
+			const auto expand = highlightWidget
+				&& highlightWidget->parentWidget() == verticalLayout;
+			raw->toggle(expand, anim::type::instant);
 			const auto toggle = AddInnerToggle(
 				container,
 				st,
@@ -785,14 +833,10 @@ template <typename Flags>
 				*nestedWithLabel.nestingLabel,
 				std::nullopt,
 				{ nestedWithLabel.nested.front().icon });
-			if (highlightFlags && (sectionFlags & highlightFlags)) {
+			if (!highlightWidget && (sectionFlags & highlightFlags)) {
 				highlightWidget = toggle;
 			}
-			container->add(std::move(wrap));
-			container->widthValue(
-			) | rpl::on_next([=](int w) {
-				raw->resizeToWidth(w);
-			}, raw->lifetime());
+			container->add(std::move(wrap), style::al_justify);
 		}
 	}
 
@@ -814,6 +858,7 @@ void AddSlowmodeLabels(
 	const auto labels = container->add(
 		object_ptr<Ui::FixedHeightWidget>(container, st::normalFont->height),
 		st::slowmodeLabelsMargin);
+	auto list = std::vector<not_null<Ui::LabelSimple*>>();
 	for (auto i = 0; i != kSlowmodeValues; ++i) {
 		const auto seconds = SlowmodeDelayByIndex(i);
 		const auto label = Ui::CreateChild<Ui::LabelSimple>(
@@ -826,16 +871,20 @@ void AddSlowmodeLabels(
 				: (seconds < 3600)
 				? tr::lng_minutes_tiny(tr::now, lt_count, seconds / 60)
 				: tr::lng_hours_tiny(tr::now, lt_count,seconds / 3600)));
-		rpl::combine(
-			labels->widthValue(),
-			label->widthValue()
-		) | rpl::on_next([=](int outer, int inner) {
-			const auto skip = st::localStorageLimitMargin;
-			const auto size = st::localStorageLimitSlider.seekSize;
-			const auto available = outer
-				- skip.left()
-				- skip.right()
-				- size.width();
+		list.push_back(label);
+	}
+	labels->widthValue(
+	) | rpl::on_next([=](int outer) {
+		const auto skip = st::localStorageLimitMargin;
+		const auto size = st::localStorageLimitSlider.seekSize;
+		const auto available = outer
+			- skip.left()
+			- skip.right()
+			- size.width();
+		auto centers = std::vector<int>();
+		auto widths = std::vector<int>();
+		for (auto i = 0; i != kSlowmodeValues; ++i) {
+			const auto inner = list[i]->width();
 			const auto shift = (i == 0)
 				? -(size.width() / 2)
 				: (i + 1 == kSlowmodeValues)
@@ -845,9 +894,18 @@ void AddSlowmodeLabels(
 				+ (size.width() / 2)
 				+ (i * available) / (kSlowmodeValues - 1)
 				+ shift;
-			label->moveToLeft(left, 0, outer);
-		}, label->lifetime());
-	}
+			centers.push_back(left + inner / 2);
+			widths.push_back(inner);
+		}
+		const auto lefts = Ui::LayoutSliderTickLabels(
+			centers,
+			widths,
+			outer,
+			3 * st::slowmodeLabel.font->spacew);
+		for (auto i = 0; i != kSlowmodeValues; ++i) {
+			list[i]->moveToLeft(lefts[i], 0, outer);
+		}
+	}, labels->lifetime());
 }
 
 rpl::producer<int> AddSlowmodeSlider(
@@ -1514,11 +1572,13 @@ EditFlagsControl<PowerSaving::Flags> CreateEditPowerSaving(
 		QWidget *parent,
 		PowerSaving::Flags flags,
 		rpl::producer<QString> forceDisabledMessage,
-		PowerSaving::Flags highlightFlags) {
+		PowerSaving::Flags highlightFlags,
+		bool expandHighlighted) {
 	auto widget = object_ptr<Ui::VerticalLayout>(parent);
 	auto descriptor = Settings::PowerSavingLabels();
 	descriptor.forceDisabledMessage = std::move(forceDisabledMessage);
 	descriptor.highlightFlags = highlightFlags;
+	descriptor.expandHighlighted = expandHighlighted;
 	auto result = CreateEditFlags(
 		widget.data(),
 		flags,

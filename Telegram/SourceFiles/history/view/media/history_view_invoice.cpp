@@ -7,19 +7,22 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "history/view/media/history_view_invoice.h"
 
-#include "lang/lang_keys.h"
-#include "history/view/history_view_element.h"
-#include "history/view/history_view_cursor_state.h"
-#include "history/view/media/history_view_photo.h"
+#include "data/data_media_types.h"
 #include "history/view/media/history_view_media_common.h"
-#include "ui/item_text_options.h"
+#include "history/view/media/history_view_photo.h"
+#include "history/view/history_view_cursor_state.h"
+#include "history/view/history_view_element.h"
+#include "lang/lang_keys.h"
 #include "ui/chat/chat_style.h"
 #include "ui/text/format_values.h"
 #include "ui/cached_round_corners.h"
-#include "ui/painter.h"
+#include "ui/item_text_options.h"
 #include "ui/power_saving.h"
-#include "data/data_media_types.h"
+#include "ui/rect.h"
+
 #include "styles/style_chat.h"
+
+#include <QtGui/QPainter>
 
 namespace {
 
@@ -34,8 +37,8 @@ TextSelection ClampSelection(TextSelection selection, uint16 length) {
 	return (selection == FullSelection)
 		? selection
 		: TextSelection{
-			qMin(selection.from, length),
-			qMin(selection.to, length),
+			std::min(selection.from, length),
+			std::min(selection.to, length),
 		};
 }
 
@@ -85,7 +88,7 @@ void Invoice::fillFromData(not_null<Data::Invoice*> invoice) {
 			EntityType::Bold,
 			0,
 			int(statusText.text.size()) });
-		statusText.text += ' ' + labelText().toUpper();
+		statusText.text += ' ' + Ui::Text::Upper(labelText());
 		_status.setMarkedText(
 			st::defaultTextStyle,
 			statusText,
@@ -115,7 +118,7 @@ void Invoice::assignBottomInfoSkipBlock() {
 	_title.removeSkipBlock();
 	_description.removeSkipBlock();
 	_status.removeSkipBlock();
-	if (_attach) {
+	if (_attach || !isBubbleBottom()) {
 		return;
 	}
 	const auto width = _parent->skipBlockWidth();
@@ -142,7 +145,7 @@ QSize Invoice::countOptimalSize() {
 	// enable any count of lines in game description / message
 	auto descMaxLines = 4096;
 	auto descriptionMinHeight = _descriptionTextLength
-		? qMin(_description.minHeight(), descMaxLines * lineHeight)
+		? std::min(_description.minHeight(), descMaxLines * lineHeight)
 		: 0;
 
 	if (_titleTextLength) {
@@ -168,7 +171,9 @@ QSize Invoice::countOptimalSize() {
 	} else if (_statusVisible) {
 		accumulate_max(maxWidth, _status.maxWidth());
 		minHeight += st::mediaInBubbleSkip + _status.minHeight();
-	} else if (!_titleTextLength && !_descriptionTextLength) {
+	} else if (!_titleTextLength
+		&& !_descriptionTextLength
+		&& isBubbleBottom()) {
 		minHeight += _parent->skipBlockHeight();
 	}
 	auto padding = inBubblePadding();
@@ -179,7 +184,8 @@ QSize Invoice::countOptimalSize() {
 
 QSize Invoice::countCurrentSize(int newWidth) {
 	accumulate_min(newWidth, maxWidth());
-	auto innerWidth = newWidth - st::msgPadding.left() - st::msgPadding.right();
+	const auto padding = inBubblePadding();
+	auto innerWidth = newWidth - rect::m::sum::h(padding);
 
 	auto lineHeight = UnitedLineHeight();
 
@@ -215,10 +221,11 @@ QSize Invoice::countCurrentSize(int newWidth) {
 		}
 	} else if (_statusVisible) {
 		newHeight += st::mediaInBubbleSkip + _status.countHeight(innerWidth);
-	} else if (!_titleTextLength && !_descriptionTextLength) {
+	} else if (!_titleTextLength
+		&& !_descriptionTextLength
+		&& isBubbleBottom()) {
 		newHeight += _parent->skipBlockHeight();
 	}
-	auto padding = inBubblePadding();
 	newHeight += padding.top() + padding.bottom();
 
 	return { newWidth, newHeight };
@@ -240,8 +247,8 @@ void Invoice::refreshParentId(not_null<HistoryItem*> realParent) {
 	}
 }
 
-void Invoice::draw(Painter &p, const PaintContext &context) const {
-	if (width() < st::msgPadding.left() + st::msgPadding.right() + 1) return;
+void Invoice::draw(QPainter &p, const PaintContext &context) const {
+	if (tooNarrowToPaint()) return;
 	auto paintw = width();
 
 	const auto st = context.st;
@@ -258,20 +265,30 @@ void Invoice::draw(Painter &p, const PaintContext &context) const {
 	auto lineHeight = UnitedLineHeight();
 	if (_titleHeight) {
 		p.setPen(semibold);
-		p.setTextPalette(stm->semiboldPalette);
 
 		auto endskip = 0;
 		if (_title.hasSkipBlock()) {
 			endskip = _parent->skipBlockWidth();
 		}
-		_title.drawLeftElided(p, padding.left(), tshift, paintw, width(), _titleHeight / lineHeight, style::al_left, 0, -1, endskip, false, context.selection);
+		_title.draw(
+			p,
+			{
+				.position = style::rtlpoint(
+					padding.left(),
+					tshift,
+					width() - paintw),
+				.availableWidth = paintw,
+				.palette = &stm->semiboldPalette,
+				.paused = context.paused,
+				.selection = context.selection,
+				.elisionLines = _titleHeight / lineHeight,
+				.elisionRemoveFromEnd = endskip,
+			});
 		tshift += _titleHeight;
-
-		p.setTextPalette(stm->textPalette);
 	}
 	if (_descriptionHeight) {
 		p.setPen(stm->historyTextFg);
-		_parent->prepareCustomEmojiPaint(p, context, _description);
+		_parent->prepareCustomEmojiPaint(_description);
 		_description.draw(p, {
 			.position = { padding.left(), tshift },
 			.outerWidth = width(),
@@ -313,20 +330,41 @@ void Invoice::draw(Painter &p, const PaintContext &context) const {
 
 			p.setFont(st::msgDateFont);
 			p.setPen(st->msgDateImgFg());
-			_status.drawLeftElided(p, statusX + st::msgDateImgPadding.x(), statusY + st::msgDateImgPadding.y(), available, pixwidth);
+			_status.draw(
+				p,
+				{
+					.position = style::rtlpoint(
+						statusX + st::msgDateImgPadding.x(),
+						statusY + st::msgDateImgPadding.y(),
+						pixwidth - available),
+					.availableWidth = available,
+					.palette = context.textPalette,
+					.paused = context.paused,
+					.elisionLines = 1,
+				});
 		}
 
 		p.translate(-attachLeft, -attachTop);
 	} else if (_statusVisible) {
 		p.setPen(stm->historyTextFg);
-		_status.drawLeft(p, padding.left(), tshift + st::mediaInBubbleSkip, paintw, width());
+		_status.draw(
+			p,
+			{
+				.position = style::rtlpoint(
+					padding.left(),
+					tshift + st::mediaInBubbleSkip,
+					width() - paintw),
+				.availableWidth = paintw,
+				.palette = context.textPalette,
+				.paused = context.paused,
+			});
 	}
 }
 
 TextState Invoice::textState(QPoint point, StateRequest request) const {
 	auto result = TextState(_parent);
 
-	if (width() < st::msgPadding.left() + st::msgPadding.right() + 1) {
+	if (tooNarrowToPaint()) {
 		return result;
 	}
 	auto paintw = width();
@@ -351,7 +389,7 @@ TextState Invoice::textState(QPoint point, StateRequest request) const {
 				paintw,
 				width(),
 				titleRequest));
-			result.symbol = qMin(result.symbol, _titleTextLength);
+			result.symbol = std::min(result.symbol, _titleTextLength);
 		} else if (point.y() >= tshift + _titleHeight) {
 			symbolAdd += _titleTextLength;
 		}
@@ -364,7 +402,7 @@ TextState Invoice::textState(QPoint point, StateRequest request) const {
 				paintw,
 				width(),
 				request.forText()));
-			result.symbol = qMin(result.symbol, _descriptionTextLength);
+			result.symbol = std::min(result.symbol, _descriptionTextLength);
 		} else if (point.y() >= tshift + _descriptionHeight) {
 			symbolAdd += _descriptionTextLength;
 		}
@@ -451,6 +489,9 @@ TextForMimeData Invoice::selectedText(TextSelection selection) const {
 }
 
 QMargins Invoice::inBubblePadding() const {
+	if (_parent->bubbleless()) {
+		return _parent->bubblePadding();
+	}
 	auto lshift = st::msgPadding.left();
 	auto rshift = st::msgPadding.right();
 	auto bshift = isBubbleBottom() ? st::msgPadding.top() : st::mediaInBubbleSkip;

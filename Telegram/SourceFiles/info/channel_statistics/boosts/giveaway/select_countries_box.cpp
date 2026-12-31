@@ -9,16 +9,17 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 
 #include "countries/countries_instance.h"
 #include "lang/lang_keys.h"
-#include "ui/emoji_config.h"
 #include "ui/layers/generic_box.h"
-#include "ui/painter.h"
-#include "ui/rect.h"
-#include "ui/vertical_list.h"
 #include "ui/widgets/buttons.h"
 #include "ui/widgets/checkbox.h"
 #include "ui/widgets/labels.h"
 #include "ui/widgets/multi_select.h"
 #include "ui/wrap/slide_wrap.h"
+#include "ui/emoji_config.h"
+#include "ui/painter.h"
+#include "ui/rect.h"
+#include "ui/vertical_list.h"
+
 #include "styles/style_boxes.h"
 #include "styles/style_giveaway.h"
 
@@ -34,7 +35,7 @@ namespace {
 	roundPaintCache.fill(Qt::transparent);
 	{
 		const auto size = st.height;
-		auto p = Painter(&roundPaintCache);
+		auto p = QPainter(&roundPaintCache);
 		auto hq = PainterHighQualityEnabler(p);
 		const auto flagText = Ui::Text::String(st::defaultTextStyle, flag);
 		p.setPen(st.textBg);
@@ -124,7 +125,7 @@ void SelectCountriesBox(
 		}
 
 		const auto roundPaintCache = CacheFlagEmoji(flag);
-		const auto paintCallback = [=](Painter &p, int x, int y, int, int) {
+		const auto paintCallback = [=](QPainter &p, int x, int y, int, int) {
 			p.drawImage(x, y, roundPaintCache);
 		};
 		const auto choose = [=](bool clicked) {
@@ -209,7 +210,7 @@ void SelectCountriesBox(
 	});
 	multiSelect->setItemRemovedCallback([=](uint64 itemId) {
 		auto &list = state->resultList;
-		auto &button = buttons[itemId];
+		const auto &button = buttons[itemId];
 		const auto it = ranges::find(list, button.iso2);
 		if (it != end(list)) {
 			list.erase(it);

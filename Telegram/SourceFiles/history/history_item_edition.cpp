@@ -29,8 +29,13 @@ HistoryMessageEdition::HistoryMessageEdition(
 	mtpMedia = message.vmedia();
 	mtpReactions = message.vreactions();
 	mtpFactcheck = message.vfactcheck();
+	transcribed = message.is_transcribed();
+	transcriptionTimestamps = message.vtranscription_timestamps();
 	if (const auto data = message.vrich_message()) {
-		richPage = Iv::ParseRichPage(session, *data);
+		richPage = Iv::ParseRichPage(
+			session,
+			*data,
+			Iv::RichParseMode::Quotable);
 	}
 	views = message.vviews().value_or(-1);
 	forwards = message.vforwards().value_or(-1);

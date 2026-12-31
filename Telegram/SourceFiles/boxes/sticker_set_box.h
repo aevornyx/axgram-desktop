@@ -7,27 +7,21 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #pragma once
 
-#include "ui/layers/box_content.h"
-#include "base/timer.h"
 #include "data/stickers/data_stickers.h"
+#include "ui/layers/box_content.h"
 #include "ui/rect_part.h"
-
-namespace Window {
-class SessionController;
-} // namespace Window
-
-namespace Ui {
-class PlainShadow;
-} // namespace Ui
 
 namespace Data {
 class StickersSet;
 } // namespace Data
 
 namespace ChatHelpers {
-struct FileChosen;
 class Show;
 } // namespace ChatHelpers
+
+void ShowRenameStickerSet(
+	std::shared_ptr<ChatHelpers::Show> show,
+	const StickerSetIdentifier &set);
 
 class StickerPremiumMark final {
 public:
@@ -69,7 +63,8 @@ public:
 	StickerSetBox(
 		QWidget*,
 		std::shared_ptr<ChatHelpers::Show> show,
-		not_null<Data::StickersSet*> set);
+		not_null<Data::StickersSet*> set,
+		bool startEditing = false);
 
 	static base::weak_qptr<Ui::BoxContent> Show(
 		std::shared_ptr<ChatHelpers::Show> show,
@@ -100,5 +95,6 @@ private:
 	class Inner;
 	QPointer<Inner> _inner;
 	DocumentId _previewDocumentId = 0;
+	bool _startEditing = false;
 
 };

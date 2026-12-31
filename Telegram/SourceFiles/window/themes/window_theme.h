@@ -7,8 +7,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #pragma once
 
-#include "data/data_wall_paper.h"
 #include "data/data_cloud_themes.h"
+#include "data/data_wall_paper.h"
 #include "ui/style/style_core_palette.h"
 
 class QFileSystemWatcher;
@@ -38,10 +38,12 @@ struct ThemeParams;
 namespace Window {
 namespace Theme {
 
+inline constexpr auto kThemeFileSizeLimit = 5 * 1024 * 1024;
 inline constexpr auto kThemeSchemeSizeLimit = 1024 * 1024;
 inline constexpr auto kThemeBackgroundSizeLimit = 4 * 1024 * 1024;
 
 struct ParsedTheme;
+enum class EmbeddedType;
 
 [[nodiscard]] bool IsEmbeddedTheme(const QString &path);
 
@@ -103,6 +105,9 @@ void ToggleNightModeWithConfirmation(
 	Fn<void()> toggle);
 void ResetToSomeDefault();
 [[nodiscard]] bool IsNonDefaultBackground();
+// Counts a theme being applied but not kept yet.
+[[nodiscard]] std::optional<EmbeddedType> CurrentEmbeddedType();
+[[nodiscard]] bool IsClassicTheme();
 void Revert();
 
 [[nodiscard]] rpl::producer<bool> IsThemeDarkValue();
@@ -125,6 +130,8 @@ bool LoadFromContent(
 	const QByteArray &content,
 	not_null<Instance*> out,
 	Cached *outCache);
+[[nodiscard]] std::optional<QByteArray> ReadPaletteContent(
+	const QString &path);
 
 struct BackgroundUpdate {
 	enum class Type {
@@ -184,6 +191,7 @@ public:
 	void setTestingTheme(Instance &&theme);
 	void saveAdjustableColors();
 	void setTestingDefaultTheme();
+	void applyAccentColor();
 	void revert();
 
 	void appliedEditedPalette();
@@ -203,7 +211,6 @@ public:
 	}
 	[[nodiscard]] std::optional<QColor> colorForFill() const;
 	[[nodiscard]] QImage gradientForFill() const;
-	void recacheGradientForFill(QImage gradient);
 	[[nodiscard]] QImage createCurrentImage() const;
 	[[nodiscard]] bool tile() const;
 	[[nodiscard]] bool tileDay() const;
@@ -224,14 +231,14 @@ private:
 	void saveForRevert();
 	void setPreparedAfterPaper(QImage image);
 	void setPrepared(QImage original, QImage prepared, QImage gradient);
-	void prepareImageForTiled();
 	void writeNewBackgroundSettings();
 	void setPaper(const Data::WallPaper &paper);
 
 	[[nodiscard]] bool adjustPaletteRequired();
+	[[nodiscard]] bool systemAccentChanged();
+	bool refreshAccentColor();
 	void applyDefaultThemeAccentColorizer();
-	void adjustPaletteUsingBackground(const QImage &image);
-	void adjustPaletteUsingColors(const std::vector<QColor> &colors);
+	void adjustPalette();
 	void adjustPaletteUsingColor(QColor color);
 	void restoreAdjustableColors();
 
@@ -278,6 +285,7 @@ private:
 	std::optional<bool> _localStoredTileNightValue;
 
 	std::optional<QColor> _imageMonoColor;
+	std::optional<QColor> _systemAccent;
 
 	Object _themeObject;
 	QImage _themeImage;
@@ -289,6 +297,8 @@ private:
 		= Data::details::UninitializedWallPaper();
 	QImage _originalForRevert;
 	bool _tileForRevert = false;
+	rpl::lifetime _paperDocumentLifetime;
+	rpl::lifetime _themeDocumentsLifetime;
 
 	std::vector<AdjustableColor> _adjustableColors;
 	FullMsgId _wallPaperUploadId;

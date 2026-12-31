@@ -7,27 +7,19 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "info/profile/info_profile_cover.h"
 
-#include "main/main_session.h"
-#include "data/data_forum_topic.h"
+#include "chat_helpers/stickers_lottie.h"
+#include "data/stickers/data_custom_emoji.h"
 #include "data/data_document.h"
 #include "data/data_document_media.h"
+#include "data/data_forum_topic.h"
 #include "data/data_session.h"
-#include "data/stickers/data_custom_emoji.h"
 #include "history/view/media/history_view_sticker_player.h"
 #include "info/profile/info_profile_values.h"
-#include "chat_helpers/stickers_lottie.h"
+#include "main/main_session.h"
 #include "window/window_session_controller.h"
-#include "ui/painter.h"
-#include "styles/style_info.h"
+
 #include "styles/style_dialogs.h"
-
-// AxGram includes
-#include "ax/ax_settings.h"
-#include "ax/ui/components/saved_music.h"
-#include "ax/utils/telegram_helpers.h"
-#include "ui/toast/toast.h"
-#include "ui/wrap/slide_wrap.h"
-
+#include "styles/style_info.h"
 
 namespace Info::Profile {
 

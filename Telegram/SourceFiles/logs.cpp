@@ -7,16 +7,20 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "logs.h"
 
-#include "platform/platform_specific.h"
 #include "core/crash_reports.h"
 #include "core/launcher.h"
+#include "core/update_channel.h"
 #include "core/version.h"
 #include "mtproto/facade.h"
+#include "platform/platform_specific.h"
 
 namespace {
 
+constexpr auto kLogPartMinutes = 15;
+
 std::atomic<int> ThreadCounter/* = 0*/;
 thread_local bool WritingEntryFlag/* = false*/;
+thread_local bool LockingPartsFlag = false;
 
 class WritingEntryScope final {
 public:
@@ -28,6 +32,12 @@ public:
 	}
 };
 
+[[nodiscard]] int32 CurrentLogPart(tm &local) {
+	const auto now = time(nullptr);
+	mylocaltime(&local, &now);
+	return (local.tm_hour * 60 + local.tm_min) / kLogPartMinutes;
+}
+
 } // namespace
 
 enum LogDataType {
@@ -38,12 +48,9 @@ enum LogDataType {
 	LogDataCount
 };
 
-QMutex *_logsMutex(LogDataType type, bool clear = false) {
+QMutex *_logsMutex(LogDataType type) {
 	static QMutex *LogsMutexes = 0;
-	if (clear) {
-		delete[] LogsMutexes;
-		LogsMutexes = 0;
-	} else if (!LogsMutexes) {
+	if (!LogsMutexes) {
 		LogsMutexes = new QMutex[LogDataCount];
 	}
 	return &LogsMutexes[type];
@@ -59,28 +66,24 @@ QString _logsFilePath(LogDataType type, const QString &postfix = QString()) {
 	return path;
 }
 
-int32 LogsStartIndexChosen = -1;
 QString _logsEntryStart() {
 	static thread_local auto threadId = ThreadCounter++;
-	static auto index = 0;
+	static auto index = std::atomic<uint64>(1);
 
 	const auto tm = QDateTime::currentDateTime();
 
-	return QString("[%1 %2-%3]").arg(tm.toString("hh:mm:ss.zzz"), QString("%1").arg(threadId, 2, 10, QChar('0'))).arg(++index, 7, 10, QChar('0'));
+	return QString("[%1 %2-%3]").arg(tm.toString("hh:mm:ss.zzz"), QString("%1").arg(threadId, 2, 10, QChar('0'))).arg(index.fetch_add(1, std::memory_order_relaxed), 7, 10, QChar('0'));
 }
 
 class LogsDataFields {
 public:
 
-	LogsDataFields() {
-		for (int32 i = 0; i < LogDataCount; ++i) {
-			files[i].reset(new QFile());
-		}
-	}
+	LogsDataFields();
 
-	bool openMain() {
-		return reopen(LogDataMain, 0, u"start"_q);
-	}
+	[[nodiscard]] bool mainEnabled() const;
+	[[nodiscard]] bool openMain();
+	[[nodiscard]] bool finishStartup();
+	[[nodiscard]] bool instanceChecked() const;
 
 	void closeMain() {
 		QMutexLocker lock(_logsMutex(LogDataMain));
@@ -90,10 +93,6 @@ public:
 		if (file && file->isOpen()) {
 			file->close();
 		}
-	}
-
-	bool instanceChecked() {
-		return reopen(LogDataMain, 0, QString());
 	}
 
 	QString full() {
@@ -110,24 +109,40 @@ public:
 	}
 
 	void write(LogDataType type, const QString &msg) {
-		QMutexLocker lock(_logsMutex(type));
+		if (type != LogDataMain && LockingPartsFlag) {
+			return; // a fatal report raised while locking parts can't wait for their locks
+		}
+		const auto locking = gsl::finally([=] {
+			if (type != LogDataMain) {
+				LockingPartsFlag = false;
+			}
+		});
+		auto lock = QMutexLocker(_logsMutex(type));
+		if (type != LogDataMain) {
+			auto local = tm();
+			if (CurrentLogPart(local) != part) {
+				lock.unlock(); // reopenDebug() and LOG() must run with no log mutex held
+				for (const auto &failure : reopenDebug()) {
+					LOG((failure));
+				}
+				lock.relock();
+			}
+			LockingPartsFlag = true;
+		}
 		WritingEntryScope scope;
 
-		if (type != LogDataMain) {
-			reopenDebug();
-		}
 		const auto file = files[type].get();
-		if (!file || !file->isOpen()) {
-			return;
+		if (file && file->isOpen()) {
+			file->write(msg.toUtf8());
+			file->flush();
 		}
-		file->write(msg.toUtf8());
-		file->flush();
 	}
 
 private:
 	std::unique_ptr<QFile> files[LogDataCount];
 
 	int32 part = -1;
+	bool _instanceChecked = false;
 
 	bool reopen(LogDataType type, int32 dayIndex, const QString &postfix) {
 		if (files[type] && files[type]->isOpen()) {
@@ -150,7 +165,8 @@ private:
 
 				auto target = QFile(targetName);
 				if (target.exists() && !target.remove()) {
-					LOG(("Could not delete '%1' file to start new logging: %2").arg(targetName, target.errorString()));
+					LOG(("Could not replace log.txt: %1").arg(
+						target.errorString()));
 					return false;
 				}
 
@@ -164,19 +180,23 @@ private:
 				auto source = QFile(startName);
 				if (!source.rename(targetName)) {
 					if (reopenStart(startName)) {
-						LOG(("Could not rename '%1' to '%2' to start new logging: %3").arg(startName, targetName, source.errorString()));
+						LOG(("Could not move startup log: %1").arg(
+							source.errorString()));
 					}
 					return false;
 				}
 				if (!reopenStart(targetName)) {
-					LOG(("Could not open '%1' file to start new logging: %2").arg(targetName, files[type]->errorString()));
+					LOG(("Could not open log.txt: %1").arg(
+						files[type]->errorString()));
 					return false;
 				}
-				LOG(("Moved logging from '%1' to '%2'!").arg(startName, files[type]->fileName()));
+				LOG(("Moved logging from '%1' to 'log.txt'.").arg(
+					QFileInfo(startName).fileName()));
 
-				LogsStartIndexChosen = -1;
+				_instanceChecked = true;
 
-				QDir working(cWorkingDir()); // delete all other log_startXX.txt that we can
+				// delete all other log_startXX.txt that we can
+				const auto working = QDir(cWorkingDir());
 				QStringList oldlogs = working.entryList(QStringList("log_start*.txt"), QDir::Files);
 				for (QStringList::const_iterator i = oldlogs.cbegin(), e = oldlogs.cend(); i != e; ++i) {
 					QString oldlog = cWorkingDir() + *i, oldlogend = i->mid(u"log_start"_q.size());
@@ -195,7 +215,6 @@ private:
 					QString trying = _logsFilePath(type, u"_start%1"_q.arg(i));
 					files[type]->setFileName(trying);
 					if (!files[type]->exists()) {
-						LogsStartIndexChosen = i;
 						found = true;
 						break;
 					}
@@ -207,7 +226,6 @@ private:
 				}
 				if (!found) {
 					files[type]->setFileName(_logsFilePath(type, u"_start%1"_q.arg(oldest)));
-					LogsStartIndexChosen = oldest;
 				}
 			}
 		} else {
@@ -235,31 +253,73 @@ NEW LOGGING INSTANCE STARTED!!!\n\
 			}
 
 			return true;
-		} else if (type != LogDataMain) {
-			LOG(("Could not open debug log '%1': %2").arg(files[type]->fileName(), files[type]->errorString()));
 		}
 		return false;
 	}
 
-	void reopenDebug() {
-		time_t t = time(NULL);
-		struct tm tm;
-		mylocaltime(&tm, &t);
+	[[nodiscard]] QStringList reopenDebug() {
+		LockingPartsFlag = true;
+		const auto locking = gsl::finally([] { LockingPartsFlag = false; });
+		WritingEntryScope scope;
+		const auto debugLock = QMutexLocker(_logsMutex(LogDataDebug));
+		const auto mtpLock = QMutexLocker(_logsMutex(LogDataMtp));
 
-		static const int switchEach = 15; // minutes
-		int32 newPart = (tm.tm_min + tm.tm_hour * 60) / switchEach;
-		if (newPart == part) return;
-
+		auto local = tm();
+		const auto newPart = CurrentLogPart(local);
+		if (newPart == part) {
+			return {};
+		}
 		part = newPart;
 
-		int32 dayIndex = (tm.tm_year + 1900) * 10000 + (tm.tm_mon + 1) * 100 + tm.tm_mday;
-		QString postfix = QString("_%4_%5").arg((part * switchEach) / 60, 2, 10, QChar('0')).arg((part * switchEach) % 60, 2, 10, QChar('0'));
+		const auto dayIndex = (local.tm_year + 1900) * 10000
+			+ (local.tm_mon + 1) * 100
+			+ local.tm_mday;
+		const auto minutes = part * kLogPartMinutes;
+		const auto postfix = u"_%1_%2"_q
+			.arg(minutes / 60, 2, 10, QChar('0'))
+			.arg(minutes % 60, 2, 10, QChar('0'));
 
-		reopen(LogDataDebug, dayIndex, postfix);
-		reopen(LogDataMtp, dayIndex, postfix);
+		auto failures = QStringList();
+		for (const auto type : { LogDataDebug, LogDataMtp }) {
+			if (!reopen(type, dayIndex, postfix)) {
+				failures.push_back(u"Could not open debug log '%1': %2"_q.arg(
+					files[type]->fileName(),
+					files[type]->errorString()));
+			}
+		}
+		return failures;
 	}
 
 };
+
+LogsDataFields::LogsDataFields() {
+	const auto &options = Core::Launcher::Instance().launchRequest().options;
+	for (auto i = 0; i < LogDataCount; ++i) {
+		if (i != LogDataMain || !options.noLogFile) {
+			files[i] = std::make_unique<QFile>();
+		}
+	}
+}
+
+bool LogsDataFields::mainEnabled() const {
+	return files[LogDataMain] != nullptr;
+}
+
+bool LogsDataFields::openMain() {
+	return !mainEnabled() || reopen(LogDataMain, 0, u"start"_q);
+}
+
+bool LogsDataFields::finishStartup() {
+	if (mainEnabled()) {
+		return reopen(LogDataMain, 0, QString());
+	}
+	_instanceChecked = true;
+	return true;
+}
+
+bool LogsDataFields::instanceChecked() const {
+	return _instanceChecked;
+}
 
 LogsDataFields *LogsData = 0;
 
@@ -270,7 +330,7 @@ LogsInMemoryList *DeletedLogsInMemory = SharedMemoryLocation<LogsInMemoryList, 0
 QString LogsBeforeSingleInstanceChecked; // LogsInMemory already dumped in LogsData, but LogsData is about to be deleted
 
 void _logsWrite(LogDataType type, const QString &msg) {
-	if (LogsData && (type == LogDataMain || LogsStartIndexChosen < 0)) {
+	if (LogsData && (type == LogDataMain || LogsData->instanceChecked())) {
 		if (type == LogDataMain || Logs::DebugEnabled()) {
 			LogsData->write(type, msg);
 		}
@@ -278,7 +338,7 @@ void _logsWrite(LogDataType type, const QString &msg) {
 		if (!LogsInMemory) {
 			LogsInMemory = new LogsInMemoryList;
 		}
-		LogsInMemory->push_back(qMakePair(type, msg));
+		LogsInMemory->push_back({ type, msg });
 	} else if (!LogsBeforeSingleInstanceChecked.isEmpty() && type == LogDataMain) {
 		LogsBeforeSingleInstanceChecked += msg;
 	}
@@ -366,7 +426,10 @@ void start() {
 		cForceWorkingDir(psAppDataPath());
 #else // (!Q_OS_WIN && !_DEBUG) || Q_OS_WINRT || OS_WIN_STORE || OS_MAC_STORE
 		cForceWorkingDir(cExeDir());
-		if (!LogsData->openMain()) {
+		const auto writable = LogsData->mainEnabled()
+			? LogsData->openMain()
+			: Core::CanWriteToExecutableDir();
+		if (!writable) {
 			cForceWorkingDir(psAppDataPath());
 		}
 #endif // (!Q_OS_WIN && !_DEBUG) || Q_OS_WINRT || OS_WIN_STORE || OS_MAC_STORE
@@ -385,26 +448,34 @@ void start() {
 	QDir().mkpath(cWorkingDir() + u"tdata"_q);
 
 	launcher.workingFolderReady();
-	CrashReports::StartCatching();
+	const auto crashCatchingWarning = CrashReports::StartCatching();
 
 	if (!LogsData->openMain()) {
 		delete LogsData;
 		LogsData = nullptr;
 	}
 
-	LOG(("Launched version: %1, install beta: %2, alpha: %3, debug mode: %4"
+	const auto canary = Core::BuildIsCanary
+		? u", canary: #%1"_q.arg(Core::CanaryBuildCounter)
+		: QString();
+	LOG(("Launched version: %1, install beta: %2%3, debug mode: %4"
 		).arg(AppVersion
 		).arg(Logs::b(cInstallBetaVersion())
-		).arg(cAlphaVersion()
+		).arg(canary
 		).arg(Logs::b(DebugEnabled())));
 	LOG(("Executable dir: %1, name: %2").arg(cExeDir(), cExeName()));
-	LOG(("Initial working dir: %1").arg(launcher.initialWorkingDir()));
-	LOG(("Working dir: %1").arg(cWorkingDir()));
-	LOG(("Command line: %1").arg(launcher.arguments().join(' ')));
+	if (!launcher.customWorkingDir()) {
+		LOG(("Initial working dir: %1").arg(launcher.initialWorkingDir()));
+		LOG(("Working dir: %1").arg(cWorkingDir()));
+	}
+	LOG(("Command line: %1").arg(
+		Core::Cli::LogSummary(launcher.launchRequest())));
+	if (!crashCatchingWarning.isEmpty()) {
+		LOG((crashCatchingWarning));
+	}
 
 	if (!LogsData) {
-		LOG(("FATAL: Could not open '%1' for writing log!"
-			).arg(_logsFilePath(LogDataMain, u"_startXX"_q)));
+		LOG(("FATAL: Could not open the startup log for writing."));
 		return;
 	}
 
@@ -412,11 +483,11 @@ void start() {
 	if (cWorkingDir() == psAppDataPath()) { // fix old "Telegram Win (Unofficial)" version
 		MoveOldDataFiles(psAppDataPathOld());
 	}
-#elif !defined Q_OS_MAC && !defined _DEBUG // fix first version
+#elif !defined Q_OS_MACOS && !defined _DEBUG // fix first version
 	MoveOldDataFiles(launcher.initialWorkingDir());
 #endif
 
-	if (LogsInMemory) {
+	if (LogsData->mainEnabled() && LogsInMemory) {
 		Assert(LogsInMemory != DeletedLogsInMemory);
 		LogsInMemoryList list = *LogsInMemory;
 		for (LogsInMemoryList::const_iterator i = list.cbegin(), e = list.cend(); i != e; ++i) {
@@ -430,16 +501,10 @@ void start() {
 }
 
 void finish() {
-	delete LogsData;
-	LogsData = 0;
-
-	if (LogsInMemory && LogsInMemory != DeletedLogsInMemory) {
-		delete LogsInMemory;
+	// Background threads may still log, so the logger is never freed.
+	if (LogsData) {
+		LogsData->closeMain();
 	}
-	LogsInMemory = DeletedLogsInMemory;
-
-	_logsMutex(LogDataMain, true);
-
 	CrashReports::FinishCatching();
 }
 
@@ -450,12 +515,12 @@ bool started() {
 bool instanceChecked() {
 	if (!LogsData) return false;
 
-	if (!LogsData->instanceChecked()) {
+	if (!LogsData->finishStartup()) {
 		LogsBeforeSingleInstanceChecked = Logs::full();
 
 		delete LogsData;
 		LogsData = 0;
-		LOG(("FATAL: Could not move logging to '%1'!").arg(_logsFilePath(LogDataMain)));
+		LOG(("FATAL: Could not move logging to log.txt."));
 		return false;
 	}
 
@@ -479,19 +544,6 @@ bool instanceChecked() {
 	return true;
 }
 
-void multipleInstances() {
-	if (LogsInMemory) {
-		Assert(LogsInMemory != DeletedLogsInMemory);
-		delete LogsInMemory;
-	}
-	LogsInMemory = DeletedLogsInMemory;
-
-	if (Logs::DebugEnabled()) {
-		LOG(("WARNING: debug logs are not written in multiple instances mode!"));
-	}
-	LogsBeforeSingleInstanceChecked.clear();
-}
-
 void closeMain() {
 	LOG(("Explicitly closing main log and finishing crash handlers."));
 	if (LogsData) {
@@ -500,6 +552,12 @@ void closeMain() {
 }
 
 void writeMain(const QString &v) {
+	if (LogsData && !LogsData->mainEnabled()) {
+		if (DebugEnabled() || !LogsData->instanceChecked()) {
+			writeDebug(v);
+		}
+		return;
+	}
 	time_t t = time(NULL);
 	struct tm tm;
 	mylocaltime(&tm, &t);
@@ -523,7 +581,7 @@ void writeDebug(const QString &v) {
 
 #ifdef Q_OS_WIN
 	//OutputDebugString(reinterpret_cast<const wchar_t *>(msg.utf16()));
-#elif defined Q_OS_MAC
+#elif defined Q_OS_MACOS
 	//objc_outputDebugString(msg);
 #elif defined _DEBUG
 	//std::cout << msg.toUtf8().constData();
@@ -552,6 +610,10 @@ void writeMtp(int32 dc, const QString &v) {
 			return base + "_download_update";
 		} else if (shift == MTP::kGroupCallStreamDcShift) {
 			return base + "_stream";
+		} else if (shift == MTP::kToncenterDcShift) {
+			return base + "_toncenter";
+		} else if (shift == MTP::kWalletShareDcShift) {
+			return base + "_wallet_share";
 		} else if (MTP::isDownloadDcId(dc)) {
 			const auto index = shift - MTP::kBaseDownloadDcShift;
 			return base + "_download" + QString::number(index);

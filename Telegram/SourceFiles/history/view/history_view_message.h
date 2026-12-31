@@ -7,11 +7,12 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #pragma once
 
-#include "history/view/history_view_element.h"
 #include "history/view/history_view_bottom_info.h"
+#include "history/view/history_view_element.h"
 #include "iv/markdown/iv_markdown_article.h"
 #include "ui/effects/animations.h"
 
+class QPainter;
 class HistoryItem;
 struct HistoryMessageEdited;
 struct HistoryMessageForwarded;
@@ -26,6 +27,7 @@ struct ReactionId;
 namespace Ui {
 struct BubbleRounding;
 class RoundCheckbox;
+struct TornEdgeCache;
 } // namespace Ui
 
 namespace HistoryView {
@@ -82,6 +84,7 @@ struct InstantViewMediaRuntime
 struct HistoryMessageRichPage
 : RuntimeComponent<HistoryMessageRichPage, Element> {
 	HistoryMessageRichPage();
+	[[nodiscard]] QMargins edgeSkips() const;
 
 	struct Host final : Iv::Markdown::MediaBlockHost {
 		base::weak_ptr<Message> owner;
@@ -100,8 +103,14 @@ struct HistoryMessageRichPage
 
 	Iv::Markdown::MarkdownArticle article;
 	Iv::Markdown::MarkdownArticleThinkingPaintCache thinkingPaintCache;
+	std::unique_ptr<Ui::TornEdgeCache> tornEdges;
 	rpl::lifetime highlightReadyLifetime;
 	int paletteVersion = -1;
+	TimeId registeredFormattedDateUpdate = 0;
+	// Probing at the max width again would undo the final bubble layout.
+	mutable int textualWidth = 0;
+	mutable uint16 demandedTextWidth = 0;
+	bool hasUnsupportedBlocks = false;
 	mutable ClickHandlerPtr handler;
 	mutable std::optional<Iv::Markdown::MarkdownArticleHorizontalScrollHit> handlerHorizontalScrollHit;
 	mutable QPoint handlerHorizontalScrollPoint;
@@ -112,6 +121,17 @@ struct HistoryMessageRichPage
 	mutable Iv::Markdown::MediaActivation handlerMediaActivation;
 	mutable Iv::Markdown::PreparedPlaceholderBlockId handlerPlaceholderId;
 	mutable QPoint handlerPlaceholderPoint;
+	mutable Iv::Markdown::PreparedPlaceholderBlockId pressedPlaceholderId;
+	mutable ClickHandlerPtr pressedPlaceholderHandler;
+	mutable Iv::Markdown::MarkdownArticleButtonRowHit handlerButtonRow;
+	mutable ClickHandlerPtr handlerButtonRowHandler;
+	mutable Iv::Markdown::MarkdownArticleButtonRowHit pressedButtonRow;
+	mutable ClickHandlerPtr pressedButtonRowHandler;
+	mutable std::optional<Iv::Markdown::PreparedEditListItemSource>
+		handlerTaskItem;
+	mutable std::optional<QPoint> handlerInlineButtonPoint;
+	mutable ClickHandlerPtr handlerInlineButtonHandler;
+	mutable ClickHandlerPtr pressedInlineButtonHandler;
 };
 
 enum class BadgeRole : uchar {
@@ -148,6 +168,7 @@ struct TextAppearing : RuntimeComponent<TextAppearing, Element> {
 	Ui::Animations::Simple widthAnimation;
 	Ui::Animations::Simple heightAnimation;
 	bool geometryValid = false;
+	bool finishOnRecount = false;
 	bool startedForText = false;
 	bool finalizing = false;
 	bool use = false;
@@ -170,6 +191,8 @@ public:
 		Element *replacing);
 	~Message();
 
+	[[nodiscard]] Ui::BubbleRounding countBubbleRounding() const;
+
 	void clickHandlerPressedChanged(
 		const ClickHandlerPtr &handler,
 		bool pressed) override;
@@ -181,7 +204,7 @@ public:
 
 	int marginTop() const override;
 	int marginBottom() const override;
-	void draw(Painter &p, const PaintContext &context) const override;
+	void draw(QPainter &p, PaintContext context) const override;
 	PointState pointState(QPoint point) const override;
 	TextState textState(
 		QPoint point,
@@ -195,7 +218,7 @@ public:
 		QPoint position,
 		int delta) const override;
 	void drawInfo(
-		Painter &p,
+		QPainter &p,
 		const PaintContext &context,
 		int right,
 		int bottom,
@@ -218,14 +241,14 @@ public:
 		const MessageSelection &selection) const override;
 	TextSelection selectionFromQuote(
 		const SelectedQuote &quote) const override;
+	HighlightYRange richQuoteHighlightYRange(
+		const Ui::ChatPaintRichQuote &quote) const override;
 	TextSelection adjustSelection(
 		TextSelection selection,
 		TextSelectType type) const override;
 	MessageSelection adjustSelection(
 		const MessageSelection &selection,
 		TextSelectType type) const override;
-	TextSelection selectionForEdit(
-		const MessageSelection &selection) const override;
 	bool selectionContains(
 		const MessageSelection &selection,
 		const TextState &state) const override;
@@ -239,6 +262,8 @@ public:
 	int reactionsOptimalWidth() const override;
 
 	void unloadHeavyPart() override;
+	void unloadTextLayout() override;
+	bool hasTextLayout() const override;
 
 	// hasFromPhoto() returns true even if we don't display the photo
 	// but we need to skip a place at the left side for this photo
@@ -248,6 +273,7 @@ public:
 	bool displayFromName() const override;
 	bool displayForwardedFrom() const override;
 	bool hasOutLayout() const override;
+	bool hasPlainReply() const override;
 	bool drawBubble() const override;
 	bool hasBubble() const override;
 	TopicButton *displayedTopicButton() const override;
@@ -256,7 +282,7 @@ public:
 	bool displayRightActionComments() const;
 	std::optional<QSize> rightActionSize() const override;
 	void drawRightAction(
-		Painter &p,
+		QPainter &p,
 		const PaintContext &context,
 		int left,
 		int top,
@@ -267,15 +293,15 @@ public:
 	[[nodiscard]] bool toggleSelectionByHandlerClick(
 		const ClickHandlerPtr &handler) const override;
 	[[nodiscard]] bool allowTextSelectionByHandler(
-		const ClickHandlerPtr &handler) const override;
+		const ClickHandlerPtr &handler,
+		bool fromTouch) const override;
 	[[nodiscard]] int infoWidth() const override;
 	[[nodiscard]] int bottomInfoFirstLineWidth() const override;
 	[[nodiscard]] bool bottomInfoIsWide() const override;
 	[[nodiscard]] bool isSignedAuthorElided() const override;
 
 	void itemDataChanged() override;
-
-	VerticalRepaintRange verticalRepaintRange() const override;
+	void refreshBubbleless() override;
 
 	void applyGroupAdminChanges(
 		const base::flat_set<UserId> &changes) override;
@@ -299,6 +325,7 @@ private:
 	struct CommentsButton;
 	struct LinkRipple;
 	struct FromNameStatus;
+	struct NameLineLayout;
 	struct RightAction;
 
 	void refreshDataIdHook() override;
@@ -322,6 +349,7 @@ private:
 
 	void toggleCommentsButtonRipple(bool pressed);
 	void createCommentsButtonRipple();
+	void repaintCommentsButton() const;
 
 	void toggleTopicButtonRipple(bool pressed);
 	void createTopicButtonRipple();
@@ -331,7 +359,7 @@ private:
 		QPoint point,
 		QPoint textOrigin) const;
 	void paintLinkRipple(
-		Painter &p,
+		QPainter &p,
 		const ClickHandlerPtr &handler,
 		QRect linkRect,
 		QPoint textPosition) const;
@@ -354,45 +382,58 @@ private:
 	void toggleSummaryHeaderRipple(bool pressed);
 
 	void paintCommentsButton(
-		Painter &p,
+		QPainter &p,
 		QRect &g,
 		const PaintContext &context) const;
 	void paintFromName(
-		Painter &p,
+		QPainter &p,
 		QRect &trect,
 		const PaintContext &context) const;
+	void paintFromNameVerification(
+		QPainter &p,
+		DocumentId iconId,
+		QPoint position,
+		QColor color,
+		crl::time now) const;
+	void paintFromNameStatus(
+		QPainter &p,
+		const PaintContext &context,
+		PeerData *from,
+		QPoint position,
+		QColor nameFg) const;
+	void paintNameLine(QPainter &p, const PaintContext &context) const;
 	void paintEphemeralBadge(
-		Painter &p,
+		QPainter &p,
 		QRect &trect,
 		const PaintContext &context) const;
 	void paintTopicButton(
-		Painter &p,
+		QPainter &p,
 		QRect &trect,
 		const PaintContext &context) const;
 	void paintForwardedInfo(
-		Painter &p,
+		QPainter &p,
 		QRect &trect,
 		const PaintContext &context) const;
 	void paintReplyInfo(
-		Painter &p,
+		QPainter &p,
 		QRect &trect,
 		const PaintContext &context) const;
 	void paintSummaryHeaderInfo(
-		Painter &p,
+		QPainter &p,
 		QRect &trect,
 		const PaintContext &context) const;
 	// This method draws "via @bot" if it is not painted
 	// in forwarded info or in from name.
 	void paintViaBotIdInfo(
-		Painter &p,
+		QPainter &p,
 		QRect &trect,
 		const PaintContext &context) const;
 	void paintText(
-		Painter &p,
+		QPainter &p,
 		QRect &trect,
 		const PaintContext &context) const;
 	void paintRichText(
-		Painter &p,
+		QPainter &p,
 		not_null<HistoryMessageRichPage*> rich,
 		QRect rect,
 		const PaintContext &context) const;
@@ -404,6 +445,14 @@ private:
 	bool getStateFromName(
 		QPoint point,
 		QRect &trect,
+		not_null<TextState*> outResult) const;
+	bool getStateFromNameStatus(
+		int x,
+		int statusLeft,
+		not_null<PeerData*> from,
+		not_null<TextState*> outResult) const;
+	bool getStateNameLine(
+		QPoint point,
 		not_null<TextState*> outResult) const;
 	bool getStateTopicButton(
 		QPoint point,
@@ -433,11 +482,56 @@ private:
 		StateRequest request) const;
 
 	void updateMediaInBubbleState();
-	QRect countGeometry() const;
+	void updateRichPageInBubbleState();
+	[[nodiscard]] auto countRichPageBubbleEdges() const
+	-> Iv::Markdown::MarkdownArticleBubbleEdges;
+	[[nodiscard]] bool richPageInfoRow() const;
+	QRect countGeometry() const override;
+	[[nodiscard]] int bubblelessSkipTop() const;
+	[[nodiscard]] int bubblelessSkipBottom() const;
+	[[nodiscard]] QRect bubblelessRowRect() const;
+	[[nodiscard]] QRect bubblelessContentRect() const;
+	[[nodiscard]] QRect servicePreMessageRect(QRect content) const;
+	[[nodiscard]] int plainHeaderHeight() const;
+	[[nodiscard]] QRect plainHeaderGeometry() const;
+	[[nodiscard]] int plainInfoMaxWidth(int width) const;
+	[[nodiscard]] int roundActionSize() const;
+	[[nodiscard]] int plainActionTop(QRect content, int height) const;
+	[[nodiscard]] int plainReplyCenter() const;
+	void fitPlainSelectionCheck(QPainter &p, QRect check) const;
+	[[nodiscard]] NameLineLayout nameLineLayout() const;
+	[[nodiscard]] QRect plainEffectIconGeometry() const;
+	void refreshPlainLines();
+	void layoutPlainLines(int newWidth, int contentWidth);
+	void paintPlainLines(QPainter &p, const PaintContext &context) const;
+	[[nodiscard]] bool getStatePlainLines(
+		QPoint point,
+		StateRequest request,
+		not_null<TextState*> outResult) const;
+	[[nodiscard]] bool hasSummarizeButton() const;
+	[[nodiscard]] int bubblelessColumnLeft() const;
+	[[nodiscard]] int bubblelessColumnWidth(int width) const;
+	[[nodiscard]] int bubblelessKeyboardWidth(int contentWidth) const;
+	[[nodiscard]] QRect mediaEffectRect(QRect bubble) const;
+	int layoutInlineKeyboard(
+		not_null<ReplyKeyboard*> keyboard,
+		int contentWidth) const;
+	[[nodiscard]] QRect viewButtonRect(QRect area) const;
+	[[nodiscard]] int bubblelessHeaderWidth(
+		int available,
+		int maxWidth) const;
+	[[nodiscard]] bool mediaEndsContent() const;
+	[[nodiscard]] int reactionsSkip() const;
+	[[nodiscard]] int keyboardSkip() const;
+	[[nodiscard]] int plainFooterHeight() const;
+	[[nodiscard]] QRect plainCommentsGeometry() const;
+	[[nodiscard]] bool computeBubbleless() const;
+	void resizeBubblelessMedia(int contentWidth);
 	[[nodiscard]] Ui::BubbleRounding countMessageRounding() const;
+	[[nodiscard]] Ui::BubbleRounding bubblelessRounding() const;
+	[[nodiscard]] Ui::BubbleRounding countKeyboardRounding() const;
 	[[nodiscard]] Ui::BubbleRounding countBubbleRounding(
 		Ui::BubbleRounding messageRounding) const;
-	[[nodiscard]] Ui::BubbleRounding countBubbleRounding() const;
 
 	int resizeContentGetHeight(int newWidth);
 	QSize performCountOptimalSize() override;
@@ -445,6 +539,8 @@ private:
 	bool hasVisibleText() const override;
 	[[nodiscard]] int visibleTextLength() const;
 	[[nodiscard]] int visibleMediaTextLength() const;
+	[[nodiscard]] int bottomInfoHeight() const;
+	[[nodiscard]] bool usesMessageInfoLayout() const;
 	[[nodiscard]] bool needInfoDisplay() const;
 	[[nodiscard]] bool invertMedia() const;
 	[[nodiscard]] bool hasFastReply() const;
@@ -463,11 +559,12 @@ private:
 	void refreshInfoSkipBlock(HistoryItem *textItem);
 	[[nodiscard]] int monospaceMaxWidth() const;
 	[[nodiscard]] int bubbleTextWidth(int bubbleWidth) const;
+	[[nodiscard]] int richPageDemandedTextWidth() const;
 	[[nodiscard]] int bubbleTextualWidth() const;
 
 	void ensureSummarizeButton() const;
 	void paintSummarize(
-		Painter &p,
+		QPainter &p,
 		int x,
 		int y,
 		bool right,
@@ -496,8 +593,8 @@ private:
 	void psaTooltipToggled(bool shown) const;
 	void invalidateTextDependentCache() override;
 
-	bool textAppearValidate(not_null<TextAppearing*> appearing);
-	bool textAppearCheckLine(not_null<TextAppearing*> appearing);
+	bool textAppearValidate();
+	bool textAppearCheckLine();
 	void textAppearStartWidthAnimation(not_null<TextAppearing*> appearing);
 	void textAppearStartHeightAnimation(
 		not_null<TextAppearing*> appearing,
@@ -508,9 +605,16 @@ private:
 		not_null<TextAppearing*> appearing) const;
 
 	void refreshRightBadge();
+	[[nodiscard]] int fromNameMaxWidth() const;
 	[[nodiscard]] int rightBadgeWidth() const;
 	void validateFromNameText(PeerData *from) const;
 	void ensureFromNameStatusLink(not_null<PeerData*> peer) const;
+	[[nodiscard]] ClickHandlerPtr badgeTagLink(
+		not_null<const RightBadge*> badge) const;
+	[[nodiscard]] ClickHandlerPtr badgeBoostsLink(
+		not_null<const RightBadge*> badge) const;
+	[[nodiscard]] EmojiStatusId fromNameStatusId(
+		not_null<PeerData*> from) const;
 
 	mutable std::unique_ptr<RightAction> _rightAction;
 	mutable ClickHandlerPtr _fastReplyLink;
@@ -519,9 +623,11 @@ private:
 	mutable std::unique_ptr<LinkRipple> _linkRipple;
 	mutable QPoint _linkRippleLastPoint;
 	mutable std::unique_ptr<CommentsButton> _comments;
+	mutable std::unique_ptr<Ui::Text::LayoutCache> _textLayoutCache;
 	mutable std::unique_ptr<TranscribeButton> _summarize;
 
 	mutable Ui::Text::String _fromName;
+	mutable std::unique_ptr<Ui::Text::CustomEmoji> _fromNameVerification;
 	mutable std::unique_ptr<FromNameStatus> _fromNameStatus;
 	mutable std::unique_ptr<Ui::RoundCheckbox> _selectionRoundCheckbox;
 	mutable uint32 _fromNameVersion : 16 = 0;
@@ -533,6 +639,7 @@ private:
 	uint32 _hideReply : 1 = 0;
 	uint32 _postShowingAuthor : 1 = 0;
 	mutable uint32 _fromLinkRipplePointSet : 1 = 0;
+	mutable uint32 _selectionCheckGray : 1 = 0;
 
 	BottomInfo _bottomInfo;
 	mutable QPoint _lastMediaPosition;

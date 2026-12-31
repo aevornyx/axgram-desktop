@@ -7,39 +7,41 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "settings/sections/settings_local_storage.h"
 
-#include "settings.h"
-#include "settings/settings_common.h"
-#include "data/data_session.h"
-#include "lottie/lottie_icon.h"
 #include "base/call_delayed.h"
-#include "base/random.h"
+#include "data/data_session.h"
 #include "lang/lang_keys.h"
+#include "lottie/lottie_icon.h"
 #include "main/main_session.h"
+#include "settings/settings_common.h"
+#include "settings.h"
 #include "statistics/view/stack_linear_chart_common.h"
-#include "storage/storage_account.h"
 #include "storage/cache/storage_cache_database.h"
+#include "storage/storage_account.h"
+#include "tgw/tgw_storage.h"
+#include "ui/effects/animated_string.h"
+#include "ui/effects/animations.h"
+#include "ui/effects/drifting_particles.h"
+#include "ui/effects/ripple_animation.h"
+#include "ui/effects/shake_animation.h"
+#include "ui/layers/generic_box.h"
 #include "ui/text/format_values.h"
+#include "ui/text/text_entity.h"
+#include "ui/text/text_utilities.h"
 #include "ui/widgets/buttons.h"
 #include "ui/widgets/checkbox.h"
 #include "ui/widgets/continuous_sliders.h"
 #include "ui/widgets/labels.h"
+#include "ui/widgets/tooltip.h"
 #include "ui/wrap/padding_wrap.h"
 #include "ui/wrap/slide_wrap.h"
 #include "ui/wrap/vertical_layout.h"
-#include "ui/effects/animated_string.h"
-#include "ui/effects/animations.h"
-#include "ui/effects/ripple_animation.h"
-#include "ui/effects/shake_animation.h"
 #include "ui/emoji_config.h"
-#include "ui/layers/generic_box.h"
 #include "ui/painter.h"
 #include "ui/rect.h"
-#include "ui/text/text_entity.h"
-#include "ui/text/text_utilities.h"
 #include "ui/ui_utility.h"
 #include "ui/vertical_list.h"
-#include "ui/widgets/tooltip.h"
 #include "window/window_session_controller.h"
+
 #include "styles/style_background_preview_box.h"
 #include "styles/style_boxes.h"
 #include "styles/style_edit_peer_members.h"
@@ -105,8 +107,8 @@ QString SizeLimitText(int64 limit) {
 	const auto mb = (limit / (1024 * 1024));
 	const auto gb = (mb / 1024);
 	return (gb > 0)
-		? (QString::number(gb) + " GB")
-		: (QString::number(mb) + " MB");
+		? (QString::number(gb) + ' ' + tr::lng_size_gigabytes(tr::now))
+		: (QString::number(mb) + ' ' + tr::lng_size_megabytes(tr::now));
 }
 
 size_type TimeLimitInDays(int index) {
@@ -281,116 +283,52 @@ not_null<Ui::SlideWrap<Ui::VerticalLayout>*> AddIslandWrap(
 	}
 	const auto tenthGb = size * 10 / kGigabyte;
 	return QString::number(tenthGb / 10)
-		+ '.'
+		+ QLocale().decimalPoint()
 		+ QString::number(tenthGb % 10)
-		+ u" GB"_q;
-}
-
-[[nodiscard]] QImage GenerateCompleteStar(int size, float64 k) {
-	const auto ratio = style::DevicePixelRatio();
-	auto image = QImage(
-		size * ratio,
-		size * ratio,
-		QImage::Format_ARGB32_Premultiplied);
-	image.setDevicePixelRatio(ratio);
-	image.fill(Qt::transparent);
-
-	auto p = QPainter(&image);
-	auto hq = PainterHighQualityEnabler(p);
-	p.setPen(Qt::NoPen);
-	p.setBrush(Qt::white);
-
-	const auto half = size / 2.;
-	const auto mid = half * k;
-	auto path = QPainterPath();
-	path.moveTo(0, half);
-	path.lineTo(mid, mid);
-	path.lineTo(half, 0);
-	path.lineTo(size - mid, mid);
-	path.lineTo(size, half);
-	path.lineTo(size - mid, size - mid);
-	path.lineTo(half, size);
-	path.lineTo(mid, size - mid);
-	path.closeSubpath();
-	p.drawPath(path);
-
-	return image;
+		+ ' '
+		+ tr::lng_size_gigabytes(tr::now);
 }
 
 class CompleteParticles final {
 public:
+	CompleteParticles();
+
 	void paint(
 		QPainter &p,
 		QRect rect,
 		QPointF center,
 		float64 alpha,
-		crl::time now,
 		bool paused);
 
 private:
-	struct Particle {
-		float64 x = 0.;
-		float64 y = 0.;
-		float64 vecX = 0.;
-		float64 vecY = 0.;
-		float64 inProgress = 0.;
-		float64 baseAlpha = 0.;
-		crl::time lifeTime = 0;
-		int starIndex = 0;
-	};
-
-	void regenerate(Particle &particle, QPointF center, crl::time now);
-	[[nodiscard]] const QImage &star(int index);
-
-	std::vector<Particle> _particles;
-	std::array<QImage, 3> _stars;
+	Ui::DriftingParticles _particles;
 	QImage _layer;
-	std::array<float64, 3> _angle = { { 0., 0., 0. } };
-	crl::time _prevTime = 0;
-	crl::time _pausedAt = 0;
-	crl::time _pauseOffset = 0;
 
 };
 
-const QImage &CompleteParticles::star(int index) {
-	auto &image = _stars[index];
-	if (image.isNull()) {
-		const int sizes[] = {
-			st::localStorageCompleteStar1,
-			st::localStorageCompleteStar2,
-			st::localStorageCompleteStar3,
-		};
-		image = GenerateCompleteStar(sizes[index], 0.85);
+CompleteParticles::CompleteParticles()
+: _particles([] {
+	const int sizes[] = {
+		st::localStorageCompleteStar1,
+		st::localStorageCompleteStar2,
+		st::localStorageCompleteStar3,
+	};
+	auto sprites = std::vector<Ui::DriftingSprite>();
+	sprites.reserve(std::size(sizes));
+	for (const auto size : sizes) {
+		sprites.push_back({
+			.image = Ui::FourPointStarImage({ .size = size }),
+		});
 	}
-	return image;
-}
-
-void CompleteParticles::regenerate(
-		Particle &particle,
-		QPointF center,
-		crl::time now) {
-	auto bytes = std::array<uchar, 8>();
-	base::RandomFill(bytes.data(), bytes.size());
-	auto index = 0;
-	const auto next = [&] { return bytes[index++] / 255.; };
-
-	particle.starIndex = std::min(2, int(next() * 3.));
-	particle.lifeTime = now + 2000 + crl::time(next() * 1000.);
-
-	const auto field = float64(st::localStorageCompleteField);
-	const auto exclude = float64(st::localStorageCompleteExclude);
-	const auto radius = next() * (field - exclude) + exclude;
-	const auto angle = next() * 2. * M_PI;
-	particle.x = center.x() + radius * std::sin(angle);
-	particle.y = center.y() + radius * std::cos(angle);
-
-	const auto direction = std::atan2(
-		particle.y - center.y(),
-		particle.x - center.x());
-	particle.vecX = std::cos(direction);
-	particle.vecY = std::sin(direction);
-	particle.baseAlpha = (50 + int(next() * 50.)) / 100.;
-	particle.inProgress = 0.;
+	return Ui::DriftingParticles::Config{
+		.sprites = std::move(sprites),
+		.count = kCompleteParticlesCount,
+		.speed = float64(st::localStorageCompleteSpeed),
+		.excludeRadius = float64(st::localStorageCompleteExclude),
+		.orbit = true,
+		.checkBounds = true,
+	};
+}()) {
 }
 
 void CompleteParticles::paint(
@@ -398,44 +336,16 @@ void CompleteParticles::paint(
 		QRect rect,
 		QPointF center,
 		float64 alpha,
-		crl::time now,
 		bool paused) {
 	if (alpha <= 0.) {
 		return;
-	} else if (_particles.empty()) {
-		_particles.resize(kCompleteParticlesCount);
 	}
-
-	if (paused) {
-		if (!_pausedAt) {
-			_pausedAt = now;
-		}
-		now = _pausedAt - _pauseOffset;
-	} else {
-		if (_pausedAt) {
-			_pauseOffset += now - _pausedAt;
-			_pausedAt = 0;
-		}
-		now -= _pauseOffset;
-	}
-
-	if (!_prevTime) {
-		_prevTime = now;
-		for (auto &particle : _particles) {
-			regenerate(particle, center, now);
-		}
-	}
-	const auto diff = std::clamp(
-		now - _prevTime,
-		crl::time(4),
-		crl::time(50));
-	_prevTime = now;
-
-	if (!paused) {
-		_angle[0] += 360. * (diff / 40000.);
-		_angle[1] += 360. * (diff / 50000.);
-		_angle[2] += 360. * (diff / 60000.);
-	}
+	const auto field = float64(st::localStorageCompleteField);
+	_particles.setGeometry(
+		Rect(center.x() - field / 2., center.y() - field / 2., Size(field)),
+		rect,
+		QRectF());
+	_particles.setPaused(paused);
 
 	const auto ratio = style::DevicePixelRatio();
 	const auto pixelSize = rect.size() * ratio;
@@ -446,50 +356,9 @@ void CompleteParticles::paint(
 	_layer.fill(Qt::transparent);
 
 	auto lp = QPainter(&_layer);
-	auto hq = PainterHighQualityEnabler(lp);
-	const auto speed = st::localStorageCompleteSpeed * (diff / 660.);
-	for (auto &particle : _particles) {
-		const auto radians = _angle[particle.starIndex] * M_PI / 180.;
-		const auto cosA = std::cos(radians);
-		const auto sinA = std::sin(radians);
-		const auto dx = particle.x - center.x();
-		const auto dy = particle.y - center.y();
-		const auto drawX = center.x() + dx * cosA - dy * sinA;
-		const auto drawY = center.y() + dx * sinA + dy * cosA;
-
-		auto outProgress = 0.;
-		if (particle.lifeTime - now < 200) {
-			outProgress = std::clamp(
-				1. - (particle.lifeTime - now) / 150.,
-				0.,
-				1.);
-		}
-		const auto t = particle.inProgress - 1.;
-		const auto scale = t * t * (3. * t + 2.) + 1.;
-		const auto &image = star(particle.starIndex);
-		const auto side = image.width() / float64(ratio);
-
-		lp.save();
-		lp.setOpacity(particle.baseAlpha * (1. - outProgress));
-		lp.translate(drawX - rect.x(), drawY - rect.y());
-		lp.scale(scale, scale);
-		lp.drawImage(QPointF(-side / 2., -side / 2.), image);
-		lp.restore();
-
-		if (!paused) {
-			particle.x += particle.vecX * speed;
-			particle.y += particle.vecY * speed;
-			if (particle.inProgress < 1.) {
-				particle.inProgress = std::min(
-					particle.inProgress + diff / 200.,
-					1.);
-			}
-		}
-		if (now > particle.lifeTime
-			|| !rect.contains(QPoint(int(drawX), int(drawY)))) {
-			regenerate(particle, center, now);
-		}
-	}
+	lp.translate(-rect.x(), -rect.y());
+	_particles.paint(lp);
+	lp.resetTransform();
 	lp.setOpacity(1.);
 	lp.setCompositionMode(QPainter::CompositionMode_SourceIn);
 	auto gradient = QLinearGradient(
@@ -499,7 +368,7 @@ void CompleteParticles::paint(
 	gradient.setColorAt(0.07, QColor(0x6e, 0xd5, 0x56));
 	gradient.setColorAt(0.93, QColor(0x41, 0xba, 0x71));
 	gradient.setColorAt(1., QColor(0x41, 0xba, 0x71, 0));
-	lp.fillRect(QRect(QPoint(), rect.size()), gradient);
+	lp.fillRect(Rect(rect.size()), gradient);
 	lp.end();
 
 	p.setOpacity(alpha);
@@ -1019,8 +888,8 @@ void LocalStorage::Chart::paintEvent(QPaintEvent *e) {
 			center.x() - segmentMid,
 			center.y() - segmentMid,
 			Size(segmentMid * 2.));
-		const auto startAngle = qRound(-from * 16.);
-		const auto spanAngle = -qRound((to - from) * 16.);
+		const auto startAngle = int(base::SafeRound(-from * 16.));
+		const auto spanAngle = -int(base::SafeRound((to - from) * 16.));
 		p.drawArc(rect, startAngle, spanAngle);
 
 		const auto innerRadius = segmentOuter - segmentThickness;
@@ -1090,7 +959,7 @@ void LocalStorage::Chart::paintEvent(QPaintEvent *e) {
 
 	const auto number = QString::number(
 		(_total + kMegabyte - 1) / kMegabyte);
-	const auto unit = u"MB"_q;
+	const auto unit = tr::lng_size_megabytes(tr::now);
 	const auto sizeFont = st::localStorageChartSizeFont;
 	const auto unitFont = st::localStorageChartUnitFont;
 	const auto blockHeight = sizeFont->height + unitFont->height;
@@ -1117,13 +986,7 @@ void LocalStorage::Chart::paintEvent(QPaintEvent *e) {
 	p.restore();
 
 	if (complete > 0.) {
-		_completeParticles.paint(
-			p,
-			rect(),
-			center,
-			complete,
-			crl::now(),
-			paused());
+		_completeParticles.paint(p, rect(), center, complete, paused());
 
 		auto gradient = QLinearGradient(
 			QPointF(center.x(), center.y() - outer),
@@ -1591,9 +1454,7 @@ QPoint LocalStorage::Row::prepareRippleStartPosition() const {
 
 QString LocalStorage::Row::sizeText(
 		const Database::TaggedSummary &data) const {
-	return data.totalSize
-		? Ui::FormatSizeText(data.totalSize)
-		: tr::lng_local_storage_empty(tr::now);
+	return Ui::FormatSizeText(data.totalSize);
 }
 
 LocalStorage::LocalStorage(
@@ -1628,6 +1489,10 @@ bool LocalStorage::paintOuter(
 void LocalStorage::showFinished() {
 	Section::showFinished();
 
+	_shown = true;
+	if (auto pending = base::take(_pendingStats)) {
+		update(std::move(pending->stats), std::move(pending->statsBig));
+	}
 	if (_clearButton) {
 		controller()->checkHighlightControl(
 			u"storage/clear-cache"_q,
@@ -1656,6 +1521,13 @@ void LocalStorage::updateRow(
 void LocalStorage::update(
 		Database::Stats &&stats,
 		Database::Stats &&statsBig) {
+	if (!_shown && !isVisible()) {
+		_pendingStats = PendingStats{
+			.stats = std::move(stats),
+			.statsBig = std::move(statsBig),
+		};
+		return;
+	}
 	_stats = std::move(stats);
 	_statsBig = std::move(statsBig);
 	for (const auto &entry : _rows) {
@@ -1893,6 +1765,7 @@ void LocalStorage::startClearing() {
 		_db->clear();
 		_dbBig->clear();
 		Ui::Emoji::ClearIrrelevantCache();
+		Tgw::EraseStorage(&_session->account());
 		return;
 	}
 	for (auto i = 0; i != kChartPartsCount; ++i) {
@@ -2026,7 +1899,8 @@ void LocalStorage::setupControls(not_null<Ui::VerticalLayout*> container) {
 			const auto percent = int(base::SafeRound(
 				sizes[index] / float64(total) * 100.));
 			if (percent > 0) {
-				result.append(u" · "_q).append(QString::number(percent) + '%');
+				result.append(u" \u00B7 "_q).append(
+					QString::number(percent) + '%');
 			}
 		}
 		return result;
@@ -2237,6 +2111,7 @@ void LocalStorage::applyLimits() {
 	updateBig.totalTimeLimit = _timeLimit;
 	_session->local().updateCacheSettings(update, updateBig);
 	_session->data().cache().updateSettings(update);
+	_session->data().cacheBigFile().updateSettings(updateBig);
 }
 
 Type LocalStorageId() {

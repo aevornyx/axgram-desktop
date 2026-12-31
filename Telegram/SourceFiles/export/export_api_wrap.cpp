@@ -7,14 +7,15 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "export/export_api_wrap.h"
 
-#include "export/export_settings.h"
-#include "export/data/export_data_types.h"
-#include "export/output/export_output_result.h"
-#include "export/output/export_output_file.h"
-#include "mtproto/mtproto_response.h"
 #include "base/bytes.h"
 #include "base/options.h"
 #include "base/random.h"
+#include "export/data/export_data_types.h"
+#include "export/data/export_message_counts.h"
+#include "export/output/export_output_file.h"
+#include "export/output/export_output_result.h"
+#include "export/export_settings.h"
+#include "mtproto/mtproto_response.h"
 #include <set>
 #include <deque>
 
@@ -35,8 +36,8 @@ constexpr auto kStoriesSliceLimit = 100;
 constexpr auto kProfileMusicSliceLimit = 100;
 
 struct LocationKey {
-	uint64 type;
-	uint64 id;
+	uint64 type = 0;
+	uint64 id = 0;
 
 	inline bool operator<(const LocationKey &other) const {
 		return std::tie(type, id) < std::tie(other.type, other.id);
@@ -87,6 +88,12 @@ Settings::Type SettingsFromDialogsType(Data::DialogInfo::Type type) {
 		return Settings::Type::PublicChannels;
 	}
 	return Settings::Type(0);
+}
+
+[[nodiscard]] int SinglePeerLowerBoundOffsetDate(const Settings &settings) {
+	return (settings.singlePeerFrom > 0)
+		? (settings.singlePeerFrom - 1)
+		: 0;
 }
 
 MediaSettings::Type DocumentMediaType(const Data::Document &document) {
@@ -290,6 +297,7 @@ void VisitRichBlock(
 		break;
 	case Kind::Video:
 	case Kind::Audio:
+	case Kind::File:
 		VisitRichDocument(message, block.documentId, callbacks);
 		VisitRichCaption(message, block.caption, callbacks);
 		break;
@@ -338,6 +346,11 @@ void VisitRichBlock(
 	case Kind::Map:
 	case Kind::InputMap:
 		VisitRichCaption(message, block.caption, callbacks);
+		break;
+	case Kind::ButtonRow:
+		for (auto &button : block.buttons) {
+			VisitRichText(message, button, callbacks);
+		}
 		break;
 	case Kind::Unsupported:
 	case Kind::Divider:
@@ -402,6 +415,22 @@ void VisitRichMessage(
 		documentCallback);
 }
 
+ChatId MigratedFromChatId(const MTPmessages_Messages &result) {
+	auto chatId = ChatId();
+	result.match([](const MTPDmessages_messagesNotModified &) {
+	}, [&](const auto &data) {
+		for (const auto &message : data.vmessages().v) {
+			message.match([&](const MTPDmessageService &data) {
+				data.vaction().match([&](
+						const MTPDmessageActionChannelMigrateFrom &data) {
+					chatId = data.vchat_id();
+				}, [](const auto &) {});
+			}, [](const auto &) {});
+		}
+	});
+	return chatId;
+}
+
 } // namespace
 
 class ApiWrap::LoadedFileCache {
@@ -424,9 +453,6 @@ struct ApiWrap::StartProcess {
 	FnMut<void(StartInfo)> done;
 
 	enum class Step {
-		UserpicsCount,
-		StoriesCount,
-		ProfileMusicCount,
 		SplitRanges,
 		DialogsCount,
 		LeftChannelsCount,
@@ -476,9 +502,9 @@ struct ApiWrap::ProfileMusicProcess {
 	Fn<bool(Data::ProfileMusicSlice&&)> handleSlice;
 	FnMut<void()> finish;
 
-	int processed = 0;
+	int lastMessageId = 0;
 	std::optional<Data::ProfileMusicSlice> slice;
-	int offsetId = 0;
+	int nextOffset = 0;
 	bool lastSlice = false;
 	int fileIndex = 0;
 };
@@ -517,7 +543,6 @@ struct ApiWrap::FileProgress {
 };
 
 struct ApiWrap::FilePolicy {
-	const Data::Message *message = nullptr;
 	MediaSettings::Type type = MediaSettings::Type();
 	int64 controllingSize = 0;
 };
@@ -570,6 +595,12 @@ struct ApiWrap::AbstractMessagesProcess {
 
 struct ApiWrap::ChatProcess : AbstractMessagesProcess {
 	Data::DialogInfo info;
+	std::vector<int> totals;
+	int included = 0;
+	TimeId lastDate = 0;
+	bool ordered = true;
+	bool known = false;
+	bool unfiltered = false;
 
 	FnMut<bool(const Data::DialogInfo &)> start;
 
@@ -793,15 +824,6 @@ void ApiWrap::startExport(
 	_startProcess->done = std::move(done);
 
 	using Step = StartProcess::Step;
-	if (_settings->types & Settings::Type::Userpics) {
-		_startProcess->steps.push_back(Step::UserpicsCount);
-	}
-	if (_settings->types & Settings::Type::Stories) {
-		_startProcess->steps.push_back(Step::StoriesCount);
-	}
-	if (_settings->types & Settings::Type::ProfileMusic) {
-		_startProcess->steps.push_back(Step::ProfileMusicCount);
-	}
 	if (_settings->types & Settings::Type::AnyChatsMask) {
 		_startProcess->steps.push_back(Step::SplitRanges);
 		_startProcess->steps.push_back(Step::DialogsCount);
@@ -828,12 +850,6 @@ void ApiWrap::sendNextStartRequest() {
 	const auto step = steps.front();
 	steps.pop_front();
 	switch (step) {
-	case Step::UserpicsCount:
-		return requestUserpicsCount();
-	case Step::StoriesCount:
-		return requestStoriesCount();
-	case Step::ProfileMusicCount:
-		return requestProfileMusicCount();
 	case Step::SplitRanges:
 		return requestSplitRanges();
 	case Step::DialogsCount:
@@ -842,74 +858,6 @@ void ApiWrap::sendNextStartRequest() {
 		return requestLeftChannelsCount();
 	}
 	Unexpected("Step in ApiWrap::sendNextStartRequest.");
-}
-
-void ApiWrap::requestUserpicsCount() {
-	Expects(_startProcess != nullptr);
-
-	mainRequest(MTPphotos_GetUserPhotos(
-		_user,
-		MTP_int(0),  // offset
-		MTP_long(0), // max_id
-		MTP_int(0)   // limit
-	)).done([=](const MTPphotos_Photos &result) {
-		Expects(_settings != nullptr);
-		Expects(_startProcess != nullptr);
-
-		_startProcess->info.userpicsCount = result.match(
-		[](const MTPDphotos_photos &data) {
-			return int(data.vphotos().v.size());
-		}, [](const MTPDphotos_photosSlice &data) {
-			return data.vcount().v;
-		});
-
-		sendNextStartRequest();
-	}).send();
-}
-
-void ApiWrap::requestStoriesCount() {
-	Expects(_startProcess != nullptr);
-
-	mainRequest(MTPstories_GetStoriesArchive(
-		MTP_inputPeerSelf(),
-		MTP_int(0), // offset_id
-		MTP_int(0) // limit
-	)).done([=](const MTPstories_Stories &result) {
-		Expects(_settings != nullptr);
-		Expects(_startProcess != nullptr);
-
-		_startProcess->info.storiesCount = result.data().vcount().v;
-
-		sendNextStartRequest();
-	}).send();
-}
-
-void ApiWrap::requestProfileMusicCount() {
-	Expects(_startProcess != nullptr);
-
-	mainRequest(MTPusers_GetSavedMusic(
-		_user,
-		MTP_int(0), // offset
-		MTP_int(0), // limit
-		MTP_long(0) // hash
-	)).done([=](const MTPusers_SavedMusic &result) {
-		Expects(_settings != nullptr);
-		Expects(_startProcess != nullptr);
-
-		const auto count = result.match(
-		[](const MTPDusers_savedMusic &data) {
-			return data.vcount().v;
-		}, [](const MTPDusers_savedMusicNotModified &data) {
-			return -1;
-		});
-		if (count < 0) {
-			error("Unexpected messagesNotModified received.");
-			return;
-		}
-		_startProcess->info.profileMusicCount = count;
-
-		sendNextStartRequest();
-	}).send();
 }
 
 void ApiWrap::requestSplitRanges() {
@@ -1499,13 +1447,15 @@ void ApiWrap::handleProfileMusicSlice(const MTPusers_SavedMusic &result) {
 	context.selfPeerId = peerFromUser(*_selfId);
 
 	auto slice = result.match([&](const MTPDusers_savedMusic &data) {
-		if (data.vdocuments().v.size() < kProfileMusicSliceLimit) {
+		const auto &documents = data.vdocuments().v;
+		_profileMusicProcess->nextOffset += documents.size();
+		if (documents.size() < kProfileMusicSliceLimit) {
 			_profileMusicProcess->lastSlice = true;
 		}
 		auto result = Data::MessagesSlice();
-		for (const auto &doc : data.vdocuments().v) {
+		for (const auto &doc : documents) {
 			auto message = Data::Message();
-			message.id = ++_profileMusicProcess->processed;
+			message.id = ++_profileMusicProcess->lastMessageId;
 			message.date = 0;
 			message.media.content = Data::ParseDocument(
 				context,
@@ -1538,9 +1488,6 @@ void ApiWrap::loadProfileMusicFiles(Data::ProfileMusicSlice &&slice) {
 	Expects(_profileMusicProcess != nullptr);
 	Expects(!_profileMusicProcess->slice.has_value());
 
-	if (slice.list.empty()) {
-		_profileMusicProcess->lastSlice = true;
-	}
 	_profileMusicProcess->slice = std::move(slice);
 	_profileMusicProcess->fileIndex = 0;
 	loadNextProfileMusic();
@@ -1586,8 +1533,6 @@ void ApiWrap::finishProfileMusicSlice() {
 
 	auto slice = *base::take(_profileMusicProcess->slice);
 	if (!slice.list.empty()) {
-		_profileMusicProcess->processed += slice.list.size();
-		_profileMusicProcess->offsetId = slice.list.back().id;
 		if (!_profileMusicProcess->handleSlice(std::move(slice))) {
 			return;
 		}
@@ -1599,7 +1544,7 @@ void ApiWrap::finishProfileMusicSlice() {
 
 	mainRequest(MTPusers_GetSavedMusic(
 		_user,
-		MTP_int(_profileMusicProcess->offsetId),
+		MTP_int(_profileMusicProcess->nextOffset),
 		MTP_int(kProfileMusicSliceLimit),
 		MTP_long(0)
 	)).done([=](const MTPusers_SavedMusic &result) {
@@ -1787,82 +1732,127 @@ void ApiWrap::requestMessages(
 	_chatProcess->handleSlice = std::move(slice);
 	_chatProcess->done = std::move(done);
 
-	requestMessagesCount(0);
+	_chatProcess->totals.resize(info.splits.size());
+	if (_settings->hasDateLimits() && info.splits.size() == 1) {
+		requestMessagesSlice();
+	} else {
+		requestMessagesCount(0);
+	}
 }
 
-void ApiWrap::requestMessagesCount(int localSplitIndex) {
-	Expects(_chatProcess != nullptr);
-	Expects(localSplitIndex < _chatProcess->info.splits.size());
-
+void ApiWrap::requestMessagesCount(int index) {
+	const auto &info = _chatProcess->info;
+	const auto dated = _settings->hasDateLimits();
 	requestChatMessages(
-		_chatProcess->info.splits[localSplitIndex],
-		0, // offset_id
-		0, // add_offset
-		1, // limit
+		info.splits[index],
+		dated ? 1 : 0,
+		dated && !info.onlyMyMessages
+			? SinglePeerLowerBoundOffsetDate(*_settings)
+			: 0,
+		dated ? -1 : 0,
+		1,
+		MessageDateLimits::Apply,
 		[=](const MTPmessages_Messages &result) {
-		Expects(_chatProcess != nullptr);
-
-		const auto count = result.match(
-			[](const MTPDmessages_messages &data) {
-			return int(data.vmessages().v.size());
-		}, [](const MTPDmessages_messagesSlice &data) {
-			return data.vcount().v;
-		}, [](const MTPDmessages_channelMessages &data) {
-			return data.vcount().v;
-		}, [](const MTPDmessages_messagesNotModified &data) {
-			return -1;
+			if (result.type() == mtpc_messages_messagesNotModified) {
+				error("Unexpected messagesNotModified received.");
+				return;
+			}
+			const auto page = Data::InspectMessagePage(result, *_settings);
+			const auto done = [=](int count) {
+				auto &process = *_chatProcess;
+				process.info.messagesCountPerSplit[index] = count;
+				process.unfiltered = false;
+				if (index + 1 < process.info.splits.size()) {
+					requestMessagesCount(index + 1);
+				} else if (startChat()) {
+					requestMessagesSlice();
+				}
+			};
+			countMessages(index, page, done);
 		});
-		if (count < 0) {
-			error("Unexpected messagesNotModified received.");
-			return;
-		}
-		const auto skipSplit = !Data::SingleMessageAfter(
-			result,
-			_settings->singlePeerFrom);
-		if (skipSplit) {
-			// No messages from the requested range, skip this split.
-			messagesCountLoaded(localSplitIndex, 0);
-			return;
-		}
-		checkFirstMessageDate(localSplitIndex, count);
-	});
 }
 
-void ApiWrap::checkFirstMessageDate(int localSplitIndex, int count) {
-	Expects(_chatProcess != nullptr);
-	Expects(localSplitIndex < _chatProcess->info.splits.size());
-
-	if (_settings->singlePeerTill <= 0) {
-		messagesCountLoaded(localSplitIndex, count);
+void ApiWrap::countMessages(
+		int index,
+		const Data::MessagePage &page,
+		Fn<void(int)> done) {
+	auto &process = *_chatProcess;
+	process.totals[index] = page.total;
+	if (!_settings->hasDateLimits()) {
+		done(page.total);
 		return;
 	}
-
-	// Request first message in this split to check if its' date < till.
+	const auto range = Data::CountFirstPage(
+		page,
+		*_settings,
+		process.info.onlyMyMessages);
+	if (!range.needsUpper || process.unfiltered) {
+		done(process.unfiltered ? -1 : range.count);
+		return;
+	}
+	const auto split = process.info.splits[index];
+	const auto top = (index + 1 == process.info.splits.size() && split >= 0)
+		? process.info.topMessageId
+		: 0;
+	const auto failed = [=] { done(-1); };
+	const auto checkUpper = [=](const MTPmessages_Messages &result) {
+		const auto upper = Data::InspectMessagePage(result, *_settings);
+		const auto finish = [=](int newestId) {
+			const auto count = Data::CountToDate(
+				upper,
+				*_settings,
+				page.total,
+				range.count,
+				page.size,
+				newestId);
+			done(count);
+		};
+		if (upper.offset >= 0
+			|| top
+			|| !upper.exact
+			|| upper.total != page.total
+			|| upper.included != 1) {
+			finish(top);
+			return;
+		}
+		// A missing offset can mean zero at the top of this split.
+		const auto checkTop = [=](const MTPmessages_Messages &result) {
+			const auto head = Data::InspectMessagePage(result, *_settings);
+			finish((head.exact && head.total == page.total && head.size == 1)
+				? head.newestId
+				: 0);
+		};
+		requestChatMessages(
+			split,
+			0,
+			0,
+			0,
+			1,
+			MessageDateLimits::Ignore,
+			checkTop,
+			failed);
+	};
 	requestChatMessages(
-		_chatProcess->info.splits[localSplitIndex],
-		1, // offset_id
-		-1, // add_offset
-		1, // limit
-		[=](const MTPmessages_Messages &result) {
-		Expects(_chatProcess != nullptr);
-
-		const auto skipSplit = !Data::SingleMessageBefore(
-			result,
-			_settings->singlePeerTill);
-		messagesCountLoaded(localSplitIndex, skipSplit ? 0 : count);
-	});
+		split,
+		0,
+		_settings->singlePeerTill - 1,
+		0,
+		1,
+		MessageDateLimits::Ignore,
+		checkUpper,
+		failed);
 }
 
-void ApiWrap::messagesCountLoaded(int localSplitIndex, int count) {
-	Expects(_chatProcess != nullptr);
-	Expects(localSplitIndex < _chatProcess->info.splits.size());
-
-	_chatProcess->info.messagesCountPerSplit[localSplitIndex] = count;
-	if (localSplitIndex + 1 < _chatProcess->info.splits.size()) {
-		requestMessagesCount(localSplitIndex + 1);
-	} else if (_chatProcess->start(_chatProcess->info)) {
-		requestMessagesSlice();
+bool ApiWrap::startChat() {
+	auto &process = *_chatProcess;
+	auto &counts = process.info.messagesCountPerSplit;
+	if (ranges::contains(counts, -1)) {
+		ranges::fill(counts, 0);
 	}
+	process.known = ranges::any_of(counts, [](int count) {
+		return count > 0;
+	});
+	return base::take(process.start)(process.info);
 }
 
 void ApiWrap::finishExport(FnMut<void()> done) {
@@ -1936,25 +1926,70 @@ mtpRequestId ApiWrap::requestSinglePeerMigrated(
 	}, [](auto&&) -> MTPinputChannel {
 		Unexpected("Peer type in a supergroup.");
 	});
+	const auto peer = info.input;
+	const auto channelId = peerToChannel(info.peerId);
 	return mainRequest(MTPchannels_GetFullChannel(
 		input
 	)).done([=](const MTPmessages_ChatFull &result) {
-		auto info = result.match([&](
-				const MTPDmessages_chatFull &data) {
-			const auto migratedChatId = data.vfull_chat().match([&](
-					const MTPDchannelFull &data) {
-				return data.vmigrated_from_chat_id().value_or_empty();
-			}, [](auto &&other) -> BareId {
-				return 0;
-			});
-			return migratedChatId
-				? Data::ParseDialogsInfo(
-					MTP_inputPeerChat(MTP_long(migratedChatId)),
-					MTP_messages_chats(data.vchats()))
-				: Data::DialogsInfo();
+		const auto &data = result.data();
+		const auto migratedChatId = data.vfull_chat().match([&](
+				const MTPDchannelFull &data) {
+			return data.vmigrated_from_chat_id().value_or_empty();
+		}, [](auto &&other) -> BareId {
+			return 0;
 		});
-		appendSinglePeerDialogs(std::move(info));
+		if (migratedChatId) {
+			appendSinglePeerDialogs(Data::ParseDialogsInfo(
+				MTP_inputPeerChat(MTP_long(migratedChatId)),
+				MTP_messages_chats(data.vchats())));
+		} else {
+			requestSinglePeerMigratedFromHistory(peer, channelId);
+		}
 	}).send();
+}
+
+void ApiWrap::requestSinglePeerMigratedFromHistory(
+		const MTPInputPeer &peer,
+		ChannelId channelId) {
+	const auto skip = [=](const MTP::Error &) {
+		appendSinglePeerDialogs(Data::DialogsInfo());
+		return true;
+	};
+	const auto offsetId = 1;
+	const auto offsetDate = 0;
+	const auto addOffset = -1;
+	const auto limit = 1;
+	const auto maxId = 0;
+	const auto minId = 0;
+	const auto hash = uint64(0);
+	splitRequest(int(_splits.size()) - 1, MTPmessages_GetHistory(
+		peer,
+		MTP_int(offsetId),
+		MTP_int(offsetDate),
+		MTP_int(addOffset),
+		MTP_int(limit),
+		MTP_int(maxId),
+		MTP_int(minId),
+		MTP_long(hash)
+	)).done([=](const MTPmessages_Messages &result) {
+		const auto chatId = MigratedFromChatId(result);
+		if (!chatId) {
+			appendSinglePeerDialogs(Data::DialogsInfo());
+			return;
+		}
+		mainRequest(MTPmessages_GetChats(
+			MTP_vector<MTPlong>(1, MTP_long(chatId.bare))
+		)).done([=](const MTPmessages_Chats &result) {
+			auto info = Data::ParseDialogsInfo(
+				MTP_inputPeerChat(MTP_long(chatId.bare)),
+				result);
+			info.chats.erase(ranges::remove_if(info.chats, [&](
+					const Data::DialogInfo &chat) {
+				return (chat.migratedToChannelId != channelId);
+			}), end(info.chats));
+			appendSinglePeerDialogs(std::move(info));
+		}).fail(skip).send();
+	}).fail(skip).send();
 }
 
 void ApiWrap::appendSinglePeerDialogs(Data::DialogsInfo &&info) {
@@ -2197,50 +2232,137 @@ void ApiWrap::appendChatsSlice(
 }
 
 void ApiWrap::requestMessagesSlice() {
-	Expects(_chatProcess != nullptr);
-
-	const auto count = _chatProcess->info.messagesCountPerSplit[
-		_chatProcess->localSplitIndex];
-	if (!count) {
+	auto &process = *_chatProcess;
+	const auto index = process.localSplitIndex;
+	if (!_settings->hasDateLimits()
+		&& !process.info.messagesCountPerSplit[index]) {
 		startMessagesSlice({});
 		return;
 	}
+	const auto offsetDate = (process.largestIdPlusOne == 1
+		&& !process.info.onlyMyMessages)
+		? SinglePeerLowerBoundOffsetDate(*_settings)
+		: 0;
 	requestChatMessages(
-		_chatProcess->info.splits[_chatProcess->localSplitIndex],
-		_chatProcess->largestIdPlusOne,
+		process.info.splits[index],
+		process.largestIdPlusOne,
+		offsetDate,
 		-kMessagesSliceLimit,
 		kMessagesSliceLimit,
+		MessageDateLimits::Apply,
 		[=](const MTPmessages_Messages &result) {
-		Expects(_chatProcess != nullptr);
-
-		result.match([&](const MTPDmessages_messagesNotModified &data) {
-			error("Unexpected messagesNotModified received.");
-		}, [&](const auto &data) {
-			if constexpr (MTPDmessages_messages::Is<decltype(data)>()) {
-				_chatProcess->lastSlice = true;
+			if (result.type() == mtpc_messages_messagesNotModified) {
+				error("Unexpected messagesNotModified received.");
+				return;
 			}
-			startMessagesSlice(Data::ParseMessagesSlice(
-				_chatProcess->context,
-				data.vmessages(),
-				data.vusers(),
-				data.vchats(),
-				_chatProcess->info.relativePath));
+			const auto page = Data::InspectMessagePage(result, *_settings);
+			if (_chatProcess->start) {
+				const auto done = [=](int count) {
+					_chatProcess->info.messagesCountPerSplit[index] = count;
+					if (startChat()) {
+						consumeMessagesSlice(result, page);
+					}
+				};
+				countMessages(index, page, done);
+			} else {
+				consumeMessagesSlice(result, page);
+			}
 		});
+}
+
+void ApiWrap::consumeMessagesSlice(
+		const MTPmessages_Messages &result,
+		const Data::MessagePage &page) {
+	auto &process = *_chatProcess;
+	const auto dated = _settings->hasDateLimits();
+	const auto index = process.localSplitIndex;
+	const auto sender = process.info.onlyMyMessages;
+	process.lastSlice = !page.size || (page.complete && !(sender && dated));
+	if (dated) {
+		if (!page.ordered
+			|| (page.oldest && page.oldest < process.lastDate)) {
+			process.ordered = false;
+		}
+		if (process.ordered
+			&& _settings->singlePeerTill > 0
+			&& page.newest >= _settings->singlePeerTill) {
+			process.lastSlice = true;
+		}
+		if (page.newest) {
+			process.lastDate = page.newest;
+		}
+		process.included += page.included;
+		const auto expected = process.info.messagesCountPerSplit[index];
+		const auto confirmedEnd = sender
+			&& process.unfiltered
+			&& process.lastSlice
+			&& !page.included
+			&& process.included == expected;
+		if (process.known
+			&& !confirmedEnd
+			&& (!page.exact
+				|| !process.ordered
+				|| process.unfiltered
+				|| page.total != process.totals[index]
+				|| process.included > expected
+				|| (sender && page.included != page.size)
+				|| (process.lastSlice && process.included != expected))) {
+			process.known = false;
+			if (!process.fileProgress({ .messagesCountUnknown = true })) {
+				return;
+			}
+		}
+	}
+	result.match([](const MTPDmessages_messagesNotModified &) {
+		Unexpected("Unexpected messagesNotModified.");
+	}, [&](const auto &data) {
+		auto slice = Data::ParseMessagesSlice(
+			process.context,
+			data.vmessages(),
+			data.vusers(),
+			data.vchats(),
+			process.info.relativePath);
+		startMessagesSlice(std::move(slice));
 	});
 }
 
 void ApiWrap::requestChatMessages(
 		int splitIndex,
 		int offsetId,
+		int offsetDate,
 		int addOffset,
 		int limit,
-		FnMut<void(MTPmessages_Messages&&)> done) {
+		MessageDateLimits dateLimits,
+		FnMut<void(MTPmessages_Messages&&)> done,
+		Fn<void()> onProbeFailure) {
 	Expects(_chatProcess != nullptr);
 
+	const auto applyDateLimits = _chatProcess->info.onlyMyMessages
+		&& !_chatProcess->unfiltered
+		&& (dateLimits == MessageDateLimits::Apply)
+		&& _settings->hasDateLimits();
 	_chatProcess->requestDone = std::move(done);
 	const auto doneHandler = [=](MTPmessages_Messages &&result) {
 		Expects(_chatProcess != nullptr);
 
+		if (applyDateLimits && result.match(
+				[](const MTPDmessages_messagesNotModified &) {
+			return false;
+		}, [](const auto &data) {
+			return data.vmessages().v.isEmpty();
+		})) {
+			// Date filtering can hide an empty page's pagination cursor.
+			_chatProcess->unfiltered = true;
+			requestChatMessages(
+				splitIndex,
+				offsetId,
+				offsetDate,
+				addOffset,
+				limit,
+				MessageDateLimits::Ignore,
+				base::take(_chatProcess->requestDone));
+			return;
+		}
 		base::take(_chatProcess->requestDone)(std::move(result));
 	};
 	const auto splitsCount = int(_splits.size());
@@ -2263,8 +2385,10 @@ void ApiWrap::requestChatMessages(
 			MTPVector<MTPReaction>(), // saved_reaction
 			MTPint(), // top_msg_id
 			MTP_inputMessagesFilterEmpty(),
-			MTP_int(0), // min_date
-			MTP_int(0), // max_date
+			MTP_int(applyDateLimits
+				? SinglePeerLowerBoundOffsetDate(*_settings)
+				: 0), // min_date
+			MTP_int(applyDateLimits ? _settings->singlePeerTill : 0), // max_date
 			MTP_int(offsetId),
 			MTP_int(addOffset),
 			MTP_int(limit),
@@ -2275,8 +2399,8 @@ void ApiWrap::requestChatMessages(
 	} else {
 		splitRequest(realSplitIndex, MTPmessages_GetHistory(
 			realPeerInput,
-			MTP_int(offsetId),
-			MTP_int(0), // offset_date
+			MTP_int(offsetDate ? 0 : offsetId),
+			MTP_int(offsetDate),
 			MTP_int(addOffset),
 			MTP_int(limit),
 			MTP_int(0), // max_id
@@ -2285,6 +2409,10 @@ void ApiWrap::requestChatMessages(
 		)).fail([=](const MTP::Error &error) {
 			Expects(_chatProcess != nullptr);
 
+			if (onProbeFailure) {
+				onProbeFailure();
+				return true;
+			}
 			if (error.type() == u"CHANNEL_PRIVATE"_q) {
 				if (realPeerInput.type() == mtpc_inputPeerChannel
 					&& !_chatProcess->info.onlyMyMessages) {
@@ -2292,11 +2420,16 @@ void ApiWrap::requestChatMessages(
 					// Perhaps we just left / were kicked from channel.
 					// Just switch to only my messages.
 					_chatProcess->info.onlyMyMessages = true;
+					if (_settings->hasDateLimits()) {
+						_chatProcess->unfiltered = true;
+					}
 					requestChatMessages(
 						splitIndex,
 						offsetId,
+						0, // offset_date
 						addOffset,
 						limit,
+						dateLimits,
 						base::take(_chatProcess->requestDone));
 					return true;
 				}
@@ -2316,6 +2449,18 @@ void ApiWrap::startMessagesSlice(Data::MessagesSlice &&slice) {
 
 	if (slice.list.empty()) {
 		process->lastSlice = true;
+	} else {
+		if (_chatProcess) {
+			_chatProcess->largestIdPlusOne = slice.list.back().id + 1;
+		} else {
+			_topicProcess->offsetId = slice.list.back().id;
+		}
+		if (_settings->hasDateLimits()) {
+			std::erase_if(slice.list, [&](const Data::Message &message) {
+				return !message.date
+					|| Data::SkipMessageByDate(message, *_settings);
+			});
+		}
 	}
 	process->slice = std::move(slice);
 	process->hydrationIndex = 0;
@@ -2336,14 +2481,10 @@ void ApiWrap::resumeMessagesSlice() {
 		: static_cast<AbstractMessagesProcess*>(_chatProcess.get());
 	Expects(process->slice.has_value());
 
-	auto &list = process->slice->list;
+	const auto &list = process->slice->list;
 	while (process->hydrationIndex < list.size()) {
 		const auto index = process->hydrationIndex;
 		const auto &message = list[index];
-		if (Data::SkipMessageByDate(message, *_settings)) {
-			++process->hydrationIndex;
-			continue;
-		}
 		if (!message.richMessage || !message.richMessage->part) {
 			++process->hydrationIndex;
 			continue;
@@ -2396,12 +2537,12 @@ void ApiWrap::hydrateMessageDone(
 		error("Unexpected rich message hydration result.");
 		return;
 	}
-	auto &list = process->slice->list;
+	const auto &list = process->slice->list;
 	if (index < 0 || index >= list.size()) {
 		error("Unexpected rich message hydration result.");
 		return;
 	}
-	auto &message = list[index];
+	const auto &message = list[index];
 	if (message.id != rawId
 		|| !message.richMessage
 		|| !message.richMessage->part) {
@@ -2443,9 +2584,6 @@ void ApiWrap::collectMessagesCustomEmoji(const Data::MessagesSlice &slice) {
 		}
 	};
 	for (const auto &message : slice.list) {
-		if (Data::SkipMessageByDate(message, *_settings)) {
-			continue;
-		}
 		for (const auto &part : message.text) {
 			if (part.type == Data::TextPart::Type::CustomEmoji) {
 				collect(part.additional.toULongLong());
@@ -2544,9 +2682,7 @@ Data::FileOrigin ApiWrap::currentFileMessageOrigin() const {
 	return result;
 }
 
-std::optional<QByteArray> ApiWrap::getCustomEmoji(
-		Data::Message &message,
-		QByteArray &data) {
+std::optional<QByteArray> ApiWrap::getCustomEmoji(const QByteArray &data) {
 	if (const auto id = data.toULongLong()) {
 		const auto i = _resolvedCustomEmoji.find(id);
 		if (i == end(_resolvedCustomEmoji)) {
@@ -2563,7 +2699,6 @@ std::optional<QByteArray> ApiWrap::getCustomEmoji(
 			return true;
 		};
 		const auto policy = FilePolicy{
-			.message = &message,
 			.type = DocumentMediaType(document),
 			.controllingSize = document.file.size,
 		};
@@ -2591,7 +2726,7 @@ std::optional<QByteArray> ApiWrap::getCustomEmoji(
 
 bool ApiWrap::messageCustomEmojiReady(Data::Message &message) {
 	const auto resolve = [&](QByteArray &data) {
-		auto result = getCustomEmoji(message, data);
+		auto result = getCustomEmoji(data);
 		if (!result.has_value()) {
 			return false;
 		}
@@ -2737,12 +2872,6 @@ void ApiWrap::loadNextMessageFile() {
 	while (process.fileIndex < list.size()) {
 		const auto index = process.fileIndex;
 		auto &message = list[index];
-		if (Data::SkipMessageByDate(message, *_settings)) {
-			Expects(process.messageFileWork.empty());
-			Expects(process.messageFileWorkMessageIndex < 0);
-			++process.fileIndex;
-			continue;
-		}
 		if (!messageCustomEmojiReady(message)) {
 			return;
 		}
@@ -2759,7 +2888,6 @@ void ApiWrap::loadNextMessageFile() {
 			auto origin = currentFileMessageOrigin();
 			origin.richMessage = work.rich;
 			const auto policy = FilePolicy{
-				.message = &message,
 				.type = work.type,
 				.controllingSize = work.controllingSize,
 			};
@@ -2797,7 +2925,6 @@ void ApiWrap::finishMessagesSlice() {
 
 	auto slice = *base::take(_chatProcess->slice);
 	if (!slice.list.empty()) {
-		_chatProcess->largestIdPlusOne = slice.list.back().id + 1;
 		const auto splitIndex = _chatProcess->info.splits[
 			_chatProcess->localSplitIndex];
 		if (splitIndex < 0) {
@@ -2812,6 +2939,10 @@ void ApiWrap::finishMessagesSlice() {
 			< _chatProcess->info.splits.size())) {
 		_chatProcess->lastSlice = false;
 		_chatProcess->largestIdPlusOne = 1;
+		_chatProcess->included = 0;
+		_chatProcess->lastDate = 0;
+		_chatProcess->ordered = true;
+		_chatProcess->unfiltered = false;
 	}
 	if (!_chatProcess->lastSlice) {
 		requestMessagesSlice();
@@ -2862,17 +2993,6 @@ bool ApiWrap::loadMessageEmojiProgress(FileProgress progress) {
 	Expects(_chatProcess != nullptr);
 
 	return loadMessageFileProgress(_chatProcess->fileIndex, progress);
-}
-
-void ApiWrap::loadMessageEmojiDone(uint64 id, const QString &relativePath) {
-	const auto i = _resolvedCustomEmoji.find(id);
-	if (i != end(_resolvedCustomEmoji)) {
-		i->second.file.relativePath = relativePath;
-		if (relativePath.isEmpty()) {
-			i->second.file.skipReason = Data::File::SkipReason::Unavailable;
-		}
-	}
-	loadNextMessageFile();
 }
 
 bool ApiWrap::loadTopicEmojiProgress(FileProgress progress) {
@@ -2954,6 +3074,16 @@ void ApiWrap::requestTopicMessages(
 				_topicProcess->relativePath);
 		});
 
+		if (_settings->hasDateLimits()) {
+			if (_topicProcess->start(0)) {
+				if (rootSlice.list.empty()) {
+					requestTopicMessagesSlice();
+				} else {
+					startMessagesSlice(std::move(rootSlice));
+				}
+			}
+			return;
+		}
 		auto rootSlicePtr = std::make_shared<Data::MessagesSlice>(
 			std::move(rootSlice));
 
@@ -3125,13 +3255,6 @@ void ApiWrap::loadNextTopicMessageFile() {
 	while (process.fileIndex < list.size()) {
 		const auto index = process.fileIndex;
 		auto &message = list[index];
-		if (Data::SkipMessageByDate(message, *_settings)) {
-			Expects(process.messageFileWork.empty());
-			Expects(process.messageFileWorkIndex == 0);
-			Expects(process.messageFileWorkMessageIndex < 0);
-			++process.fileIndex;
-			continue;
-		}
 		if (!messageCustomEmojiReady(message)) {
 			return;
 		}
@@ -3151,7 +3274,6 @@ void ApiWrap::loadNextTopicMessageFile() {
 			};
 			origin.richMessage = work.rich;
 			const auto policy = FilePolicy{
-				.message = &message,
 				.type = work.type,
 				.controllingSize = work.controllingSize,
 			};
@@ -3191,7 +3313,6 @@ void ApiWrap::finishTopicMessagesSlice() {
 
 	auto slice = *base::take(_topicProcess->slice);
 	if (!slice.list.empty()) {
-		_topicProcess->offsetId = slice.list.back().id;
 		_topicProcess->processedCount += slice.list.size();
 		if (!_topicProcess->handleSlice(std::move(slice))) {
 			return;
@@ -3265,14 +3386,10 @@ bool ApiWrap::processFileLoad(
 	using SkipReason = Data::File::SkipReason;
 
 	Expects(_settings != nullptr);
-	Expects(policy.message != nullptr);
 	Expects(policy.type != MediaSettings::Type());
 
 	if (!file.relativePath.isEmpty()
 		|| file.skipReason != SkipReason::None) {
-		return true;
-	} else if (Data::SkipMessageByDate(*policy.message, *_settings)) {
-		file.skipReason = SkipReason::DateLimits;
 		return true;
 	} else if (!file.location && file.content.isEmpty()) {
 		file.skipReason = SkipReason::Unavailable;
@@ -3323,10 +3440,7 @@ bool ApiWrap::processFileLoad(
 		: story
 		? story->file().size
 		: file.size;
-	if (message && Data::SkipMessageByDate(*message, *_settings)) {
-		file.skipReason = SkipReason::DateLimits;
-		return true;
-	} else if (!story && (_settings->media.types & type) != type) {
+	if (!story && (_settings->media.types & type) != type) {
 		file.skipReason = SkipReason::FileType;
 		return true;
 	} else if (!story && fullSize > _settings->media.sizeLimit) {

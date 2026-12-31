@@ -7,36 +7,145 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "window/window_lock_widgets.h"
 
+#include "api/api_text_entities.h"
 #include "base/platform/base_platform_info.h"
 #include "base/call_delayed.h"
+#include "base/openssl_help.h"
 #include "base/system_unlock.h"
-#include "lang/lang_keys.h"
-#include "storage/storage_domain.h"
-#include "mainwindow.h"
 #include "core/application.h"
-#include "api/api_text_entities.h"
-#include "ui/text/text.h"
+#include "data/data_user.h"
+#include "info/profile/info_profile_values.h"
+#include "lang/lang_keys.h"
+#include "lottie/lottie_icon.h"
+#include "main/main_account.h"
+#include "main/main_domain.h"
+#include "main/main_session.h"
+#include "mainwindow.h"
+#include "settings/settings_common.h"
+#include "storage/storage_domain.h"
+#include "ui/controls/userpic_button.h"
+#include "ui/widgets/fields/password_input.h"
+#include "ui/widgets/menu/menu_action.h"
 #include "ui/widgets/buttons.h"
 #include "ui/widgets/checkbox.h"
-#include "ui/widgets/fields/password_input.h"
 #include "ui/widgets/labels.h"
+#include "ui/widgets/popup_menu.h"
 #include "ui/wrap/vertical_layout.h"
-#include "ui/toast/toast.h"
 #include "ui/ui_utility.h"
+#include "ui/vertical_list.h"
 #include "window/window_controller.h"
-#include "window/window_slide_animation.h"
 #include "window/window_session_controller.h"
-#include "main/main_domain.h"
+#include "window/window_slide_animation.h"
+
+#include "styles/style_boxes.h"
 #include "styles/style_layers.h"
 #include "styles/style_passcode_box.h"
+#include "styles/style_settings.h"
+#include "styles/style_window.h"
 #include "styles/style_window_lock_widgets.h"
+
+#include <QtCore/QThreadPool>
 
 namespace Window {
 namespace {
 
 constexpr auto kSystemUnlockDelay = crl::time(1000);
 
+void WarmUpChatListFonts(not_null<PasscodeLockWidget*> lock) {
+	// Keep the worker alive when unlocking destroys the lock screen.
+	const auto pool = lock->window()->lifetime().make_state<QThreadPool>();
+	// Warm up font fallback for bidi controls before showing chats.
+	const auto text = st::wrap_rtl(QString());
+	const auto finish = crl::guard(lock, [=] {
+		if (!lock->isVisible() || Core::App().domain().started()) {
+			return;
+		}
+		auto sample = Ui::Text::String();
+		sample.setText(st::defaultTextStyle, text);
+		sample.setText(st::semiboldTextStyle, text);
+	});
+	pool->start([
+		normal = QFont(st::normalFont),
+		semibold = QFont(st::semiboldFont),
+		text,
+		finish
+	] {
+		QFontMetricsF(normal).horizontalAdvance(text);
+		QFontMetricsF(semibold).horizontalAdvance(text);
+		crl::on_main(finish);
+	});
+}
+
 } // namespace
+
+PasscodeAttempt TryPasscode(
+		const QString &passcode,
+		Fn<void(bool correct)> done) {
+	if (passcode.isEmpty()) {
+		return PasscodeAttempt::Empty;
+	} else if (!passcodeCanTry()) {
+		return PasscodeAttempt::Flood;
+	}
+	auto utf8 = passcode.toUtf8();
+	const auto cleanse = gsl::finally([&] {
+		OPENSSL_cleanse(utf8.data(), utf8.size());
+	});
+	auto counted = [done = std::move(done)](bool correct) {
+		if (!correct && Core::App().passcodeLocked()) {
+			cSetPasscodeBadTries(cPasscodeBadTries() + 1);
+			cSetPasscodeLastTry(crl::now());
+		}
+		done(correct);
+	};
+	return Core::App().domain().tryPasscode(utf8, std::move(counted))
+		? PasscodeAttempt::Started
+		: PasscodeAttempt::Busy;
+}
+
+base::unique_qptr<Ui::PopupMenu> CreateAccountsMenu(
+		not_null<QWidget*> parent,
+		not_null<Main::Session*> current) {
+	const auto &st = st::popupMenuWithIcons;
+
+	auto result = base::make_unique_q<Ui::PopupMenu>(parent.get(), st);
+	const auto raw = result.get();
+	const auto accounts = current->domain().orderedAccounts();
+
+	for (const auto &account : accounts) {
+		if (!account->sessionExists()) {
+			continue;
+		}
+		const auto session = &account->session();
+		if (session == current) {
+			continue;
+		}
+		const auto user = session->user();
+		auto owned = base::make_unique_q<Ui::Menu::Action>(
+			raw->menu(),
+			raw->menu()->st(),
+			user->name(),
+			nullptr,
+			nullptr,
+			nullptr);
+		owned->setActionTriggered(crl::guard(session, [=] {
+			Core::App().domain().maybeActivate(account);
+		}));
+		const auto userpic = Ui::CreateChild<Ui::UserpicButton>(
+			owned.get(),
+			user,
+			st::lockSetupEmailUserpicSmall);
+		userpic->move(st.menu.itemIconPosition);
+		userpic->setAttribute(Qt::WA_TransparentForMouseEvents);
+		raw->addAction(std::move(owned));
+
+		account->sessionChanges(
+		) | rpl::on_next([=] {
+			raw->hideMenu(true);
+		}, raw->lifetime());
+	}
+
+	return result;
+}
 
 LockWidget::LockWidget(QWidget *parent, not_null<Controller*> window)
 : RpWidget(parent)
@@ -107,6 +216,12 @@ PasscodeLockWidget::PasscodeLockWidget(
 	_logout->setClickedCallback([=] {
 		window->showLogoutConfirmation();
 	});
+
+	if (!Core::App().domain().started()) {
+		paintRequest() | rpl::take(1) | rpl::on_next([=] {
+			crl::on_main(this, [=] { WarmUpChatListFonts(this); });
+		}, lifetime());
+	}
 
 	using namespace rpl::mappers;
 	if (Core::App().settings().systemUnlockEnabled()) {
@@ -258,30 +373,29 @@ void PasscodeLockWidget::paintContent(QPainter &p) {
 }
 
 void PasscodeLockWidget::submit() {
-	if (_passcode->text().isEmpty()) {
+	auto done = crl::guard(this, [=](bool correct) {
+		setDeriving(false);
+		if (correct) {
+			Core::App().unlockPasscode(); // Destroys this widget.
+		} else {
+			error();
+		}
+	});
+	switch (TryPasscode(_passcode->text(), std::move(done))) {
+	case PasscodeAttempt::Empty:
 		_passcode->showError();
 		return;
-	}
-	if (!passcodeCanTry()) {
+	case PasscodeAttempt::Flood:
 		_error = tr::lng_flood_error(tr::now);
 		_passcode->showError();
 		update();
 		return;
-	}
-
-	const auto passcode = _passcode->text().toUtf8();
-	auto &domain = Core::App().domain();
-	const auto correct = domain.started()
-		? domain.local().checkPasscode(passcode)
-		: (domain.start(passcode) == Storage::StartResult::Success);
-	if (!correct) {
-		cSetPasscodeBadTries(cPasscodeBadTries() + 1);
-		cSetPasscodeLastTry(crl::now());
-		error();
+	case PasscodeAttempt::Busy:
+		return;
+	case PasscodeAttempt::Started:
+		setDeriving(true);
 		return;
 	}
-
-	Core::App().unlockPasscode(); // Destroys this widget.
 }
 
 void PasscodeLockWidget::error() {
@@ -289,6 +403,18 @@ void PasscodeLockWidget::error() {
 	_passcode->selectAll();
 	_passcode->showError();
 	update();
+}
+
+void PasscodeLockWidget::setDeriving(bool deriving) {
+	_passcode->setDisabled(deriving);
+	_submit->setDisabled(deriving);
+	_submit->setAttribute(Qt::WA_TransparentForMouseEvents, deriving);
+	_submit->setTextFgOverride(deriving
+		? std::make_optional(st::passcodeSubmit.numbersTextFg->c)
+		: std::nullopt);
+	if (!deriving) {
+		_passcode->setFocusFast();
+	}
 }
 
 void PasscodeLockWidget::changed() {
@@ -307,6 +433,98 @@ void PasscodeLockWidget::resizeEvent(QResizeEvent *e) {
 void PasscodeLockWidget::setInnerFocus() {
 	LockWidget::setInnerFocus();
 	_passcode->setFocusFast();
+}
+
+SimLockWidget::SimLockWidget(QWidget *parent, not_null<Controller*> window)
+: LockWidget(parent, window)
+, _session(&window->sessionController()->session())
+, _layout(this) {
+	auto icon = Settings::CreateLottieIcon(
+		_layout,
+		{
+			.name = u"cloud_password/intro"_q,
+			.sizeOverride = st::normalBoxLottieSize,
+		},
+		{});
+	_layout->add(std::move(icon.widget));
+	base::call_delayed(
+		st::slideDuration,
+		this,
+		[animate = std::move(icon.animate)] {
+			animate(anim::repeat::once);
+		});
+
+	Ui::AddSkip(_layout, 3 * st::defaultVerticalListSkip);
+
+	_layout->add(
+		object_ptr<Ui::FlatLabel>(
+			_layout,
+			tr::lng_sim_lock_title(),
+			st::lockSetupEmailTitle),
+		style::al_top);
+
+	Ui::AddSkip(_layout, 2 * st::defaultVerticalListSkip);
+
+	auto phone = Info::Profile::PhoneValue(
+		_session->user()
+	) | rpl::map([](TextWithEntities value) {
+		return tr::bold(
+			value.text.replace(QChar(' '), QChar(QChar::Nbsp)));
+	});
+	_layout->add(
+		object_ptr<Ui::FlatLabel>(
+			_layout,
+			tr::lng_sim_lock_about(
+				lt_phone,
+				std::move(phone),
+				tr::marked),
+			st::settingLocalPasscodeDescription),
+		st::boxRowPadding,
+		style::al_top);
+
+	Ui::AddSkip(_layout, 4 * st::defaultVerticalListSkip);
+
+	if (_session->domain().accountsAuthedCount() > 1) {
+		_switch = _layout->add(
+			object_ptr<Ui::RoundButton>(
+				_layout,
+				tr::lng_sim_lock_switch(),
+				st::defaultBoxButton),
+			style::al_top);
+		_switch->setClickedCallback([=] { showAccountsMenu(); });
+
+		Ui::AddSkip(_layout);
+	}
+
+	const auto logout = _layout->add(
+		object_ptr<Ui::RoundButton>(
+			_layout,
+			tr::lng_settings_logout(),
+			st::attentionBoxButton),
+		style::al_top);
+	logout->setClickedCallback([=] {
+		if (!Core::App().passcodeLocked()
+			&& window->maybeSession() == _session) {
+			window->showLogoutConfirmation();
+		}
+	});
+
+	_layout->resizeToWidth(st::lockSetupEmailLabelMaxWidth);
+	rpl::combine(
+		sizeValue(),
+		_layout->heightValue()
+	) | rpl::on_next([=](QSize size, int height) {
+		_layout->move(
+			(size.width() - _layout->width()) / 2,
+			std::max((size.height() - height) / 2, 0));
+	}, lifetime());
+}
+
+void SimLockWidget::showAccountsMenu() {
+	_accountsMenu = CreateAccountsMenu(this, _session);
+	_accountsMenu->setForcedOrigin(Ui::PanelAnimation::Origin::TopLeft);
+	_accountsMenu->popup(
+		_switch->mapToGlobal(QPoint(0, _switch->height())));
 }
 
 TermsLock TermsLock::FromMTP(
@@ -466,7 +684,9 @@ void TermsBox::prepare() {
 
 void TermsBox::keyPressEvent(QKeyEvent *e) {
 	if (e->key() == Qt::Key_Enter || e->key() == Qt::Key_Return) {
-		_agreeClicks.fire({});
+		if (!e->isAutoRepeat()) {
+			triggerButton(0);
+		}
 	} else {
 		BoxContent::keyPressEvent(e);
 	}

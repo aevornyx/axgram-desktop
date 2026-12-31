@@ -8,22 +8,24 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "ui/controls/who_reacted_context_action.h"
 
 #include "base/call_delayed.h"
+#include "lang/lang_keys.h"
+#include "ui/chat/group_call_userpics.h"
+#include "ui/effects/ripple_animation.h"
+#include "ui/image/image_prepare.h"
+#include "ui/text/text_custom_emoji.h"
 #include "ui/widgets/menu/menu_action.h"
 #include "ui/widgets/popup_menu.h"
-#include "ui/effects/ripple_animation.h"
-#include "ui/chat/group_call_userpics.h"
-#include "ui/image/image_prepare.h"
-#include "ui/round_rect.h"
-#include "ui/text/text_custom_emoji.h"
 #include "ui/emoji_config.h"
 #include "ui/painter.h"
 #include "ui/power_saving.h"
+#include "ui/round_rect.h"
 #include "ui/ui_utility.h"
-#include "lang/lang_keys.h"
+
 #include "styles/style_basic.h"
 #include "styles/style_chat.h"
 #include "styles/style_chat_helpers.h"
 #include "styles/style_menu_icons.h"
+#include "styles/style_widgets.h"
 
 #include <QtCore/QLocale>
 
@@ -96,9 +98,6 @@ public:
 		Fn<void()> showAllChosen,
 		Fn<void(WhoReadParticipant)> moderateReactionChosen);
 
-	bool isEnabled() const override;
-	not_null<QAction*> action() const override;
-
 	void handleKeyPress(not_null<QKeyEvent*> e) override;
 
 protected:
@@ -108,7 +107,7 @@ protected:
 	int contentHeight() const override;
 
 private:
-	void paint(Painter &p);
+	void paint(QPainter &p);
 
 	void updateUserpicsFromContent();
 	void resolveMinWidth();
@@ -117,7 +116,6 @@ private:
 	void populateSubmenu();
 
 	const not_null<PopupMenu*> _parentMenu;
-	const not_null<QAction*> _dummyAction;
 	const Fn<void(WhoReadParticipant)> _participantChosen;
 	const Fn<void()> _showAllChosen;
 	const Fn<void(WhoReadParticipant)> _moderateReactionChosen;
@@ -145,9 +143,6 @@ public:
 		rpl::producer<WhoReadContent> content,
 		Fn<void()> showOrPremium);
 
-	bool isEnabled() const override;
-	not_null<QAction*> action() const override;
-
 protected:
 	QPoint prepareRippleStartPosition() const override;
 	QImage prepareRippleMask() const override;
@@ -155,7 +150,7 @@ protected:
 	int contentHeight() const override;
 
 private:
-	void paint(Painter &p);
+	void paint(QPainter &p);
 	void resizeEvent(QResizeEvent *e) override;
 
 	void resolveMinWidth();
@@ -163,7 +158,6 @@ private:
 	void refreshDimensions();
 
 	const not_null<PopupMenu*> _parentMenu;
-	const not_null<QAction*> _dummyAction;
 	const Fn<void()> _showOrPremium;
 	const style::Menu &_st;
 
@@ -230,7 +224,7 @@ struct CloseBadgeCache {
 	badge.setDevicePixelRatio(ratio);
 	badge.fill(Qt::transparent);
 	{
-		Painter p(&badge);
+		auto p = QPainter(&badge);
 		auto hq = PainterHighQualityEnabler(p);
 		auto shadow = shadowColor->c;
 		shadow.setAlphaF(shadow.alphaF() * 0.18);
@@ -241,7 +235,7 @@ struct CloseBadgeCache {
 	badge = Images::Blur(std::move(badge), true);
 	badge.setDevicePixelRatio(ratio);
 	{
-		Painter p(&badge);
+		auto p = QPainter(&badge);
 		auto hq = PainterHighQualityEnabler(p);
 		p.setPen(Qt::NoPen);
 		p.setBrush(fill);
@@ -289,7 +283,6 @@ Action::Action(
 	Fn<void(WhoReadParticipant)> moderateReactionChosen)
 : ItemBase(parentMenu->menu(), parentMenu->menu()->st())
 , _parentMenu(parentMenu)
-, _dummyAction(CreateChild<QAction>(parentMenu->menu().get()))
 , _participantChosen(std::move(participantChosen))
 , _showAllChosen(std::move(showAllChosen))
 , _moderateReactionChosen(std::move(moderateReactionChosen))
@@ -312,6 +305,7 @@ Action::Action(
 		_appeared = force || ((crl::now() - now) >= delay);
 	};
 
+	setEnabled(false);
 	setAcceptBoth(true);
 	fitToMenuWidth();
 
@@ -328,8 +322,9 @@ Action::Action(
 		updateUserpicsFromContent();
 		refreshText();
 		refreshDimensions();
+		setEnabled(!_content.participants.empty()
+			|| (_content.state == WhoReadState::MyHidden));
 		setPointerCursor(isEnabled());
-		_dummyAction->setEnabled(isEnabled());
 		if (!isEnabled()) {
 			setSelected(false);
 		}
@@ -347,7 +342,7 @@ Action::Action(
 
 	paintRequest(
 	) | rpl::on_next([=] {
-		Painter p(this);
+		auto p = QPainter(this);
 		paint(p);
 	}, lifetime());
 
@@ -438,21 +433,19 @@ void Action::updateUserpicsFromContent() {
 void Action::populateSubmenu() {
 	if (_content.participants.size() < 1) {
 		_submenu.clear();
-		_parentMenu->removeSubmenu(action());
+		_parentMenu->removeSubmenu(this);
 		if (!isEnabled()) {
 			setSelected(false);
 		}
 		return;
 	}
 
-	const auto submenu = _parentMenu->ensureSubmenu(
-		action(),
-		st::whoReadMenu);
+	const auto submenu = _parentMenu->ensureSubmenu(this, st::whoReadMenu);
 	_submenu.populate(submenu, _content);
 	_parentMenu->checkSubmenuShow();
 }
 
-void Action::paint(Painter &p) {
+void Action::paint(QPainter &p) {
 	const auto enabled = isEnabled();
 	const auto selected = isSelected();
 	if (selected && _st.itemBgOver->c.alpha() < 255) {
@@ -584,15 +577,6 @@ void Action::refreshDimensions() {
 	_textWidth = w - (goodWidth - textWidth);
 }
 
-bool Action::isEnabled() const {
-	return !_content.participants.empty()
-		|| (_content.state == WhoReadState::MyHidden);
-}
-
-not_null<QAction*> Action::action() const {
-	return _dummyAction;
-}
-
 QPoint Action::prepareRippleStartPosition() const {
 	return mapFromGlobal(QCursor::pos());
 }
@@ -621,12 +605,12 @@ WhenAction::WhenAction(
 	Fn<void()> showOrPremium)
 : ItemBase(parentMenu->menu(), parentMenu->menu()->st())
 , _parentMenu(parentMenu)
-, _dummyAction(CreateChild<QAction>(parentMenu->menu().get()))
 , _showOrPremium(std::move(showOrPremium))
 , _st(parentMenu->menu()->st())
 , _height(st::whenReadPadding.top()
 		+ st::whenReadStyle.font->height
 		+ st::whenReadPadding.bottom()) {
+	setEnabled(false);
 	setAcceptBoth(true);
 	fitToMenuWidth();
 
@@ -636,8 +620,8 @@ WhenAction::WhenAction(
 		_content = content;
 		refreshText();
 		refreshDimensions();
+		setEnabled(_content.state == WhoReadState::MyHidden);
 		setPointerCursor(isEnabled());
-		_dummyAction->setEnabled(isEnabled());
 		if (!isEnabled()) {
 			setSelected(false);
 		}
@@ -649,7 +633,7 @@ WhenAction::WhenAction(
 
 	paintRequest(
 	) | rpl::on_next([=] {
-		Painter p(this);
+		auto p = QPainter(this);
 		paint(p);
 	}, lifetime());
 
@@ -702,7 +686,7 @@ void WhenAction::resolveMinWidth() {
 	setMinWidth(maxWidth);
 }
 
-void WhenAction::paint(Painter &p) {
+void WhenAction::paint(QPainter &p) {
 	const auto loading = !isEnabled() && _content.participants.empty();
 	const auto selected = isSelected();
 	if (selected && _st.itemBgOver->c.alpha() < 255) {
@@ -804,14 +788,6 @@ void WhenAction::refreshDimensions() {
 	}
 }
 
-bool WhenAction::isEnabled() const {
-	return (_content.state == WhoReadState::MyHidden);
-}
-
-not_null<QAction*> WhenAction::action() const {
-	return _dummyAction;
-}
-
 QPoint WhenAction::prepareRippleStartPosition() const {
 	const auto result = mapFromGlobal(QCursor::pos());
 	return _showRect.contains(result)
@@ -838,7 +814,6 @@ WhoReactedEntryAction::WhoReactedEntryAction(
 	const style::Menu &st,
 	Data &&data)
 : ItemBase(parent, st)
-, _dummyAction(CreateChild<QAction>(parent.get()))
 , _customEmojiFactory(std::move(customEmojiFactory))
 , _st(st)
 , _height(st::defaultWhoRead.photoSkip * 2 + st::defaultWhoRead.photoSize) {
@@ -848,9 +823,7 @@ WhoReactedEntryAction::WhoReactedEntryAction(
 	setData(std::move(data));
 
 	paintRequest(
-	) | rpl::on_next([=] {
-		paint(Painter(this));
-	}, lifetime());
+	) | rpl::on_next([=] { paint(QPainter(this)); }, lifetime());
 
 	enableMouseSelecting();
 	selects(
@@ -878,14 +851,6 @@ WhoReactedEntryAction::WhoReactedEntryAction(
 		invalidateCloseCache();
 		update();
 	}, lifetime());
-}
-
-not_null<QAction*> WhoReactedEntryAction::action() const {
-	return _dummyAction.get();
-}
-
-bool WhoReactedEntryAction::isEnabled() const {
-	return true;
 }
 
 int WhoReactedEntryAction::contentHeight() const {
@@ -1013,9 +978,9 @@ void WhoReactedEntryAction::refreshCloseGeometry() {
 		return;
 	}
 	_closeRect = QRect(
-		width() - st::whoReadClose.width,
+		width() - _scrollBarSkip - st::whoReadClose.width,
 		0,
-		st::whoReadClose.width,
+		_scrollBarSkip + st::whoReadClose.width,
 		st::whoReadClose.height);
 }
 
@@ -1068,20 +1033,8 @@ void WhoReactedEntryAction::setData(Data &&data) {
 			{ .repaint = [=] { update(); } })
 		: nullptr;
 	const auto ratio = style::DevicePixelRatio();
-	const auto size = Emoji::GetSizeNormal() / ratio;
-	_customSize = Text::AdjustCustomEmojiSize(size);
-	const auto textWidth = std::max(
-		_text.maxWidth(),
-		st::whoReadDateSkip + _date.maxWidth());
-	const auto &padding = _st.itemPadding;
-	const auto rightSkip = padding.right()
-		+ (_custom ? (size + padding.right()) : 0);
-	const auto goodWidth = st::defaultWhoRead.nameLeft
-		+ textWidth
-		+ rightSkip;
-	const auto w = std::clamp(goodWidth, _st.widthMin, _st.widthMax);
-	_textWidth = w - (goodWidth - textWidth);
-	setMinWidth(w);
+	_customSize = Text::AdjustCustomEmojiSize(Emoji::GetSizeNormal() / ratio);
+	refreshDimensions();
 	refreshCloseGeometry();
 	refreshCloseMouseTracking();
 	invalidateCloseCache();
@@ -1089,7 +1042,36 @@ void WhoReactedEntryAction::setData(Data &&data) {
 	update();
 }
 
-void WhoReactedEntryAction::paint(Painter &&p) {
+void WhoReactedEntryAction::refreshDimensions() {
+	const auto ratio = style::DevicePixelRatio();
+	const auto size = Emoji::GetSizeNormal() / ratio;
+	const auto textWidth = std::max(
+		_text.maxWidth(),
+		st::whoReadDateSkip + _date.maxWidth());
+	const auto &padding = _st.itemPadding;
+	const auto rightSkip = padding.right()
+		+ _scrollBarSkip
+		+ (_custom ? (size + padding.right()) : 0);
+	const auto goodWidth = st::defaultWhoRead.nameLeft
+		+ textWidth
+		+ rightSkip;
+	const auto w = std::clamp(goodWidth, _st.widthMin, _st.widthMax);
+	_textWidth = w - (goodWidth - textWidth);
+	setMinWidth(w);
+}
+
+void WhoReactedEntryAction::setScrollBarSkip(int skip) {
+	if (_scrollBarSkip == skip) {
+		return;
+	}
+	_scrollBarSkip = skip;
+	refreshDimensions();
+	refreshCloseGeometry();
+	invalidateCloseCache();
+	update();
+}
+
+void WhoReactedEntryAction::paint(QPainter &&p) {
 	const auto enabled = isEnabled();
 	const auto badgeShown = closeAffordanceActive();
 	const auto closeHovered = badgeShown && _closeHovered;
@@ -1218,7 +1200,11 @@ void WhoReactedEntryAction::paint(Painter &&p) {
 			.textColor = (selected ? _st.itemFgOver : _st.itemFg)->c,
 			.now = crl::now(),
 			.position = QPoint(
-				width() - _st.itemPadding.right() - size + skip,
+				(width()
+					- _scrollBarSkip
+					- _st.itemPadding.right()
+					- size
+					+ skip),
 				(height() - _customSize) / 2),
 			.paused = inactive || On(PowerSaving::kEmojiChat),
 		});
@@ -1244,7 +1230,11 @@ void WhoReactedEntryAction::paint(Painter &&p) {
 			: st::whoReadClose.icon;
 		icon.paint(
 			p,
-			WhoReactedCloseIconPosition(_closeRect, icon),
+			WhoReactedCloseIconPosition(
+				QRect(
+					_closeRect.topLeft(),
+					QSize(st::whoReadClose.width, _closeRect.height())),
+				icon),
 			width());
 	}
 }
@@ -1304,6 +1294,39 @@ void WhoReactedListMenu::clear() {
 	_actions.clear();
 }
 
+void WhoReactedListMenu::applyScrollBarSkip(not_null<PopupMenu*> menu) {
+	const auto skip = [&] {
+		if (!_moderateReactionChosen) {
+			return 0;
+		}
+		const auto &menuSt = menu->st();
+		const auto content = menu->menu()->height()
+			+ menuSt.scrollPadding.top()
+			+ menuSt.scrollPadding.bottom();
+		// style::PopupMenu has no scroll field, PopupMenu hardcodes it.
+		return (content > menu->inner().height())
+			? st::defaultMultiSelect.scroll.width
+			: 0;
+	}();
+	_minimalWidth = 0;
+	for (const auto &action : _actions) {
+		action->setScrollBarSkip(skip);
+		accumulate_max(_minimalWidth, action->minWidth());
+	}
+	applyMinimalWidth();
+}
+
+void WhoReactedListMenu::applyMinimalWidth() {
+	if (!_minimalWidth) {
+		return;
+	}
+	for (const auto &action : _actions) {
+		if (action->minWidth() < _minimalWidth) {
+			action->setMinWidth(_minimalWidth);
+		}
+	}
+}
+
 void WhoReactedListMenu::populate(
 		not_null<PopupMenu*> menu,
 		const WhoReadContent &content,
@@ -1335,7 +1358,7 @@ void WhoReactedListMenu::populate(
 				menu->menu()->st(),
 				std::move(data));
 			_actions.push_back(item.get());
-			const auto count = int(menu->actions().size());
+			const auto count = int(menu->items().size());
 			if (addedToBottom > 0 && addedToBottom <= count) {
 				menu->insertAction(count - addedToBottom, std::move(item));
 			} else {
@@ -1376,6 +1399,7 @@ void WhoReactedListMenu::populate(
 	if (!addedToBottom && appendBottomActions) {
 		appendBottomActions();
 	}
+	applyScrollBarSkip(menu);
 }
 
 } // namespace Ui

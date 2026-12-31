@@ -15,6 +15,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 namespace MTP::details {
 
 bool DumpToTextCore(DumpToTextBuffer &to, const mtpPrime *&from, const mtpPrime *end, mtpTypeId cons, uint32 level, mtpPrime vcons) {
+	const auto hidden = base::take(to.hideLeaf);
 	switch (mtpTypeId(cons)) {
 	case mtpc_int: {
 		MTPint value;
@@ -59,6 +60,10 @@ bool DumpToTextCore(DumpToTextBuffer &to, const mtpPrime *&from, const mtpPrime 
 	case mtpc_string: {
 		MTPstring value;
 		if (value.read(from, end, cons)) {
+			if (hidden) {
+				to.add("[HIDDEN]");
+				return true;
+			}
 			auto strUtf8 = value.v;
 			auto str = QString::fromUtf8(strUtf8);
 			if (str.toUtf8() == strUtf8) {
@@ -163,6 +168,9 @@ bool DumpToTextCore(DumpToTextBuffer &to, const mtpPrime *&from, const mtpPrime 
 QString DumpToText(const mtpPrime *&from, const mtpPrime *end) {
 	DumpToTextBuffer to;
 	[[maybe_unused]] bool result = DumpToTextType(to, from, end, mtpc_core_message);
+	// WHY: Debugging requires full structure; never hide objects or containers.
+	// Only leaf values named in codegen_scheme.py's dumpToText.hiddenValues are
+	// hidden, at any depth; lib_tl's codegen fails on an entry it cannot hide.
 	return QString::fromUtf8(to.p, to.size);
 }
 

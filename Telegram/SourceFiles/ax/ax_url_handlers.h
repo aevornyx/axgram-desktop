@@ -9,6 +9,8 @@
 #include "base/qthelp_regex.h"
 #include "window/window_session_controller.h"
 
+#include <QtCore/QUrl>
+
 namespace AxUrlHandlers {
 
 using Match = qthelp::RegularExpressionMatch;
@@ -33,6 +35,9 @@ bool HandleAxSettings(
 	const Match &match,
 	const QVariant &context);
 
-bool TryHandleSpotify(const QString &url);
+[[nodiscard]] bool TryHandleSpotify(const QString &url);
 
-}
+[[nodiscard]] bool IsWebUrl(const QUrl &url);
+[[nodiscard]] bool IsUnsafeExternalUrl(const QString &url);
+
+} // namespace AxUrlHandlers

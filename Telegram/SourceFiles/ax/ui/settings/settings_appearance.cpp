@@ -14,16 +14,26 @@
 #include "ui/widgets/color_editor.h"
 #include "ui/layers/generic_box.h"
 #include "ax/ax_ui_settings.h"
+#include "api/api_news_feed.h"
 #include "ax/ui/boxes/font_selector.h"
 #include "ax/ui/components/avatar_corners_preview.h"
 #include "ax/ui/components/icon_picker.h"
 #include "ax/ui/settings/ax_builder.h"
 #include "ax/ui/settings/settings_ax_utils.h"
 #include "ax/ui/settings/settings_main.h"
+#include "ax/ax_settings.h"
+#include "ax/ax_ui_settings.h"
 #include "inline_bots/bot_attach_web_view.h"
+#include "main/main_app_config.h"
 #include "main/main_session.h"
 #include "settings/settings_builder.h"
 #include "settings/settings_common.h"
+#include "ui/widgets/labels.h"
+#include "ui/wrap/padding_wrap.h"
+#include "ui/wrap/vertical_layout.h"
+#include "ui/painter.h"
+#include "window/window_session_controller.h"
+
 #include "styles/style_ax_icons.h"
 #include "styles/style_ax_styles.h"
 #include "styles/style_dialogs.h"
@@ -37,6 +47,7 @@
 #include "ui/wrap/vertical_layout.h"
 #include "window/window_session_controller.h"
 #include "window/themes/window_theme.h"
+#include "styles/style_wallet.h"
 
 namespace Settings {
 
@@ -93,18 +104,17 @@ void BuildAppIcon(SectionBuilder &builder, AxSectionBuilder &ax) {
 	builder.addSkip();
 	builder.addDividerText(tr::ax_HideNotificationBadgeDescription());
 	builder.addSkip();
-#else
-    builder.addDivider();
-    builder.addSkip();
-#endif
+#else // Q_OS_WIN || Q_OS_MAC
+	builder.addDivider();
+	builder.addSkip();
+#endif // Q_OS_WIN || Q_OS_MAC
 }
 
 void BuildAvatarCorners(SectionBuilder &builder, AxSectionBuilder &ax) {
-	auto *settings = &AxSettings::getInstance();
+	const auto settings = &AxSettings::getInstance();
 	const auto controller = builder.controller();
 
-	const auto mapRadius = [](int val)
-	{
+	const auto mapRadius = [](int val) {
 		if (val == 0) {
 			return tr::ax_AvatarCornersSquare(tr::now).toUpper();
 		} else if (val == AxUiSettings::kMaxAvatarCorners) {
@@ -159,8 +169,8 @@ void BuildAvatarCorners(SectionBuilder &builder, AxSectionBuilder &ax) {
 		};
 	});
 
-	auto *previewRaw = static_cast<AvatarCornersPreview*>(nullptr);
-	builder.add([&](const Builder::WidgetContext &ctx) -> SectionBuilder::WidgetToAdd {
+	auto previewRaw = static_cast<AvatarCornersPreview*>(nullptr);
+	builder.add([&](const WidgetContext &ctx) -> SectionBuilder::WidgetToAdd {
 		auto preview = object_ptr<AvatarCornersPreview>(
 			ctx.container,
 			controller);
@@ -204,7 +214,7 @@ void BuildAvatarCorners(SectionBuilder &builder, AxSectionBuilder &ax) {
 }
 
 void BuildAppearance(SectionBuilder &builder, AxSectionBuilder &ax) {
-	auto *settings = &AxSettings::getInstance();
+	const auto settings = &AxSettings::getInstance();
 
 	builder.addSubsectionTitle(tr::ax_CategoryAppearance());
 
@@ -336,10 +346,12 @@ void BuildAppearance(SectionBuilder &builder, AxSectionBuilder &ax) {
 		.id = u"ax/monoFont"_q,
 		.title = tr::ax_MonospaceFont(),
 		.st = &st::settingsButtonNoIcon,
-		.label = rpl::single(
-			settings->monoFont().isEmpty()
-				? tr::ax_FontDefault(tr::now)
-				: settings->monoFont()),
+		.label = rpl::combine(
+			settings->monoFontValue(),
+			tr::ax_FontDefault()
+		) | rpl::map([](const QString &font, const QString &fallback) {
+			return font.isEmpty() ? fallback : font;
+		}),
 		.onClick = [=] {
 			AxUi::FontSelectorBox::Show(
 				controller,
@@ -390,7 +402,7 @@ void BuildTrayElements(SectionBuilder &builder, AxSectionBuilder &ax) {
 		.getter = &AxSettings::showStreamerToggleInTray,
 		.setter = &AxSettings::setShowStreamerToggleInTray,
 	});
-#endif
+#endif // Q_OS_WIN || Q_OS_MAC
 
 	ax.addSectionDivider();
 }
@@ -466,6 +478,24 @@ void BuildDrawerElements(SectionBuilder &builder, AxSectionBuilder &ax) {
 		.setter = &AxSettings::setShowSReadToggleInDrawer,
 		.icon = { &st::axSReadMenuIcon },
 	});
+	if (controller && controller->session().appConfig().walletAvailable()) {
+		ax.addSettingToggle({
+			.id = u"ax/showMoneyInDrawer"_q,
+			.title = tr::lng_wallet_menu(),
+			.getter = &AxSettings::showMoneyInDrawer,
+			.setter = &AxSettings::setShowMoneyInDrawer,
+			.icon = { &st::walletMenuIcon },
+		});
+	}
+	if (controller && Api::NewsAvailable(&controller->session())) {
+		ax.addSettingToggle({
+			.id = u"ax/showNewsInDrawer"_q,
+			.title = tr::lng_menu_news(),
+			.getter = &AxSettings::showNewsInDrawer,
+			.setter = &AxSettings::setShowNewsInDrawer,
+			.icon = { &st::menuIconNews },
+		});
+	}
 	ax.addSettingToggle({
 		.id = u"ax/showNightModeToggleInDrawer"_q,
 		.title = tr::lng_menu_night_mode(),
@@ -489,7 +519,7 @@ void BuildDrawerElements(SectionBuilder &builder, AxSectionBuilder &ax) {
 		.setter = &AxSettings::setShowStreamerToggleInDrawer,
 		.icon = { &st::axStreamerModeMenuIcon },
 	});
-#endif
+#endif // Q_OS_WIN || Q_OS_MAC
 
 	builder.addSkip();
 }
@@ -519,8 +549,8 @@ rpl::producer<QString> AxAppearance::title() {
 }
 
 AxAppearance::AxAppearance(
-	QWidget *parent,
-	not_null<Window::SessionController*> controller)
+		QWidget *parent,
+		not_null<Window::SessionController*> controller)
 : Section(parent, controller) {
 	setupContent();
 }

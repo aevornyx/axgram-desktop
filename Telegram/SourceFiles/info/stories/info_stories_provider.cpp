@@ -7,9 +7,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "info/stories/info_stories_provider.h"
 
-#include "info/media/info_media_widget.h"
-#include "info/media/info_media_list_section.h"
-#include "info/info_controller.h"
+#include "core/application.h"
 #include "data/data_changes.h"
 #include "data/data_channel.h"
 #include "data/data_document.h"
@@ -17,13 +15,16 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "data/data_session.h"
 #include "data/data_stories.h"
 #include "data/data_stories_ids.h"
-#include "main/main_account.h"
-#include "main/main_session.h"
+#include "history/history.h"
 #include "history/history_item.h"
 #include "history/history_item_helpers.h"
-#include "history/history.h"
-#include "core/application.h"
+#include "info/media/info_media_list_section.h"
+#include "info/media/info_media_widget.h"
+#include "info/info_controller.h"
 #include "layout/layout_selection.h"
+#include "main/main_account.h"
+#include "main/main_session.h"
+
 #include "styles/style_info.h"
 
 namespace Info::Stories {
@@ -158,7 +159,7 @@ void Provider::checkPreload(
 		if (!preloadRequired) {
 			auto delta = _slice.distance(_aroundId, id);
 			Assert(delta != std::nullopt);
-			preloadRequired = (qAbs(*delta) >= minIdDelta);
+			preloadRequired = (std::abs(*delta) >= minIdDelta);
 		}
 		if (preloadRequired) {
 			_idsLimit = preloadIdsLimit;
@@ -268,7 +269,11 @@ rpl::producer<not_null<BaseLayout*>> Provider::layoutRemoved() {
 }
 
 BaseLayout *Provider::lookupLayout(const HistoryItem *item) {
-	return nullptr;
+	if (!item || !isMyItem(item)) {
+		return nullptr;
+	}
+	const auto i = _layouts.find(StoryIdFromMsgId(item->id));
+	return (i != end(_layouts)) ? i->second.item.get() : nullptr;
 }
 
 bool Provider::isMyItem(not_null<const HistoryItem*> item) {
@@ -278,20 +283,31 @@ bool Provider::isMyItem(not_null<const HistoryItem*> item) {
 bool Provider::isAfter(
 		not_null<const HistoryItem*> a,
 		not_null<const HistoryItem*> b) {
-	return (a->id < b->id);
+	const auto first = lookupLayout(a);
+	const auto second = lookupLayout(b);
+	return first && second && (first->position() > second->position());
 }
 
 void Provider::storyRemoved(not_null<Data::Story*> story) {
 	Expects(story->peer() == _peer);
 
-	if (const auto i = _layouts.find(story->id()); i != end(_layouts)) {
-		_peer->owner().stories().unregisterPolling(
-			story,
-			Data::Stories::Polling::Chat);
+	const auto id = story->id();
+	if (const auto i = _layouts.find(id); i != end(_layouts)) {
 		_layoutRemoved.fire(i->second.item.get());
-		_layouts.erase(i);
+		// The list widget handles layoutRemoved() synchronously and may
+		// refresh its height from there, which can reach refreshViewer()
+		// -> refreshRows() -> fillSections() -> clearStaleLayouts() before
+		// we get back here, erasing this very entry (and unregistering
+		// its polling), so look it up again and unregister only if we
+		// are the ones erasing it.
+		if (const auto j = _layouts.find(id); j != end(_layouts)) {
+			_peer->owner().stories().unregisterPolling(
+				story,
+				Data::Stories::Polling::Chat);
+			_layouts.erase(j);
+		}
 	}
-	_items.remove(story->id());
+	_items.remove(id);
 }
 
 BaseLayout *Provider::getLayout(
@@ -404,23 +420,18 @@ void Provider::applyDragSelection(
 		bool skipFrom,
 		not_null<const HistoryItem*> tillItem,
 		bool skipTill) {
-	const auto fromId = fromItem->id - (skipFrom ? 1 : 0);
-	const auto tillId = tillItem->id - (skipTill ? 0 : 1);
-	for (auto i = selected.begin(); i != selected.end();) {
-		const auto itemId = i->first->id;
-		if (itemId > fromId || itemId <= tillId) {
-			i = selected.erase(i);
-		} else {
-			++i;
-		}
+	selected.clear();
+	const auto from = lookupLayout(fromItem);
+	const auto till = lookupLayout(tillItem);
+	if (!from || !till) {
+		return;
 	}
-	for (auto &layoutItem : _layouts) {
-		const auto storyId = layoutItem.first;
-		const auto id = StoryIdToMsgId(storyId);
-		if (id <= fromId && id > tillId) {
-			const auto i = _items.find(storyId);
-			Assert(i != end(_items));
-			const auto item = i->second.get();
+	const auto first = from->position() + (skipFrom ? 1 : 0);
+	const auto last = till->position() - (skipTill ? 1 : 0);
+	for (const auto &[id, layout] : _layouts) {
+		const auto position = layout.item->position();
+		if (position >= first && position <= last) {
+			const auto item = layout.item->getItem();
 			ChangeItemSelection(
 				selected,
 				item,

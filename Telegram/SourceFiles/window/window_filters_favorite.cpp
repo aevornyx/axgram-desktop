@@ -17,6 +17,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "core/click_handler_types.h"
 #include "core/core_settings.h"
 #include "core/local_url_handlers.h"
+#include "data/stickers/data_stickers.h"
+#include "data/stickers/data_stickers_set.h"
 #include "data/data_changes.h"
 #include "data/data_file_origin.h"
 #include "data/data_msg_id.h"
@@ -26,24 +28,23 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "data/data_session.h"
 #include "data/data_types.h"
 #include "data/data_user.h"
-#include "data/stickers/data_stickers.h"
-#include "data/stickers/data_stickers_set.h"
 #include "lang/lang_keys.h"
 #include "main/main_session.h"
-#include "ui/basic_click_handlers.h"
-#include "ui/dynamic_image.h"
-#include "ui/dynamic_thumbnails.h"
 #include "ui/layers/generic_box.h"
-#include "ui/painter.h"
 #include "ui/widgets/fields/input_field.h"
 #include "ui/widgets/menu/menu_add_action_callback.h"
 #include "ui/widgets/menu/menu_add_action_callback_factory.h"
 #include "ui/widgets/popup_menu.h"
+#include "ui/basic_click_handlers.h"
+#include "ui/dynamic_image.h"
+#include "ui/dynamic_thumbnails.h"
 #include "window/window_session_controller.h"
+
 #include "styles/style_filter_icons.h"
 #include "styles/style_menu_icons.h"
 #include "styles/style_widgets.h"
 
+#include <QtGui/QPainter>
 #include <QtGui/QtEvents>
 
 namespace Window {
@@ -193,8 +194,9 @@ struct KnownContent {
 const char kOptionFolderFavoriteLink[] = "folder-favorite-link";
 
 bool ValidFolderFavoriteLink(const QString &link) {
-	return Core::TryConvertUrlToLocal(link.trimmed())
-		.startsWith(u"tg://"_q, Qt::CaseInsensitive);
+	const auto local = Core::TryConvertUrlToLocal(link.trimmed());
+	return local.startsWith(u"tg://"_q, Qt::CaseInsensitive)
+		|| Core::IsGetPremiumLocalUrl(local);
 }
 
 void EditFolderFavoriteLinkBox(not_null<Ui::GenericBox*> box) {
@@ -204,6 +206,9 @@ void EditFolderFavoriteLinkBox(not_null<Ui::GenericBox*> box) {
 		st::defaultInputField,
 		tr::lng_info_link_label(),
 		FavoriteLink.value()));
+	field->setInputMethodHints(Qt::ImhUrlCharactersOnly
+		| Qt::ImhNoAutoUppercase
+		| Qt::ImhNoPredictiveText);
 	box->setFocusCallback([=] { field->setFocusFast(); });
 	const auto submit = [=] {
 		const auto link = field->getLastText().trimmed();
@@ -275,7 +280,7 @@ int FolderFavoriteButton::resizeGetHeight(int newWidth) {
 }
 
 void FolderFavoriteButton::paintEvent(QPaintEvent *e) {
-	auto p = Painter(this);
+	auto p = QPainter(this);
 	if (!AxSettings::getInstance().glassFolders()) {
 		p.fillRect(e->rect(), _st.textBg);
 	}

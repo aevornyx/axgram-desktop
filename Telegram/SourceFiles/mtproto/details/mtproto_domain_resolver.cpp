@@ -65,7 +65,7 @@ QByteArray DnsUserAgent() {
 	static const auto kResult = QByteArray(
 		"Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
 		"AppleWebKit/537.36 (KHTML, like Gecko) "
-		"Chrome/150.0.0.0 Safari/537.36");
+		"Chrome/151.0.0.0 Safari/537.36");
 	return kResult;
 }
 
@@ -320,6 +320,15 @@ void DomainResolver::requestFinished(
 	const auto result = finalizeRequest(key, reply);
 	const auto response = ParseDnsResponse(result);
 	if (response.empty()) {
+		const auto i = _attempts.find(key);
+		if (i != end(_attempts)
+			&& i->second.list.empty()
+			&& _requests.find(key) == end(_requests)) {
+			_attempts.erase(i);
+			if (!key.ipv6) {
+				_callback(key.domain, {}, 0);
+			}
+		}
 		return;
 	}
 	_requests.erase(key);

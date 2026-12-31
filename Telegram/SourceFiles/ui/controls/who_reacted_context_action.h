@@ -8,9 +8,11 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #pragma once
 
 #include "base/unique_qptr.h"
-#include "ui/widgets/menu/menu_item_base.h"
-#include "ui/text/text_custom_emoji.h"
 #include "data/data_message_reaction_id.h"
+#include "ui/text/text_custom_emoji.h"
+#include "ui/widgets/menu/menu_item_base.h"
+
+class QPainter;
 
 namespace Ui {
 
@@ -105,8 +107,7 @@ public:
 
 	void setData(Data &&data);
 
-	not_null<QAction*> action() const override;
-	bool isEnabled() const override;
+	void setScrollBarSkip(int skip);
 
 private:
 	int contentHeight() const override;
@@ -117,7 +118,8 @@ private:
 	QPoint prepareRippleStartPosition() const override;
 	QImage prepareRippleMask() const override;
 
-	void paint(Painter &&p);
+	void paint(QPainter &&p);
+	void refreshDimensions();
 	[[nodiscard]] bool closeAffordanceActive() const;
 	void refreshCloseMouseTracking();
 	void refreshCloseGeometry();
@@ -125,7 +127,6 @@ private:
 	void clearCloseState();
 	void invalidateCloseCache();
 
-	const not_null<QAction*> _dummyAction;
 	const Text::CustomEmojiFactory _customEmojiFactory;
 	const style::Menu &_st;
 	const int _height = 0;
@@ -136,6 +137,7 @@ private:
 	QImage _userpic;
 	int _textWidth = 0;
 	int _customSize = 0;
+	int _scrollBarSkip = 0;
 	WhoReactedType _type = WhoReactedType::Viewed;
 	Fn<void()> _closeCallback;
 	QRect _closeRect;
@@ -164,12 +166,16 @@ public:
 		Fn<void()> appendBottomActions = nullptr);
 
 private:
+	void applyScrollBarSkip(not_null<PopupMenu*> menu);
+	void applyMinimalWidth();
+
 	const Text::CustomEmojiFactory _customEmojiFactory;
 	const Fn<void(WhoReadParticipant)> _participantChosen;
 	const Fn<void()> _showAllChosen;
 	const Fn<void(WhoReadParticipant)> _moderateReactionChosen;
 
 	std::vector<not_null<WhoReactedEntryAction*>> _actions;
+	int _minimalWidth = 0;
 
 };
 

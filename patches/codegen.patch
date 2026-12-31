@@ -1,0 +1,54 @@
+diff --git a/codegen/lang/subsets.cpp b/codegen/lang/subsets.cpp
+index dcb38a9..c236f6d 100644
+--- a/codegen/lang/subsets.cpp
++++ b/codegen/lang/subsets.cpp
+@@ -29,7 +29,7 @@ constexpr int kErrorCantReadKeys    = 831;
+ constexpr int kErrorCantReadSource  = 832;
+ constexpr int kErrorCantWriteSubset = 833;
+ 
+-constexpr auto kCacheVersion = quint32(1);
++constexpr auto kCacheVersion = quint32(2);
+ 
+ const auto kKeysFile = QString("lang_auto_keys.h");
+ const auto kSubsetsFolder = QString("lang_subsets");
+@@ -196,7 +196,8 @@ void Scan(const QByteArray &content, Scanned &result) {
+ 		const auto isKeyPrefix = (data[i] == 'l' && data[i + 1] == 'n'
+ 			&& data[i + 2] == 'g' && data[i + 3] == '_')
+ 			|| (data[i] == 'a' && data[i + 1] == 'y'
+-				&& data[i + 2] == 'u' && data[i + 3] == '_');
++				&& data[i + 2] == 'u' && data[i + 3] == '_')
++			|| (data[i] == 'a' && data[i + 1] == 'x' && data[i + 2] == '_');
+ 		if (!isKeyPrefix
+ 			|| (i > 0 && IsIdentifierChar(data[i - 1]))) {
+ 			continue;
+diff --git a/codegen/style/generator.cpp b/codegen/style/generator.cpp
+index 7fb9530..c5769de 100644
+--- a/codegen/style/generator.cpp
++++ b/codegen/style/generator.cpp
+@@ -315,7 +315,7 @@ QString Generator::valueAssignmentCode(
+ 	case Tag::Double: return QString("%1").arg(value.Double());
+ 	case Tag::Pixels: {
+ 		if (kWideMultiplicable.contains(name)) {
+-			return QString("AyuUiSettings::getWideMultiplied(%1, %2)").arg(pxValueName(value.Int())).arg(kWideMultiplicable.at(name));
++			return QString("AxUiSettings::getWideMultiplied(%1, %2)").arg(pxValueName(value.Int())).arg(kWideMultiplicable.at(name));
+ 		}
+ 		return pxValueName(value.Int());
+ 	} break;
+@@ -338,7 +338,7 @@ QString Generator::valueAssignmentCode(
+ 	case Tag::Size: {
+ 		auto v(value.Size());
+ 		if (kWideMultiplicable.contains(name)) {
+-			return QString("{ AyuUiSettings::getWideMultiplied(%1, %3), AyuUiSettings::getWideMultiplied(%2, %3) }").arg(pxValueName(v.width), pxValueName(v.height)).arg(kWideMultiplicable.at(name));
++			return QString("{ AxUiSettings::getWideMultiplied(%1, %3), AxUiSettings::getWideMultiplied(%2, %3) }").arg(pxValueName(v.width), pxValueName(v.height)).arg(kWideMultiplicable.at(name));
+ 		}
+ 		return QString("{ %1, %2 }").arg(pxValueName(v.width), pxValueName(v.height));
+ 	} break;
+@@ -674,7 +674,7 @@ bool Generator::writeIncludesInSource() {
+ 		return true;
+ 	});
+ 	if (ayuIncluded) {
+-		source_->include("ayu/ayu_ui_settings.h");
++		source_->include("ax/ax_ui_settings.h");
+ 	}
+ 	source_->newline();
+ 	return result;

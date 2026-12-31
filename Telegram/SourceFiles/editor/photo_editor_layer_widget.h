@@ -36,7 +36,10 @@ void OpenWithPreparedFile(
 	int previewWidth,
 	Fn<void(bool ok)> &&doneCallback,
 	int sideLimit = 0,
-	QSize exactSize = {});
+	QSize exactSize = {},
+	bool composeAnimated = false,
+	bool composeSound = false,
+	Fn<not_null<Ui::PreparedFile*>()> lookupFile = nullptr);
 
 void PrepareProfilePhoto(
 	not_null<QWidget*> parent,

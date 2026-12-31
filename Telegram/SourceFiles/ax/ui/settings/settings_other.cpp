@@ -12,6 +12,7 @@
 #include "ax/ui/settings/ax_builder.h"
 #include "ax/ui/settings/settings_ax_utils.h"
 #include "ax/ui/settings/settings_main.h"
+#include "ax/ax_settings.h"
 #include "boxes/abstract_box.h"
 #include "core/application.h"
 #include "lang/lang_text_entity.h"
@@ -23,6 +24,17 @@
 #include "ui/widgets/buttons.h"
 #include "ui/wrap/vertical_layout.h"
 #include "window/window_session_controller.h"
+#include "ui/integration.h"
+#include "ui/painter.h"
+#include "ui/rect.h"
+#include "ui/vertical_list.h"
+#include "window/themes/window_theme.h"
+
+#include "styles/style_menu_icons.h"
+#include "styles/style_settings.h"
+#include <QDesktopServices>
+#include <QGuiApplication>
+#include <QSvgRenderer>
 
 namespace Settings {
 
@@ -33,9 +45,6 @@ namespace {
 
 void BuildCrashReporting(SectionBuilder &builder, AxSectionBuilder &ax) {
 #ifndef TDESKTOP_DISABLE_AUTOUPDATE
-	builder.addSkip();
-	builder.addSubsectionTitle(tr::ax_CategoryOther());
-
 	ax.addSettingToggle({
 		.id = u"ax/crashReporting"_q,
 		.altIds = { u"ax/crashlytics"_q },
@@ -46,7 +55,36 @@ void BuildCrashReporting(SectionBuilder &builder, AxSectionBuilder &ax) {
 	});
 	builder.addSkip();
 	builder.addDividerText(tr::ax_CrashReportingDescription());
-#endif
+	builder.addSkip();
+#endif // !TDESKTOP_DISABLE_AUTOUPDATE
+}
+
+void BuildReduceNetworkActivity(
+		SectionBuilder &builder,
+		AxSectionBuilder &ax) {
+	ax.addSettingToggle({
+		.id = u"ax/reduceNetworkActivity"_q,
+		.title = tr::ax_ReduceNetworkActivity(),
+		.getter = &AxSettings::reduceNetworkActivity,
+		.setter = &AxSettings::setReduceNetworkActivity,
+		.icon = { &st::menuIconNetwork },
+	});
+	builder.addSkip();
+	builder.add([](const BuildContext &ctx) {
+		v::match(ctx, [&](const WidgetContext &wctx) {
+			AddDividerText(
+				wctx.container,
+				tr::ax_ReduceNetworkActivityDescription(
+					lt_updates,
+					tr::ax_ReduceNetworkActivityUpdates(tr::url(
+						u"tg://settings/advanced?highlight=advanced/auto_update"_q)),
+					lt_translator,
+					tr::ax_ReduceNetworkActivityTranslator(tr::url(
+						u"tg://ayusettings?s=translationProvider"_q)),
+					tr::marked));
+		}, [](const SearchContext &) {
+		});
+	});
 }
 
 void BuildOtherThings(SectionBuilder &builder) {
@@ -110,6 +148,7 @@ const auto kMeta = BuildHelper({
 
 	builder.addSkip();
 	BuildCrashReporting(builder, ax);
+	BuildReduceNetworkActivity(builder, ax);
 	BuildOtherThings(builder);
 });
 
@@ -120,8 +159,8 @@ rpl::producer<QString> AxOther::title() {
 }
 
 AxOther::AxOther(
-	QWidget *parent,
-	not_null<Window::SessionController*> controller)
+		QWidget *parent,
+		not_null<Window::SessionController*> controller)
 : Section(parent, controller) {
 	setupContent();
 }

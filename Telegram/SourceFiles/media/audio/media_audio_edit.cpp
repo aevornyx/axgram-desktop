@@ -96,8 +96,8 @@ namespace Media {
 	auto durationPts = int64(0);
 	auto copied = 0;
 
-	auto packet = AVPacket();
-	av_init_packet(&packet);
+	auto packetWrap = Packet();
+	auto &packet = packetWrap.fields();
 	while (true) {
 		error = AvErrorWrap(av_read_frame(input.get(), &packet));
 		if (error.code() == AVERROR_EOF) {
@@ -188,6 +188,13 @@ namespace Media {
 	result.duration = durationPts
 		? PtsToTimeCeil(durationPts, outStream->time_base)
 		: (till - from);
+	const auto padding = av_rescale_q(
+		inStream->codecpar->initial_padding,
+		AVRational{ 1, std::max(inStream->codecpar->sample_rate, 1) },
+		inStream->time_base);
+	result.origin = (firstPts != AV_NOPTS_VALUE)
+		? PtsToTime(firstPts + padding, inStream->time_base)
+		: from;
 	return result;
 }
 
@@ -299,8 +306,8 @@ namespace Media {
 		auto firstDts = int64(AV_NOPTS_VALUE);
 		auto sourceEndPts = offsetPts;
 
-		auto packet = AVPacket();
-		av_init_packet(&packet);
+		auto packetWrap = Packet();
+		auto &packet = packetWrap.fields();
 		while (true) {
 			auto error = AvErrorWrap(av_read_frame(input, &packet));
 			if (error.code() == AVERROR_EOF) {
@@ -397,7 +404,6 @@ namespace Media {
 
 	auto result = AudioEditResult();
 	result.content = std::move(outputWrap.content);
-	result.waveform = audioCountWaveform(Core::FileLocation(), result.content);
 	result.duration = durationPts
 		? PtsToTimeCeil(durationPts, outStream->time_base)
 		: 0;

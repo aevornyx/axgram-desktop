@@ -7,45 +7,44 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "window/themes/window_theme_editor_box.h"
 
+#include "apiwrap.h"
+#include "base/base_file_utilities.h"
+#include "base/event_filter.h"
+#include "base/random.h"
+#include "base/unixtime.h"
+#include "base/zlib_help.h"
+#include "core/application.h"
+#include "core/file_utilities.h"
+#include "data/data_cloud_themes.h"
+#include "data/data_document.h"
+#include "data/data_session.h"
+#include "lang/lang_keys.h"
+#include "main/main_account.h"
+#include "main/main_session.h"
+#include "mainwindow.h"
+#include "storage/file_upload.h"
+#include "storage/localstorage.h"
+#include "ui/boxes/confirm_box.h"
+#include "ui/image/image_prepare.h"
+#include "ui/style/style_palette_colorizer.h"
+#include "ui/text/format_values.h"
+#include "ui/widgets/fields/input_field.h"
+#include "ui/widgets/fields/special_fields.h"
+#include "ui/widgets/buttons.h"
+#include "ui/widgets/checkbox.h"
+#include "ui/widgets/labels.h"
+#include "ui/painter.h"
+#include "ui/ui_utility.h"
 #include "window/themes/window_theme.h"
 #include "window/themes/window_theme_editor.h"
 #include "window/themes/window_theme_preview.h"
 #include "window/themes/window_themes_generate_name.h"
 #include "window/window_controller.h"
-#include "ui/boxes/confirm_box.h"
-#include "ui/text/text_utilities.h"
-#include "ui/widgets/fields/input_field.h"
-#include "ui/widgets/checkbox.h"
-#include "ui/widgets/buttons.h"
-#include "ui/widgets/labels.h"
-#include "ui/image/image_prepare.h"
-#include "ui/toast/toast.h"
-#include "ui/text/format_values.h"
-#include "ui/style/style_palette_colorizer.h"
-#include "ui/widgets/fields/special_fields.h"
-#include "ui/painter.h"
-#include "ui/ui_utility.h"
-#include "main/main_account.h"
-#include "main/main_session.h"
-#include "storage/localstorage.h"
-#include "core/file_utilities.h"
-#include "core/application.h"
-#include "lang/lang_keys.h"
-#include "base/event_filter.h"
-#include "base/base_file_utilities.h"
-#include "base/zlib_help.h"
-#include "base/unixtime.h"
-#include "base/random.h"
-#include "data/data_session.h"
-#include "data/data_document.h"
-#include "data/data_cloud_themes.h"
-#include "storage/file_upload.h"
-#include "mainwindow.h"
-#include "apiwrap.h"
+
+#include "styles/style_boxes.h"
+#include "styles/style_layers.h"
 #include "styles/style_widgets.h"
 #include "styles/style_window.h"
-#include "styles/style_layers.h"
-#include "styles/style_boxes.h"
 
 #include <QtCore/QBuffer>
 
@@ -137,15 +136,15 @@ BackgroundSelector::BackgroundSelector(
 }
 
 void BackgroundSelector::paintEvent(QPaintEvent *e) {
-	Painter p(this);
+	auto p = QPainter(this);
 
 	const auto left = _thumbnailSize + st::themesSmallSkip;
 
 	p.setPen(st::boxTextFg);
 	p.setFont(st::boxTextFont);
-	p.drawTextLeft(left, 0, width(), _imageText);
+	Ui::DrawTextLeft(p, left, 0, width(), _imageText);
 
-	p.drawPixmapLeft(0, 0, width(), _thumbnail);
+	Ui::DrawPixmapLeft(p, 0, 0, width(), _thumbnail);
 }
 
 int BackgroundSelector::resizeGetHeight(int newWidth) {
@@ -162,10 +161,10 @@ void BackgroundSelector::updateThumbnail() {
 		QImage::Format_ARGB32_Premultiplied);
 	back.setDevicePixelRatio(style::DevicePixelRatio());
 	{
-		Painter p(&back);
-		PainterHighQualityEnabler hq(p);
+		auto p = QPainter(&back);
+		auto hq = PainterHighQualityEnabler(p);
 
-		auto &pix = _background;
+		const auto &pix = _background;
 		int sx = (pix.width() > pix.height()) ? ((pix.width() - pix.height()) / 2) : 0;
 		int sy = (pix.height() > pix.width()) ? ((pix.height() - pix.width()) / 2) : 0;
 		int s = (pix.width() > pix.height()) ? pix.height() : pix.width();
@@ -745,7 +744,7 @@ void CreateForExistingBox(
 		if (event->type() == QEvent::KeyPress) {
 			const auto key = static_cast<QKeyEvent*>(event.get())->key();
 			if (key == Qt::Key_Enter || key == Qt::Key_Return) {
-				done();
+				box->triggerButton(0);
 				return base::EventFilterResult::Cancel;
 			}
 		}
@@ -764,17 +763,20 @@ void SaveTheme(
 
 	using Data::CloudTheme;
 
-	const auto save = [=](const CloudTheme &fields) {
+	const auto session = &window->account().session();
+	const auto save = crl::guard(window, [=](const CloudTheme &fields) {
 		unlock();
-		window->show(Box(SaveThemeBox, window, fields, palette));
-	};
+		if (window->maybeSession() == session) {
+			window->show(Box(SaveThemeBox, window, fields, palette));
+		}
+	});
 	if (cloud.id) {
-		window->account().session().api().request(MTPaccount_GetTheme(
+		session->api().request(MTPaccount_GetTheme(
 			MTP_string(Data::CloudThemes::Format()),
 			MTP_inputTheme(MTP_long(cloud.id), MTP_long(cloud.accessHash))
 		)).done([=](const MTPTheme &result) {
 			result.match([&](const MTPDtheme &data) {
-				save(CloudTheme::Parse(&window->account().session(), data));
+				save(CloudTheme::Parse(session, data));
 			});
 		}).fail([=] {
 			save(CloudTheme());

@@ -9,6 +9,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 
 #include "history/view/media/history_view_media.h"
 
+class QPainter;
+
 namespace Data {
 enum class CallState : char;
 struct Call;
@@ -22,7 +24,7 @@ public:
 		not_null<Element*> parent,
 		not_null<Data::Call*> call);
 
-	void draw(Painter &p, const PaintContext &context) const override;
+	void draw(QPainter &p, const PaintContext &context) const override;
 	TextState textState(QPoint point, StateRequest request) const override;
 
 	bool toggleSelectionByHandlerClick(const ClickHandlerPtr &p) const override {
@@ -44,6 +46,9 @@ private:
 
 	QSize countOptimalSize() override;
 
+	[[nodiscard]] int contentLeft() const;
+	[[nodiscard]] int countTopMinus() const;
+
 	const int _duration = 0;
 	const State _state = {};
 	const bool _conference = false;
@@ -51,6 +56,7 @@ private:
 
 	QString _text;
 	QString _status;
+	int _textWidth = 0;
 
 	ClickHandlerPtr _link;
 

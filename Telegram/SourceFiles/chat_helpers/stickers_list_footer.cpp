@@ -11,24 +11,24 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "chat_helpers/stickers_emoji_pack.h"
 #include "chat_helpers/stickers_lottie.h"
 #include "core/application.h"
-#include "data/stickers/data_stickers_set.h"
-#include "data/stickers/data_stickers.h"
 #include "data/stickers/data_custom_emoji.h"
-#include "data/data_file_origin.h"
+#include "data/stickers/data_stickers.h"
+#include "data/stickers/data_stickers_set.h"
 #include "data/data_channel.h"
-#include "data/data_session.h"
 #include "data/data_document.h"
 #include "data/data_document_media.h"
+#include "data/data_file_origin.h"
+#include "data/data_session.h"
+#include "lottie/lottie_single_player.h"
 #include "main/main_app_config.h"
 #include "main/main_session.h"
-#include "lang/lang_keys.h"
-#include "lottie/lottie_single_player.h"
 #include "ui/dpr/dpr_icon.h"
 #include "ui/dpr/dpr_image.h"
 #include "ui/widgets/fields/input_field.h"
 #include "ui/widgets/buttons.h"
 #include "ui/painter.h"
 #include "ui/rect_part.h"
+
 #include "styles/style_chat_helpers.h"
 
 #include <QtWidgets/QApplication>
@@ -213,7 +213,8 @@ StickerIcon::StickerIcon(
 , set(set)
 , sticker(sticker)
 , pixw(std::max(pixw, 1))
-, pixh(std::max(pixh, 1)) {
+, pixh(std::max(pixh, 1))
+, thumbnailGeneration(set->thumbnailGeneration()) {
 }
 
 StickerIcon::StickerIcon(StickerIcon&&) = default;
@@ -341,7 +342,7 @@ void StickersListFooter::clearHeavyData() {
 }
 
 void StickersListFooter::paintExpanding(
-		Painter &p,
+		QPainter &p,
 		QRect clip,
 		float64 radius,
 		RectPart origin) {
@@ -387,7 +388,7 @@ void StickersListFooter::enumerateIcons(
 	const auto emojiId = AllEmojiSectionSetId();
 	const auto right = width();
 	for (auto i = 0, count = int(_icons.size()); i != count; ++i) {
-		auto &icon = _icons[i];
+		const auto &icon = _icons[i];
 		const auto width = (icon.setId == emojiId)
 			? _subiconsWidthAnimation.value(_subiconsExpanded
 				? _subiconsWidth
@@ -622,14 +623,14 @@ void StickersListFooter::leaveToChildEvent(QEvent *e, QWidget *child) {
 }
 
 void StickersListFooter::paintEvent(QPaintEvent *e) {
-	auto p = Painter(this);
+	auto p = QPainter(this);
 
 	_repaintScheduled = false;
 	paint(p, {});
 }
 
 void StickersListFooter::paint(
-		Painter &p,
+		QPainter &p,
 		const ExpandingContext &context) const {
 	if (_icons.empty()) {
 		return;
@@ -679,9 +680,12 @@ void StickersListFooter::paint(
 void StickersListFooter::paintSelectionBg(
 		QPainter &p,
 		const ExpandingContext &context) const {
-	auto selxrel = _iconsLeft + qRound(_iconState.selectionX.current());
-	auto selx = selxrel - qRound(_iconState.x.current());
-	const auto selw = qRound(_iconState.selectionWidth.current());
+	const auto selectionX
+		= int(base::SafeRound(_iconState.selectionX.current()));
+	auto selxrel = _iconsLeft + selectionX;
+	auto selx = selxrel - int(base::SafeRound(_iconState.x.current()));
+	const auto selw
+		= int(base::SafeRound(_iconState.selectionWidth.current()));
 	if (rtl()) {
 		selx = width() - selx - selw;
 	}
@@ -704,7 +708,7 @@ void StickersListFooter::paintSelectionBg(
 	} else if (selw == _subiconsWidth) {
 		_subselectionBg.paint(p, rect);
 	} else {
-		PainterHighQualityEnabler hq(p);
+		auto hq = PainterHighQualityEnabler(p);
 		const auto progress = (selw - _singleWidth)
 			/ float64(_subiconsWidth - _singleWidth);
 		const auto radius = anim::interpolate(
@@ -849,8 +853,10 @@ void StickersListFooter::mousePressEvent(QMouseEvent *e) {
 	} else {
 		_pressed = _selected;
 		_iconsMouseDown = _iconsMousePos;
-		_iconState.draggingStartX = qRound(_iconState.x.current());
-		_subiconState.draggingStartX = qRound(_subiconState.x.current());
+		const auto iconX = int(base::SafeRound(_iconState.x.current()));
+		const auto subiconX = int(base::SafeRound(_subiconState.x.current()));
+		_iconState.draggingStartX = iconX;
+		_subiconState.draggingStartX = subiconX;
 	}
 }
 
@@ -879,7 +885,7 @@ void StickersListFooter::checkDragging(ScrollState &state) {
 				+ state.draggingStartX,
 			0,
 			state.max);
-		if (newX != qRound(state.x.current())) {
+		if (newX != int(base::SafeRound(state.x.current()))) {
 			state.x = anim::value(newX, newX);
 			state.animationStart = 0;
 			state.animation.stop();
@@ -929,7 +935,7 @@ bool StickersListFooter::finishDragging(ScrollState &state) {
 		state.draggingStartX + _iconsMouseDown.x() - _iconsMousePos.x(),
 		0,
 		state.max);
-	if (newX != qRound(state.x.current())) {
+	if (newX != int(base::SafeRound(state.x.current()))) {
 		state.x = anim::value(newX, newX);
 		state.animationStart = 0;
 		state.animation.stop();
@@ -967,7 +973,7 @@ void StickersListFooter::scrollByWheelEvent(
 			? e->pixelDelta().y()
 			: e->angleDelta().y());
 	const auto use = [&](ScrollState &state) {
-		const auto now = qRound(state.x.current());
+		const auto now = int(base::SafeRound(state.x.current()));
 		const auto used = now - delta;
 		const auto next = std::clamp(used, 0, state.max);
 		delta = next - used;
@@ -1102,7 +1108,8 @@ void StickersListFooter::refreshIcons(
 	for (auto &now : icons) {
 		if (const auto i = indices.find(now.setId); i != end(indices)) {
 			auto &was = _icons[i->second];
-			if (now.sticker == was.sticker) {
+			if (now.sticker == was.sticker
+				&& now.thumbnailGeneration == was.thumbnailGeneration) {
 				now.webm = std::move(was.webm);
 				now.lottie = std::move(was.lottie);
 				now.custom = std::move(was.custom);
@@ -1137,7 +1144,8 @@ void StickersListFooter::refreshIconsGeometry(
 	_iconState.animation.stop();
 	if (_icons.size() > 1
 		&& _icons[1].setId == EmojiSectionSetId(EmojiSection::People)) {
-		_singleWidth = (width() - _iconsLeft - _iconsRight) / _icons.size();
+		_singleWidth = (width() - _iconsLeft - _iconsRight)
+			/ int(_icons.size());
 	} else {
 		_singleWidth = st().iconWidth;
 	}
@@ -1227,6 +1235,7 @@ void StickersListFooter::validateIconWebmAnimation(
 		const StickerIcon &icon) {
 	icon.ensureMediaCreated();
 	if (icon.webm
+		|| icon.webm.isBad()
 		|| !icon.sticker
 		|| !HasWebmThumbnail(
 			icon.set ? icon.set->thumbnailType() : StickerType(),
@@ -1276,7 +1285,7 @@ void StickersListFooter::updateSetIconAt(int left) {
 }
 
 void StickersListFooter::paintSetIcon(
-		Painter &p,
+		QPainter &p,
 		const ExpandingContext &context,
 		const IconInfo &info,
 		crl::time now,
@@ -1304,7 +1313,7 @@ void StickersListFooter::paintSetIcon(
 			p.translate(-center);
 		}
 	}
-	if (icon.sticker) {
+	if (icon.sticker || icon.premiumRequired) {
 		prepareSetIcon(context, info, now, paused);
 		p.drawImage(info.adjustedLeft, _iconsTop, _setIconCache);
 	} else {
@@ -1327,25 +1336,43 @@ void StickersListFooter::prepareSetIcon(
 		crl::time now,
 		bool paused) const {
 	_setIconCache.fill(Qt::transparent);
-	auto p = Painter(&_setIconCache);
+	auto p = QPainter(&_setIconCache);
 	paintSetIconToCache(p, context, info, now, paused);
-	if (!_icons[info.index].sticker) {
-		return;
-	}
-	// Rounding the corners.
+	const auto &icon = _icons[info.index];
 	auto hq = PainterHighQualityEnabler(p);
-	p.setCompositionMode(QPainter::CompositionMode_Source);
-	p.setBrush(Qt::NoBrush);
-	auto pen = QPen(Qt::transparent);
-	pen.setWidth(style::ConvertScaleExact(4.));
-	p.setPen(pen);
 	const auto area = st().iconArea;
 	auto rect = QRect(_areaPosition, QSize(area, area));
-	p.drawRoundedRect(rect, st::emojiPanRadius, st::emojiPanRadius);
+	if (icon.sticker) {
+		// Rounding the corners.
+		p.setCompositionMode(QPainter::CompositionMode_Source);
+		p.setBrush(Qt::NoBrush);
+		auto pen = QPen(Qt::transparent);
+		pen.setWidth(style::ConvertScaleExact(4.));
+		p.setPen(pen);
+		p.drawRoundedRect(rect, st::emojiPanRadius, st::emojiPanRadius);
+	}
+	if (!icon.premiumRequired) {
+		return;
+	}
+	const auto &lock = st::emojiPremiumLock;
+	const auto size = std::max(lock.width(), lock.height())
+		+ 2 * st::lineWidth;
+	const auto badge = QRect(
+		rect.x() + (rtl() ? 0 : rect.width() - size),
+		rect.y() + rect.height() - size,
+		size,
+		size);
+	// The lock is cut through the icon, so it shows the panel behind.
+	p.setCompositionMode(QPainter::CompositionMode_SourceOver);
+	p.setPen(Qt::NoPen);
+	p.setBrush(st().headerFg);
+	p.drawEllipse(badge);
+	p.setCompositionMode(QPainter::CompositionMode_DestinationOut);
+	lock.paintInCenter(p, badge);
 }
 
 void StickersListFooter::paintSetIconToCache(
-		Painter &p,
+		QPainter &p,
 		const ExpandingContext &context,
 		const IconInfo &info,
 		crl::time now,
@@ -1412,7 +1439,7 @@ void StickersListFooter::paintSetIconToCache(
 			} else if (icon.savedFrame.isNull()) {
 				icon.savedFrame = pixmap.toImage();
 			}
-			p.drawPixmapLeft(x, y, width(), pixmap);
+			Ui::DrawPixmapLeft(p, x, y, width(), pixmap);
 		}
 	} else if (icon.megagroup) {
 		const auto size = st::stickerGroupCategorySize;
@@ -1501,6 +1528,9 @@ LocalStickersManager::LocalStickersManager(not_null<Main::Session*> session)
 }
 
 void LocalStickersManager::install(uint64 setId) {
+	if (_session->data().stickers().undoRemoval(setId)) {
+		return;
+	}
 	const auto &sets = _session->data().stickers().sets();
 	const auto it = sets.find(setId);
 	if (it == sets.cend()) {

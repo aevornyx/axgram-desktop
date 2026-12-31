@@ -8,10 +8,10 @@
 
 #include "ax/ax_settings.h"
 #include "ax/ax_ui_settings.h"
+#include "base/algorithm.h"
 #include "media/streaming/media_streaming_common.h"
 #include "ui/image/image_prepare.h"
 #include "ui/style/style_core.h"
-#include "base/algorithm.h"
 
 #include <QRectF>
 

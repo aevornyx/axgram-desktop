@@ -8,8 +8,13 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #pragma once
 
 #include "history/history_item_reply_markup.h"
+#include "history/history_item_transcription.h"
 
 #include <memory>
+
+namespace Data {
+class Media;
+} // namespace Data
 
 namespace Iv {
 struct RichPage;
@@ -40,6 +45,7 @@ struct HistoryMessageEdition {
 	bool useSameSuggest = false;
 	bool savePreviousMedia = false;
 	bool invertMedia = false;
+	bool transcribed = false;
 	TextWithEntities textWithEntities;
 	HistoryMessageMarkupData replyMarkup;
 	HistoryMessageRepliesData replies;
@@ -48,5 +54,17 @@ struct HistoryMessageEdition {
 	const MTPMessageMedia *mtpMedia = nullptr;
 	const MTPMessageReactions *mtpReactions = nullptr;
 	const MTPFactCheck *mtpFactcheck = nullptr;
+	const MTPVector<MTPTranscriptionTimestamp> *transcriptionTimestamps
+		= nullptr;
 	QString fromRank;
+};
+
+struct HistoryMessageContent {
+	TextWithEntities text;
+	HistoryTranscription transcription;
+	std::unique_ptr<Data::Media> media;
+	HistoryMessageMarkupData markup;
+	std::shared_ptr<const Iv::RichPage> richPage;
+	bool invertMedia = false;
+	bool hideEdited = false;
 };

@@ -8,48 +8,42 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "chat_helpers/gifs_list_widget.h"
 
 #include "api/api_toggling_media.h" // Api::ToggleSavedGif
-#include "base/const_string.h"
 #include "base/qt/qt_key_modifiers.h"
+#include "boxes/stickers_box.h"
 #include "chat_helpers/stickers_list_footer.h"
-#include "data/data_photo.h"
-#include "data/data_document.h"
+#include "core/click_handler_types.h"
 #include "data/stickers/data_custom_emoji.h"
+#include "data/stickers/data_stickers.h"
+#include "data/data_document.h"
+#include "data/data_document_media.h"
+#include "data/data_file_origin.h"
+#include "data/data_photo.h"
+#include "data/data_photo_media.h"
 #include "data/data_session.h"
 #include "data/data_user.h"
-#include "data/data_file_origin.h"
-#include "data/data_photo_media.h"
-#include "data/data_document_media.h"
-#include "data/stickers/data_stickers.h"
-#include "menu/menu_send.h" // SendMenu::FillSendMenu
-#include "mtproto/mtproto_config.h"
-#include "core/click_handler_types.h"
-#include "ui/controls/tabbed_search.h"
-#include "ui/layers/generic_box.h"
-#include "ui/widgets/buttons.h"
-#include "ui/widgets/fields/input_field.h"
-#include "ui/widgets/popup_menu.h"
-#include "ui/effects/ripple_animation.h"
-#include "ui/image/image.h"
-#include "ui/painter.h"
-#include "boxes/stickers_box.h"
+#include "history/view/history_view_cursor_state.h"
 #include "inline_bots/inline_bot_result.h"
-#include "storage/localstorage.h"
 #include "lang/lang_keys.h"
 #include "layout/layout_position.h"
-#include "mainwindow.h"
 #include "main/main_session.h"
-#include "window/window_session_controller.h"
-#include "history/view/history_view_cursor_state.h"
+#include "menu/menu_send.h" // SendMenu::FillSendMenu
+#include "mtproto/mtproto_config.h"
 #include "storage/storage_account.h" // Account::writeSavedGifs
-#include "styles/style_chat_helpers.h"
-#include "styles/style_menu_icons.h"
+#include "ui/controls/tabbed_search.h"
+#include "ui/widgets/fields/input_field.h"
+#include "ui/widgets/buttons.h"
+#include "ui/widgets/popup_menu.h"
+#include "window/window_session_controller.h"
 
+#include "styles/style_chat_helpers.h"
+
+#include <QtGui/QPainter>
 #include <QtWidgets/QApplication>
 
 // AxGram includes
 #include "ax/ax_settings.h"
-#include "ui/boxes/confirm_box.h"
 #include "boxes/abstract_box.h"
+#include "ui/boxes/confirm_box.h"
 
 
 namespace ChatHelpers {
@@ -70,8 +64,7 @@ void AddGifAction(
 		return;
 	}
 	auto &data = document->owner();
-	const auto index = data.stickers().savedGifs().indexOf(document);
-	const auto saved = (index >= 0);
+	const auto saved = data.stickers().savedGifs().contains(document);
 	const auto text = (saved
 		? tr::lng_context_delete_gif
 		: tr::lng_context_save_gif)(tr::now);
@@ -85,9 +78,8 @@ void AddGifAction(
 			Data::FileOriginSavedGifs(),
 			!saved);
 
-		auto &data = document->owner();
-		if (saved) {
-			data.stickers().savedGifsRef().remove(index);
+		const auto &data = document->owner();
+		if (saved && data.stickers().savedGifsRef().removeOne(document)) {
 			document->session().local().writeSavedGifs();
 		}
 		data.stickers().notifySavedGifsUpdated();
@@ -113,15 +105,30 @@ GifsListWidget::GifsListWidget(
 	descriptor.show,
 	descriptor.paused)
 , _show(std::move(descriptor.show))
+, _requireConfirmation(descriptor.requireConfirmation)
+, _chooseBeforeLoad(descriptor.chooseBeforeLoad)
+, _onlyRemoteGifs(descriptor.onlyRemoteGifs)
 , _api(&session().mtp())
 , _section(Section::Gifs)
 , _updateInlineItems([=] { updateInlineItems(); })
 , _mosaic(st::emojiPanWidth - st::inlineResultsLeft)
 , _previewTimer([=] { showPreview(); }) {
+	setInlineQueryPeer(descriptor.inlineQueryPeer);
 	setMouseTracking(true);
 	setAttribute(Qt::WA_OpaquePaintEvent);
 
 	setupSearch();
+	if (_onlyRemoteGifs) {
+		rpl::single(
+			rpl::empty
+		) | rpl::then(
+			style::PaletteChanged()
+		) | rpl::on_next([=] {
+			_gifCorners = Ui::PrepareInvertedCornerPixmaps(
+				st::roundRadiusLarge,
+				st().bg);
+		}, lifetime());
+	}
 
 	_inlineRequestTimer.setSingleShot(true);
 	connect(
@@ -322,14 +329,31 @@ void GifsListWidget::inlineResultsDone(const MTPmessages_BotResults &result) {
 		}
 		auto added = 0;
 		for (const auto &res : v) {
+			const auto widget = res.match([](const auto &data) {
+				return (data.vsend_message().type()
+					== mtpc_botInlineMessageWidget);
+			});
+			if (widget) {
+				// GIF selection needs a media rect that widget rows lack.
+				continue;
+			}
 			auto result = InlineBots::Result::Create(
 				&session(),
 				queryId,
 				res);
-			if (result) {
-				++added;
-				entry->results.push_back(std::move(result));
+			if (!result) {
+				continue;
 			}
+			if (_onlyRemoteGifs) {
+				const auto document = result->document();
+				if (!document
+					|| !document->isGifv()
+					|| !document->hasRemoteLocation()) {
+					continue;
+				}
+			}
+			++added;
+			entry->results.push_back(std::move(result));
 		}
 
 		if (!added) {
@@ -346,14 +370,14 @@ void GifsListWidget::inlineResultsDone(const MTPmessages_BotResults &result) {
 }
 
 void GifsListWidget::paintEvent(QPaintEvent *e) {
-	Painter p(this);
+	auto p = QPainter(this);
 	auto clip = e->rect();
 	p.fillRect(clip, st().bg);
 
 	paintInlineItems(p, clip);
 }
 
-void GifsListWidget::paintInlineItems(Painter &p, QRect clip) {
+void GifsListWidget::paintInlineItems(QPainter &p, QRect clip) {
 	if (_mosaic.empty()) {
 		p.setFont(st::normalFont);
 		p.setPen(st::noContactsColor);
@@ -373,6 +397,14 @@ void GifsListWidget::paintInlineItems(Painter &p, QRect clip) {
 			p,
 			clip.translated(-point),
 			&context);
+		if (_onlyRemoteGifs) {
+			const auto x = item->width() - st::roundRadiusLarge;
+			const auto y = st::inlineMediaHeight - st::roundRadiusLarge;
+			p.drawPixmap(0, 0, _gifCorners.p[0]);
+			p.drawPixmap(x, 0, _gifCorners.p[1]);
+			p.drawPixmap(x, y, _gifCorners.p[2]);
+			p.drawPixmap(0, y, _gifCorners.p[3]);
+		}
 		p.translate(-point.x(), -point.y());
 	};
 	_mosaic.paint(std::move(paintItem), clip);
@@ -495,6 +527,13 @@ void GifsListWidget::selectInlineResult(
 		return;
 	}
 
+	if (_onlyRemoteGifs) {
+		if (const auto document = item->getPreviewDocument()) {
+			_fileChosen.fire({ .document = document });
+		}
+		return;
+	}
+
 	const auto messageSendingFrom = [&] {
 		if (options.scheduled) {
 			return Ui::MessageSendingAnimationFrom();
@@ -509,7 +548,7 @@ void GifsListWidget::selectInlineResult(
 		};
 	};
 
-	forceSend |= base::IsCtrlPressed();
+	forceSend |= _chooseBeforeLoad || base::IsCtrlPressed();
 	if (const auto photo = item->getPhoto()) {
 		using Data::PhotoSize;
 		const auto media = photo->activeMediaView();
@@ -527,24 +566,24 @@ void GifsListWidget::selectInlineResult(
 		const auto media = document->activeMediaView();
 		const auto preview = Data::VideoPreviewState(media.get());
 		if (forceSend || (media && preview.loaded())) {
-			auto from = messageSendingFrom();
-			auto sendGIFCallback = crl::guard(
-				this,
-				[=] {
-					_fileChosen.fire({
-						.document = document,
-						.options = options,
-						.messageSendingFrom = from,
-						.needsCaption = needsCaption,
-					});
+			const auto from = messageSendingFrom();
+			const auto sendGIFCallback = crl::guard(this, [=] {
+				_fileChosen.fire({
+					.document = document,
+					.options = options,
+					.messageSendingFrom = from,
+					.needsCaption = needsCaption,
 				});
+			});
 
 			const auto &settings = AxSettings::getInstance();
-			if (settings.gifConfirmation() && !needsCaption) {
+			if (settings.gifConfirmation()
+				&& _requireConfirmation
+				&& !needsCaption) {
 				_show->showBox(Ui::MakeConfirmBox({
 					.text = tr::ax_ConfirmationGIF(),
 					.confirmed = sendGIFCallback,
-					.confirmText = tr::lng_send_button()
+					.confirmText = tr::lng_send_button(),
 				}));
 			} else {
 				sendGIFCallback();
@@ -559,7 +598,7 @@ void GifsListWidget::selectInlineResult(
 			}
 		}
 	} else if (const auto inlineResult = item->getResult()) {
-		if (inlineResult->onChoose(item)) {
+		if (_chooseBeforeLoad || inlineResult->onChoose(item)) {
 			options.hideViaBot = true;
 			_inlineResultChosen.fire({
 				.result = inlineResult,
@@ -864,7 +903,7 @@ void GifsListWidget::beforeHiding() {
 
 bool GifsListWidget::refreshInlineRows(int32 *added) {
 	auto it = _inlineCache.find(_inlineQuery);
-	const InlineCacheEntry *entry = nullptr;
+	auto entry = (const InlineCacheEntry*)nullptr;
 	if (it != _inlineCache.cend()) {
 		entry = it->second.get();
 		_inlineNextOffset = it->second->nextOffset;
@@ -905,7 +944,7 @@ void GifsListWidget::searchForGifs(const QString &query) {
 		return;
 	}
 
-	if (_inlineQuery != query) {
+	if (_inlineNextQuery != query) {
 		_search->setLoading(false);
 		if (_inlineRequestId) {
 			_api.request(_inlineRequestId).cancel();
@@ -945,6 +984,9 @@ void GifsListWidget::cancelled() {
 }
 
 rpl::producer<> GifsListWidget::cancelRequests() const {
+	if (_onlyRemoteGifs) {
+		return _search->escapes();
+	}
 	return _cancelled.events();
 }
 

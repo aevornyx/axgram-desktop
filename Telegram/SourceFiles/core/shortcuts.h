@@ -9,6 +9,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 
 class QKeyEvent;
 class QShortcutEvent;
+class QString;
+class QKeySequence;
 
 namespace Shortcuts {
 
@@ -17,6 +19,8 @@ enum class Command {
 	Lock,
 	Minimize,
 	Quit,
+	ReopenClosedWindow,
+	CloseOtherWindows,
 
 	MediaPlay,
 	MediaPause,
@@ -69,16 +73,23 @@ enum class Command {
 	SendSilentMessage,
 	ScheduleMessage,
 	ComposeAiApplyInPlace,
+	ShowRichEditor,
 	ToggleWebPagePreview,
+	StashMessage,
 
 	RecordVoice,
 	RecordRound,
+
+	StartCall,
+	ToggleCallMicrophone,
+	ToggleCallCamera,
 
 	ReadChat,
 	ArchiveChat,
 
 	MediaViewerFullscreen,
 
+	ShowHighlightedMessageMenu,
 	ShowChatMenu,
 	ShowChatPreview,
 
@@ -135,11 +146,16 @@ void Start();
 void Finish();
 
 void Listen(not_null<QWidget*> widget);
+void SetHighlightedMenuShortcut(not_null<QWidget*> widget, bool enabled);
 
 bool Launch(Command command);
 bool HandleEvent(not_null<QObject*> object, not_null<QShortcutEvent*> event);
 
 bool HandlePossibleChatSwitch(not_null<QKeyEvent*> event);
+
+[[nodiscard]] bool MatchesCommand(
+	not_null<QKeyEvent*> event,
+	Command command);
 
 struct ChatSwitchRequest {
 	Qt::Key action = Qt::Key_Tab; // Key_Tab, Key_Backtab or Key_Escape.
@@ -172,7 +188,13 @@ void Change(
 	Command command,
 	std::optional<Command> restore = {});
 void ResetToDefaults();
+void RestoreDefaultFor(
+	QKeySequence was,
+	QKeySequence now,
+	Command command);
 
 [[nodiscard]] bool AllowWithoutModifiers(int key);
+
+[[nodiscard]] QString ToDisplayString(const QKeySequence &sequence);
 
 } // namespace Shortcuts

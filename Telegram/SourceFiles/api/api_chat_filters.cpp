@@ -6,14 +6,15 @@ For license and copyright information please follow this link:
 https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "api/api_chat_filters.h"
+#include "ui/boxes/confirm_box.h"
 
 #include "api/api_text_entities.h"
 #include "apiwrap.h"
 #include "base/event_filter.h"
 #include "base/weak_ptr.h"
+#include "boxes/filters/edit_filter_links.h" // FilterChatStatusText
 #include "boxes/peer_list_box.h"
 #include "boxes/premium_limits_box.h"
-#include "boxes/filters/edit_filter_links.h" // FilterChatStatusText
 #include "core/application.h"
 #include "core/core_settings.h"
 #include "core/ui_integration.h"
@@ -25,7 +26,6 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "history/history.h"
 #include "lang/lang_keys.h"
 #include "main/main_session.h"
-#include "ui/boxes/confirm_box.h"
 #include "ui/controls/filter_link_header.h"
 #include "ui/effects/ripple_animation.h"
 #include "ui/layers/show.h"
@@ -33,16 +33,20 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "ui/toast/toast.h"
 #include "ui/widgets/buttons.h"
 #include "ui/widgets/popup_menu.h"
+#include "ui/delayed_activation.h"
 #include "ui/filter_icons.h"
-#include "ui/painter.h"
-#include "ui/vertical_list.h"
 #include "ui/ui_utility.h"
-#include "window/window_session_controller.h"
+#include "ui/vertical_list.h"
 #include "window/window_separate_id.h"
+#include "window/window_session_controller.h"
+
 #include "styles/style_info.h"
 #include "styles/style_layers.h"
 #include "styles/style_menu_icons.h"
 #include "styles/style_settings.h"
+
+#include <QtCore/QLocale>
+#include <QtGui/QPainter>
 
 namespace Api {
 namespace {
@@ -61,7 +65,7 @@ public:
 	QSize rightActionSize() const override;
 	QMargins rightActionMargins() const override;
 	void rightActionPaint(
-		Painter &p,
+		QPainter &p,
 		int x,
 		int y,
 		int outerWidth,
@@ -100,7 +104,7 @@ QMargins PreviewableRow::rightActionMargins() const {
 }
 
 void PreviewableRow::rightActionPaint(
-		Painter &p,
+		QPainter &p,
 		int x,
 		int y,
 		int outerWidth,
@@ -480,6 +484,7 @@ void ToggleChatsController::rowRightActionClicked(
 	_menu->setForcedOrigin(Ui::PanelAnimation::Origin::TopRight);
 	const auto window = _window;
 	_menu->addAction(tr::lng_context_new_window(tr::now), [=] {
+		Ui::PreventDelayedActivation();
 		window->showInNewWindow(peer);
 	}, &st::menuIconNewWindow);
 	previewRow->setMenuShown(true);
@@ -825,10 +830,58 @@ void ProcessFilterInvite(
 						ShowImportToast(weak, title, type, peers.size());
 						box->closeBox();
 					}), crl::guard(box, [=](QString text) {
+						state->importing = false;
 						if (const auto strong = weak.get()) {
+							if (!filterId && !slug.isEmpty()
+								&& (text == u"DIALOG_FILTERS_TOO_MUCH"_q
+									|| text == u"CHATLISTS_TOO_MUCH"_q)) {
+								const auto russian = QLocale(
+									Lang::LanguageIdOrDefault(Lang::Id())
+								).language() == QLocale::Russian;
+								strong->show(Ui::MakeConfirmBox({
+									.text = rpl::single(russian
+										? u"Достигнут лимит папок Telegram. Можно сохранить выбранные чаты в папку AxGram. Каналы и группы, в которых вы ещё не состоите, появятся после вступления."_q
+										: u"You've reached Telegram's folder limit. Save the selected chats in an AxGram folder. Channels and groups you haven't joined will appear after you join them."_q),
+									.confirmed = crl::guard(box, [=](Fn<void()> close) {
+										close();
+										const auto window = weak.get();
+										if (!window) {
+											return;
+										}
+										auto &owner = window->session().data();
+										auto chats = base::flat_set<not_null<History*>>();
+										for (const auto peer : peers) {
+											chats.insert(owner.history(peer->id));
+										}
+										const auto saved = owner.chatsFilters().createLocalFilter(
+											Data::ChatFilter(
+												FilterId(),
+												title,
+												iconEmoji,
+												std::nullopt,
+												{},
+												std::move(chats),
+												{},
+												{}));
+										if (saved) {
+											box->closeBox();
+											window->showToast(russian
+												? u"Копия папки сохранена в AxGram."_q
+												: u"Folder copy saved in AxGram."_q);
+										} else {
+											window->showToast(russian
+												? u"Не удалось сохранить копию. Проверьте, есть ли место для дополнительной папки AxGram, и попробуйте ещё раз."_q
+												: u"Couldn't save the copy. Check whether you have room for another AxGram folder and try again."_q);
+										}
+									}),
+									.confirmText = rpl::single(russian
+										? u"Сохранить копию"_q
+										: u"Save a copy"_q),
+								}));
+								return;
+							}
 							ShowImportError(strong, filterId, added, text);
 						}
-						state->importing = false;
 					}));
 				}
 			});

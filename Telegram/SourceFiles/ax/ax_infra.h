@@ -10,4 +10,4 @@ namespace AxInfra {
 
 void init();
 
-}
+} // namespace AxInfra

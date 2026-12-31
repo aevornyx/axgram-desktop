@@ -1,27 +1,168 @@
-diff --git a/options_win.cmake b/options_win.cmake
-index dd86342..857d5b7 100644
---- a/options_win.cmake
-+++ b/options_win.cmake
-@@ -32,6 +32,7 @@ if (MSVC)
-         /utf-8
-         /W4
-         /MP     # Enable multi process build.
-+        /FS
-         /EHsc   # Catch C++ exceptions only, extern C functions never throw a C++ exception.
-         /w15038 # wrong initialization order
-         /w14265 # class has virtual functions, but destructor is not virtual
-diff --git a/variables.cmake b/variables.cmake
-index a1e77b7..9f816cb 100644
---- a/variables.cmake
-+++ b/variables.cmake
-@@ -26,8 +26,8 @@ endif()
+diff --git a/external/CMakeLists.txt b/external/CMakeLists.txt
+index 3e6a136..e384ba9 100644
+--- a/external/CMakeLists.txt
++++ b/external/CMakeLists.txt
+@@ -13,7 +13,6 @@ endmacro()
  
- set(CMAKE_CXX_SCAN_FOR_MODULES OFF CACHE BOOL "")
- set(CMAKE_MSVC_DEBUG_INFORMATION_FORMAT
--    "$<$<CONFIG:Debug>:ProgramDatabase>$<$<NOT:$<CONFIG:Debug>>:Embedded>"
--    CACHE STRING "")
-+    "$<$<CONFIG:Debug,RelWithDebInfo>:ProgramDatabase>$<$<CONFIG:Release,MinSizeRel>:Embedded>"
-+    CACHE STRING "" FORCE)
- set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>" CACHE STRING "")
- option(DESKTOP_APP_TEST_APPS "Build test apps, development only." OFF)
- option(DESKTOP_APP_LOTTIE_DISABLE_RECOLORING "Disable recoloring of lottie animations." OFF)
+ add_checked_subdirectory(angle)
+ add_checked_subdirectory(auto_updates)
+-add_checked_subdirectory(boost)
+ if (add_cld3_library)
+     add_checked_subdirectory(cld3)
+ endif()
+diff --git a/external/boost/CMakeLists.txt b/external/boost/CMakeLists.txt
+deleted file mode 100644
+index 7a4e811..0000000
+--- a/external/boost/CMakeLists.txt
++++ /dev/null
+@@ -1,25 +0,0 @@
+-# This file is part of Desktop App Toolkit,
+-# a set of libraries for developing nice desktop applications.
+-#
+-# For license and copyright information please follow this link:
+-# https://github.com/desktop-app/legal/blob/master/LEGAL
+-
+-add_library(external_boost_regex INTERFACE IMPORTED GLOBAL)
+-add_library(desktop-app::external_boost_regex ALIAS external_boost_regex)
+-
+-target_compile_definitions(external_boost_regex
+-INTERFACE
+-    BOOST_NO_INTRINSIC_WCHAR_T
+-    BOOST_REGEX_NO_W32
+-)
+-
+-if (DESKTOP_APP_USE_PACKAGED OR LINUX)
+-    find_package(Boost COMPONENTS regex REQUIRED)
+-    target_link_libraries(external_boost_regex INTERFACE Boost::regex)
+-    return()
+-endif()
+-
+-target_include_directories(external_boost_regex SYSTEM
+-INTERFACE
+-    ${libs_loc}/regex/include
+-)
+diff --git a/external/ffmpeg/CMakeLists.txt b/external/ffmpeg/CMakeLists.txt
+index 58bbe2e..21291c6 100644
+--- a/external/ffmpeg/CMakeLists.txt
++++ b/external/ffmpeg/CMakeLists.txt
+@@ -21,7 +21,11 @@ if (DESKTOP_APP_USE_PACKAGED OR LINUX)
+     return()
+ endif()
+ 
+-set(ffmpeg_lib_loc ${libs_loc}/ffmpeg)
++if (DESKTOP_APP_FFMPEG_DIR)
++    set(ffmpeg_lib_loc ${DESKTOP_APP_FFMPEG_DIR})
++else()
++    set(ffmpeg_lib_loc ${libs_loc}/ffmpeg)
++endif()
+ if (WIN32)
+     set(ffmpeg_lib_prefix "")
+     set(ffmpeg_lib_suffix .lib)
+diff --git a/external/glib/cppgir b/external/glib/cppgir
+--- a/external/glib/cppgir
++++ b/external/glib/cppgir
+@@ -1 +1 @@
+-Subproject commit 47cf94f83b54cda59018135601e19d7fb0c77776
++Subproject commit 47cf94f83b54cda59018135601e19d7fb0c77776-dirty
+diff --git a/external/qt/package.cmake b/external/qt/package.cmake
+index a951cb7..50ac96d 100644
+--- a/external/qt/package.cmake
++++ b/external/qt/package.cmake
+@@ -21,7 +21,9 @@ if (NOT DESKTOP_APP_USE_PACKAGED)
+ 
+         if (NOT build_winarm)
+             set(DESKTOP_APP_WIN7_BASELINE ON)
+-            set(DESKTOP_APP_ANGLE_DIR ${libs_loc}/tg_angle)
++            if (NOT DESKTOP_APP_ANGLE_DIR)
++                set(DESKTOP_APP_ANGLE_DIR ${libs_loc}/tg_angle)
++            endif()
+             include(${CMAKE_CURRENT_LIST_DIR}/../angle/qt.cmake)
+         endif()
+ 
+@@ -33,12 +35,17 @@ if (NOT DESKTOP_APP_USE_PACKAGED)
+         set(ZLIB_INCLUDE_DIR ${libs_loc}/zlib)
+         set(ZLIB_LIBRARY_DEBUG ${libs_loc}/zlib/Debug/zlibstaticd.lib)
+         set(ZLIB_LIBRARY_RELEASE ${libs_loc}/zlib/Release/zlibstatic.lib)
++        if (CMAKE_SIZEOF_VOID_P EQUAL 8)
++            set(qt_webp_arch x64)
++        else()
++            set(qt_webp_arch x86)
++        endif()
+         set(WebP_INCLUDE_DIR ${libs_loc}/libwebp/src)
+         set(WebP_demux_INCLUDE_DIR ${libs_loc}/libwebp/src)
+         set(WebP_mux_INCLUDE_DIR ${libs_loc}/libwebp/src)
+-        set(WebP_LIBRARY ${libs_loc}/libwebp/out/release-static/x86/lib/webp.lib)
+-        set(WebP_demux_LIBRARY ${libs_loc}/libwebp/out/release-static/x86/lib/webpdemux.lib)
+-        set(WebP_mux_LIBRARY ${libs_loc}/libwebp/out/release-static/x86/lib/webpmux.lib)
++        set(WebP_LIBRARY ${libs_loc}/libwebp/out/release-static/${qt_webp_arch}/lib/webp.lib)
++        set(WebP_demux_LIBRARY ${libs_loc}/libwebp/out/release-static/${qt_webp_arch}/lib/webpdemux.lib)
++        set(WebP_mux_LIBRARY ${libs_loc}/libwebp/out/release-static/${qt_webp_arch}/lib/webpmux.lib)
+         set(LCMS2_FOUND 1)
+         set(LCMS2_INCLUDE_DIR ${libs_loc}/liblcms2/include)
+         set(LCMS2_LIBRARIES ${libs_loc}/liblcms2/out/Release/src/liblcms2.a)
+diff --git a/external/qt/qt_static_plugins/kimageformats/CMakeLists.txt b/external/qt/qt_static_plugins/kimageformats/CMakeLists.txt
+index fcc7db6..9fc28a4 100644
+--- a/external/qt/qt_static_plugins/kimageformats/CMakeLists.txt
++++ b/external/qt/qt_static_plugins/kimageformats/CMakeLists.txt
+@@ -81,6 +81,7 @@ elseif (WIN32)
+     PRIVATE
+         ${libs_loc}/libavif/$<IF:$<CONFIG:Debug>,Debug,Release>/avif.lib
+         ${libs_loc}/libheif/libheif/$<IF:$<CONFIG:Debug>,Debug,Release>/heif.lib
++        $<$<BOOL:${AXGRAM_LINK_DE265}>:${libs_loc}/local/lib/libde265.lib>
+         desktop-app::external_ffmpeg
+         ${libs_loc}/dav1d/builddir-$<IF:$<CONFIG:Debug>,debug,release>/src/libdav1d.a
+         ${libs_loc}/libjxl/lib/$<IF:$<CONFIG:Debug>,Debug,Release>/jxl.lib
+diff --git a/external/tdesktop_rust/CMakeLists.txt b/external/tdesktop_rust/CMakeLists.txt
+index ab5a2c8..10baa60 100644
+--- a/external/tdesktop_rust/CMakeLists.txt
++++ b/external/tdesktop_rust/CMakeLists.txt
+@@ -26,7 +26,7 @@ if (DESKTOP_APP_USE_PACKAGED OR LINUX)
+         IMPORTED_LOCATION "${DESKTOP_APP_TDESKTOP_RUST_LIBRARY}"
+     )
+ elseif (WIN32)
+-    set(tdesktop_rust_loc ${libs_loc}/tdesktop_rust/out)
++    set(tdesktop_rust_loc ${libs_loc}/ax760/tdesktop_rust/out)
+     set_target_properties(external_tdesktop_rust_native PROPERTIES
+         IMPORTED_LOCATION "${tdesktop_rust_loc}/lib/tdesktop_rust.lib"
+         IMPORTED_LOCATION_DEBUG "${tdesktop_rust_loc}/lib/tdesktop_rust.lib"
+@@ -59,3 +59,4 @@ if (WIN32)
+         ws2_32
+     )
+ endif()
++
+diff --git a/external/tinyasr/CMakeLists.txt b/external/tinyasr/CMakeLists.txt
+index a90d5c5..3a0c144 100644
+--- a/external/tinyasr/CMakeLists.txt
++++ b/external/tinyasr/CMakeLists.txt
+@@ -15,7 +15,7 @@ if (DESKTOP_APP_USE_PACKAGED OR LINUX)
+     find_path(DESKTOP_APP_TINYASR_INCLUDE_DIR tinyasr.h PATH_SUFFIXES tinyasr REQUIRED)
+     set(tinyasr_include "${DESKTOP_APP_TINYASR_INCLUDE_DIR}")
+ elseif (WIN32)
+-    set(tinyasr_include ${libs_loc}/tdesktop_rust/out/include/tinyasr)
++    set(tinyasr_include ${libs_loc}/ax760/tdesktop_rust/out/include/tinyasr)
+ elseif (APPLE)
+     # Not SYSTEM: clang's -MMD must track speech header changes.
+     set_target_properties(external_tinyasr PROPERTIES SYSTEM OFF)
+@@ -31,3 +31,4 @@ target_link_libraries(external_tinyasr
+ INTERFACE
+     $<TARGET_NAME_IF_EXISTS:desktop-app::external_tdesktop_rust>
+ )
++
+diff --git a/external/webrtc/CMakeLists.txt b/external/webrtc/CMakeLists.txt
+index e764fab..2a1d676 100644
+--- a/external/webrtc/CMakeLists.txt
++++ b/external/webrtc/CMakeLists.txt
+@@ -13,8 +13,11 @@ if (DESKTOP_APP_USE_PACKAGED OR LINUX)
+     return()
+ endif()
+ 
+-set(webrtc_loc ${libs_loc}/tg_owt/src)
+-set(webrtc_build_loc ${libs_loc}/tg_owt/out/$<IF:$<CONFIG:Debug>,Debug,Release>)
++if (NOT DESKTOP_APP_TG_OWT_DIR)
++    set(DESKTOP_APP_TG_OWT_DIR ${libs_loc}/tg_owt)
++endif()
++set(webrtc_loc ${DESKTOP_APP_TG_OWT_DIR}/src)
++set(webrtc_build_loc ${DESKTOP_APP_TG_OWT_DIR}/out/$<IF:$<CONFIG:Debug>,Debug,Release>)
+ 
+ target_compile_definitions(external_webrtc
+ INTERFACE

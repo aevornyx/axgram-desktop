@@ -7,16 +7,17 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "core/changelogs.h"
 
-#include "lang/lang_keys.h"
+#include "apiwrap.h"
+#include "base/qt/qt_common_adapters.h"
 #include "core/application.h"
+#include "core/update_channel.h"
 #include "core/version.h"
+#include "data/data_session.h"
+#include "lang/lang_keys.h"
 #include "main/main_domain.h"
 #include "main/main_session.h"
-#include "storage/storage_domain.h"
-#include "data/data_session.h"
-#include "base/qt/qt_common_adapters.h"
 #include "mainwindow.h"
-#include "apiwrap.h"
+#include "storage/storage_domain.h"
 
 namespace Core {
 namespace {
@@ -59,6 +60,10 @@ Changelogs::Changelogs(not_null<Main::Session*> session, int oldVersion)
 
 std::unique_ptr<Changelogs> Changelogs::Create(
 		not_null<Main::Session*> session) {
+	if (BuildIsCanary) {
+		// Canary changelogs live in the canary channels themselves.
+		return nullptr;
+	}
 	auto &local = Core::App().domain().local();
 	const auto oldVersion = local.oldVersion();
 	local.clearOldVersion();

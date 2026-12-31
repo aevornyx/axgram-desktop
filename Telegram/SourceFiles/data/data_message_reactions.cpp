@@ -8,40 +8,38 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "data/data_message_reactions.h"
 
 #include "api/api_global_privacy.h"
+#include "apiwrap.h"
+#include "base/call_delayed.h"
+#include "base/timer_rpl.h"
+#include "base/unixtime.h"
 #include "calls/group/calls_group_call.h"
 #include "calls/group/calls_group_messages.h"
 #include "chat_helpers/stickers_lottie.h"
 #include "core/application.h"
-#include "history/history.h"
-#include "history/history_item.h"
-#include "history/history_item_components.h"
-#include "main/main_session.h"
-#include "main/main_session_settings.h"
-#include "main/main_app_config.h"
-#include "main/session/send_as_peers.h"
 #include "data/components/credits.h"
-#include "data/data_channel.h"
-#include "data/data_user.h"
-#include "data/data_session.h"
-#include "data/data_histories.h"
+#include "data/stickers/data_custom_emoji.h"
 #include "data/data_changes.h"
 #include "data/data_document.h"
 #include "data/data_document_media.h"
-#include "data/data_file_origin.h"
+#include "data/data_histories.h"
+#include "data/data_message_reaction_participants.h"
 #include "data/data_peer_values.h"
 #include "data/data_saved_sublist.h"
-#include "data/stickers/data_custom_emoji.h"
+#include "data/data_session.h"
+#include "data/data_user.h"
+#include "history/history.h"
+#include "history/history_item.h"
+#include "history/history_item_components.h"
+#include "main/session/send_as_peers.h"
+#include "main/main_app_config.h"
+#include "main/main_session.h"
+#include "main/main_session_settings.h"
+#include "mtproto/mtproto_config.h"
 #include "storage/localimageloader.h"
 #include "ui/image/image_location_factory.h"
 #include "ui/animated_icon.h"
-#include "mtproto/mtproto_config.h"
-#include "base/timer_rpl.h"
-#include "base/call_delayed.h"
-#include "base/unixtime.h"
-#include "apiwrap.h"
-#include "styles/style_chat.h"
 
-#include "base/random.h"
+#include "styles/style_chat.h"
 
 // AxGram includes
 #include "ax/ax_settings.h"
@@ -199,13 +197,6 @@ PossibleItemReactionsRef LookupPossibleReactions(
 		}
 	}
 	const auto session = &peer->session();
-	if (const auto channel = peer->asChannel()) {
-		if ((!channel->amCreator())
-			&& (channel->adminRights() & ChatAdminRight::Anonymous)
-			&& (session->sendAsPeers().resolveChosen(channel) == channel)) {
-			return {};
-		}
-	}
 	const auto reactions = &session->data().reactions();
 	const auto &full = reactions->list(Reactions::Type::Active);
 	const auto &top = reactions->list(Reactions::Type::Top);
@@ -395,6 +386,7 @@ Reactions::Reactions(not_null<Session*> owner)
 		MessageUpdate::Flag::Destroyed
 	) | rpl::on_next([=](const MessageUpdate &update) {
 		const auto item = update.item;
+		_participants.remove(item);
 		_pollingItems.remove(item);
 		_pollItems.remove(item);
 		_repaintItems.remove(item);
@@ -495,10 +487,6 @@ const std::vector<Reaction> &Reactions::list(Type type) const {
 	case Type::Effects: return _effects;
 	}
 	Unexpected("Type in Reactions::list.");
-}
-
-const std::vector<MyTagInfo> &Reactions::myTagsInfo() const {
-	return _myTags.find((SavedSublist*)nullptr)->second.info;
 }
 
 const QString &Reactions::myTagTitle(const ReactionId &id) const {
@@ -747,7 +735,7 @@ void Reactions::preloadImageFor(const ReactionId &id) {
 		loadImage(set, lookupPaid()->centerIcon, true);
 		return;
 	}
-	auto &list = set.effect ? _effects : _available;
+	const auto &list = set.effect ? _effects : _available;
 	const auto i = ranges::find(list, id, &Reaction::id);
 	const auto document = (i == end(list))
 		? nullptr
@@ -1274,20 +1262,6 @@ void Reactions::defaultUpdated() {
 	_defaultUpdated.fire({});
 }
 
-void Reactions::myTagsUpdated() {
-	if (_genericAnimations.empty()) {
-		requestGeneric();
-	}
-	_myTagsUpdated.fire({});
-}
-
-void Reactions::tagsUpdated() {
-	if (_genericAnimations.empty()) {
-		requestGeneric();
-	}
-	_tagsUpdated.fire({});
-}
-
 void Reactions::effectsUpdated() {
 	_effectsUpdated.fire({});
 }
@@ -1463,6 +1437,7 @@ std::optional<Reaction> Reactions::parse(const MTPAvailableReaction &entry) {
 			? _owner->processDocument(*data.varound_animation()).get()
 			: nullptr),
 		.active = !data.is_inactive(),
+		.premium = data.is_premium(),
 	});
 }
 
@@ -1536,8 +1511,10 @@ void Reactions::send(not_null<HistoryItem*> item, bool addToRecent) {
 		_owner->session().api().applyUpdates(result);
 
 		const auto &ghost = AxSettings::ghost(&_owner->session());
-		if (!ghost.sendReadMessages() && ghost.markReadAfterAction() && item) {
-			readHistory(item);
+		if (!ghost.sendReadMessages() && ghost.markReadAfterAction()) {
+			if (const auto reacted = _owner->message(id)) {
+				readHistory(reacted);
+			}
 		}
 	}).fail([=](const MTP::Error &error) {
 		_sentRequests.remove(id);
@@ -1945,6 +1922,7 @@ MessageReactions::MessageReactions(not_null<HistoryItem*> item)
 }
 
 MessageReactions::~MessageReactions() {
+	clearParticipants();
 	cancelScheduledPaid();
 	if (const auto paid = _paid.get()) {
 		if (paid->sending > 0) {
@@ -1968,6 +1946,7 @@ void MessageReactions::add(const ReactionId &id, bool addToRecent) {
 	if (ranges::contains(chosen(), id)) {
 		return;
 	}
+	clearParticipants();
 	auto my = 0;
 	const auto tags = _item->reactionsAreTags();
 	if (tags) {
@@ -2041,6 +2020,7 @@ void MessageReactions::remove(const ReactionId &id) {
 			|| !ranges::contains(j->second, self, &RecentReaction::peer));
 		return;
 	}
+	clearParticipants();
 	i->my = false;
 	const auto tags = _item->reactionsAreTags();
 	const auto removed = !--i->count;
@@ -2086,6 +2066,24 @@ bool MessageReactions::removeFromParticipant(
 		}
 		return true;
 	};
+	if (const auto state = participants()) {
+		invalidate_weak_ptrs(state);
+		for (const auto &[id, entry] : state->entries) {
+			if (!ranges::contains(entry.peers, participant)) {
+				continue;
+			}
+			const auto i = _recent.find(id);
+			if (i == end(_recent)
+				|| !ranges::contains(
+					i->second,
+					participant,
+					&RecentReaction::peer)) {
+				decrementReactionCount(id, 1);
+				participantFound = true;
+				changed = true;
+			}
+		}
+	}
 	for (auto i = begin(_recent); i != end(_recent);) {
 		auto &list = i->second;
 		const auto was = int(list.size());
@@ -2130,6 +2128,9 @@ bool MessageReactions::removeFromParticipant(
 		&& !participantFound
 		&& decrementReactionCount(knownReaction, 1)) {
 		changed = true;
+	}
+	if (changed) {
+		clearParticipants();
 	}
 	return changed;
 }
@@ -2203,6 +2204,40 @@ bool MessageReactions::change(
 	if (owner.reactions().sending(_item)) {
 		// We'll apply non-stale data from the request response.
 		return false;
+	}
+	const auto skip = min && _item->hasUnreadReaction();
+	auto invalidated = false;
+	auto state = participants();
+	if (state
+		&& (!_item->canViewReactions() || _item->reactionsAreTags())) {
+		invalidated = !state->entries.empty();
+		clearParticipants();
+		state = nullptr;
+	} else if (state && !skip) {
+		const auto cutoff = crl::now() - kPollEach;
+		auto keep = (state->requested > cutoff);
+		for (auto &[id, entry] : state->entries) {
+			if (entry.updated > cutoff) {
+				keep = true;
+			} else if (!entry.peers.empty()) {
+				entry.peers.clear();
+				invalidated = true;
+			}
+		}
+		if (!keep) {
+			clearParticipants();
+			state = nullptr;
+		}
+	}
+	if (skip) {
+		// We can't update reactions from min if we have unread.
+		if (checkIfChanged(list, recent, min)) {
+			if (state) {
+				invalidate_weak_ptrs(state);
+			}
+			_item->updateReactionsUnknown();
+		}
+		return invalidated;
 	}
 	auto changed = false;
 	auto existing = base::flat_set<ReactionId>();
@@ -2342,7 +2377,10 @@ bool MessageReactions::change(
 			changed = true;
 		}
 	}
-	return changed;
+	if (changed && state) {
+		clearParticipants();
+	}
+	return changed || invalidated;
 }
 
 const std::vector<MessageReaction> &MessageReactions::list() const {
@@ -2507,6 +2545,7 @@ PeerId MessageReactions::localPaidShownPeer() const {
 }
 
 bool MessageReactions::clearCloudData() {
+	clearParticipants();
 	const auto result = !_list.empty();
 	_recent.clear();
 	_list.clear();

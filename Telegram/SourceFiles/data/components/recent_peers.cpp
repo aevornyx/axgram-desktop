@@ -7,10 +7,12 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "data/components/recent_peers.h"
 
+#include "apiwrap.h"
 #include "core/version.h"
 #include "data/data_peer.h"
 #include "data/data_session.h"
-#include "history/history.h"
+#include "data/data_thread.h"
+#include "data/data_user.h"
 #include "main/main_session.h"
 #include "storage/serialize_common.h"
 #include "storage/serialize_peer.h"
@@ -21,6 +23,8 @@ namespace {
 
 constexpr auto kLimit = 48;
 constexpr auto kMaxRememberedOpenChats = 32;
+constexpr auto kRequestTimeLimit = 60 * crl::time(1000);
+constexpr auto kUsersPerRequest = 100;
 
 } // namespace
 
@@ -73,6 +77,38 @@ void RecentPeers::clear() {
 	_updates.fire({});
 
 	_session->local().writeSearchSuggestionsDelayed();
+}
+
+void RecentPeers::refreshStatuses() {
+	const auto now = crl::now();
+	if (now < _nextStatusesRequest) {
+		return;
+	}
+	auto users = QVector<MTPInputUser>();
+	for (const auto &peer : list()) {
+		const auto user = peer->asUser();
+		if (!user
+			|| user->isSelf()
+			|| user->isRepliesChat()
+			|| user->isBot()
+			|| user->isSupport()
+			|| user->isServiceUser()
+			|| user->isInaccessible()) {
+			continue;
+		}
+		users.push_back(user->inputUser());
+	}
+	if (users.isEmpty()) {
+		return;
+	}
+	_nextStatusesRequest = now + kRequestTimeLimit;
+	for (auto offset = 0; offset < users.size(); offset += kUsersPerRequest) {
+		_session->api().request(MTPusers_GetUsers(
+			MTP_vector<MTPInputUser>(users.mid(offset, kUsersPerRequest))
+		)).done([session = _session](const MTPVector<MTPUser> &result) {
+			session->data().processUsers(result);
+		}).send();
+	}
 }
 
 QByteArray RecentPeers::serialize() const {
@@ -140,23 +176,38 @@ void RecentPeers::applyLocal(QByteArray serialized) {
 
 std::vector<not_null<Thread*>> RecentPeers::collectChatOpenHistory() const {
 	_session->local().readSearchSuggestions();
-	return _opens;
+	auto result = std::vector<not_null<Thread*>>();
+	result.reserve(_opens.size());
+	for (const auto &weak : _opens) {
+		if (const auto thread = weak.get()) {
+			result.push_back(thread);
+		}
+	}
+	return result;
 }
 
 void RecentPeers::chatOpenPush(not_null<Thread*> thread) {
-	const auto i = ranges::find(_opens, thread);
+	_opens.erase(
+		ranges::remove(_opens, nullptr, &base::weak_ptr<Thread>::get),
+		end(_opens));
+	const auto i = ranges::find(
+		_opens,
+		thread.get(),
+		&base::weak_ptr<Thread>::get);
 	if (i == end(_opens)) {
 		while (_opens.size() >= kMaxRememberedOpenChats) {
 			_opens.pop_back();
 		}
-		_opens.insert(begin(_opens), thread);
+		_opens.insert(begin(_opens), base::make_weak(thread));
 	} else if (i != begin(_opens)) {
 		ranges::rotate(begin(_opens), i, i + 1);
 	}
 }
 
 void RecentPeers::chatOpenRemove(not_null<Thread*> thread) {
-	_opens.erase(ranges::remove(_opens, thread), end(_opens));
+	_opens.erase(
+		ranges::remove(_opens, thread.get(), &base::weak_ptr<Thread>::get),
+		end(_opens));
 }
 
 void RecentPeers::chatOpenKeepUserpics(

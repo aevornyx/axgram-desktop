@@ -16,7 +16,6 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "core/ui_integration.h"
 #include "data/components/recent_shared_media_gifts.h"
 #include "data/stickers/data_custom_emoji.h"
-#include "data/data_channel.h"
 #include "data/data_credits.h"
 #include "data/data_session.h"
 #include "data/data_user.h"
@@ -24,8 +23,14 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "info/peer_gifts/info_peer_gifts_common.h"
 #include "info/info_controller.h"
 #include "info/info_memento.h"
+#include "lang/lang_keys.h"
+#include "main/main_app_config.h"
+#include "main/main_session.h"
+#include "mtproto/sender.h"
+#include "settings/settings_credits_graphics.h"
 #include "ui/boxes/confirm_box.h"
 #include "ui/controls/sub_tabs.h"
+#include "ui/effects/animations.h"
 #include "ui/layers/generic_box.h"
 #include "ui/text/text_utilities.h"
 #include "ui/widgets/menu/menu_add_action_callback.h"
@@ -37,18 +42,13 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "ui/widgets/scroll_area.h"
 #include "ui/wrap/slide_wrap.h"
 #include "ui/ui_utility.h"
-#include "ui/effects/animations.h"
-#include "lang/lang_keys.h"
-#include "main/main_app_config.h"
-#include "main/main_session.h"
-#include "mtproto/sender.h"
 #include "window/window_session_controller.h"
-#include "settings/settings_credits_graphics.h"
+
+#include "styles/style_credits.h" // giftBoxPadding
 #include "styles/style_info.h"
 #include "styles/style_layers.h" // boxRadius
 #include "styles/style_media_player.h" // mediaPlayerMenuCheck
 #include "styles/style_menu_icons.h"
-#include "styles/style_credits.h" // giftBoxPadding
 
 #include <QtWidgets/QApplication>
 
@@ -63,13 +63,24 @@ constexpr auto kPreloadButtonRows = 2;
 [[nodiscard]] GiftDescriptor DescriptorForGift(
 		not_null<PeerData*> to,
 		const Data::SavedStarGift &gift) {
+	const auto unique = (gift.info.unique != nullptr);
+	auto sender = unique
+		? nullptr
+		: ((gift.anonymous || !gift.fromId)
+			? nullptr
+			: to->owner().peer(gift.fromId).get());
+	if (unique
+		&& !gift.message.empty()
+		&& !gift.anonymous
+		&& gift.fromId) {
+		const auto loaded = to->owner().peerLoaded(gift.fromId);
+		sender = (loaded && !loaded->isServiceUser()) ? loaded : nullptr;
+	}
 	return GiftTypeStars{
 		.info = gift.info,
-		.from = ((gift.anonymous || !gift.fromId)
-			? nullptr
-			: to->owner().peer(gift.fromId).get()),
+		.from = sender,
 		.date = gift.date,
-		.userpic = !gift.info.unique,
+		.userpic = unique ? (sender != nullptr) : true,
 		.pinned = gift.pinned,
 		.hidden = gift.hidden,
 		.mine = to->isSelf(),
@@ -396,9 +407,15 @@ InnerWidget::InnerWidget(
 }
 
 void InnerWidget::switchTo(int collectionId) {
+	const auto entries = collectionId
+		? &_perCollection[collectionId]
+		: &_all;
+	if (entries != _entries.get() && _dragging.index >= 0) {
+		cancelDragging();
+	}
 	_collectionsLoadedCallback = nullptr;
 	_api.request(base::take(_loadMoreRequestId)).cancel();
-	_entries = collectionId ? &_perCollection[collectionId] : &_all;
+	_entries = entries;
 	_list = &_entries->list;
 	refreshButtons();
 	refreshAbout();
@@ -435,15 +452,29 @@ void InnerWidget::loadCollections() {
 void InnerWidget::subscribeToUpdates() {
 	_peer->owner().giftUpdates(
 	) | rpl::on_next([=](const Data::GiftUpdate &update) {
-		applyUpdateTo(_all, update);
 		using Action = Data::GiftUpdate::Action;
+		if (update.action == Action::HostChange) {
+			const auto invalidate = [](Entries &entries) {
+				entries.filter = std::nullopt;
+				entries.allLoaded = false;
+			};
+			invalidate(_all);
+			for (auto &[_, entries] : _perCollection) {
+				invalidate(entries);
+			}
+			switchTo(_descriptor.current().collectionId);
+			return;
+		}
+		applyUpdateTo(_all, update);
 		if (update.action == Action::Pin
 			|| update.action == Action::Unpin
+			|| update.action == Action::Convert
+			|| update.action == Action::Transfer
 			|| update.action == Action::Delete) {
 			for (auto &[_, entries] : _perCollection) {
 				applyUpdateTo(entries, update);
 			}
-		};
+		}
 	}, lifetime());
 }
 
@@ -459,24 +490,35 @@ void InnerWidget::applyUpdateTo(
 			? entry.gift.info.unique->slug
 			: QString();
 	};
+	const auto removal = (update.action == Action::Convert)
+		|| (update.action == Action::Transfer)
+		|| (update.action == Action::Delete);
+	auto &list = removal ? entries.list : *_list;
 	const auto i = update.id
-		? ranges::find(*_list, update.id, savedId)
-		: ranges::find(*_list, update.slug, bySlug);
-	if (i == end(*_list)) {
+		? ranges::find(list, update.id, savedId)
+		: ranges::find(list, update.slug, bySlug);
+	if (i == end(list)) {
 		return;
 	}
-	const auto index = int(i - begin(*_list));
-	if (update.action == Action::Convert
-		|| update.action == Action::Transfer
-		|| update.action == Action::Delete) {
-		_list->erase(i);
+	const auto index = int(i - begin(list));
+	if (removal) {
+		list.erase(i);
 		if (entries.total > 0) {
 			--entries.total;
+		}
+		if (&entries != _entries.get()) {
+			return;
 		}
 		for (auto &view : _views) {
 			if (view.index >= index) {
 				--view.index;
 			}
+		}
+		if (_dragging.index >= 0) {
+			cancelDragging();
+		}
+		if (list.empty()) {
+			refreshAbout();
 		}
 	} else if (update.action == Action::Save
 		|| update.action == Action::Unsave) {
@@ -531,21 +573,22 @@ void InnerWidget::markPinned(std::vector<Entry>::iterator i) {
 		data.pinned = true;
 	});
 
-	auto lastPinnedIndex = 0;
-	for (auto j = begin(*_list); j != end(*_list); ++j) {
-		if (j->gift.pinned) {
-			lastPinnedIndex = int(j - begin(*_list));
-		} else {
-			break;
-		}
-	}
-
-	if (index != lastPinnedIndex) {
-		base::reorder(*_list, index, lastPinnedIndex);
-	}
-	auto unpin = end(*_list);
 	const auto session = &_window->session();
 	const auto limit = session->appConfig().pinnedGiftsLimit();
+	auto pinnedIndex = 0;
+	for (auto j = begin(*_list); j != end(*_list); ++j) {
+		if (j == i) {
+			continue;
+		} else if (!j->gift.pinned || pinnedIndex + 1 >= limit) {
+			break;
+		}
+		++pinnedIndex;
+	}
+
+	if (index != pinnedIndex) {
+		base::reorder(*_list, index, pinnedIndex);
+	}
+	auto unpin = end(*_list);
 	if (limit < _list->size()) {
 		const auto j = begin(*_list) + limit;
 		if (j->gift.pinned) {
@@ -672,8 +715,9 @@ void InnerWidget::loadMore() {
 	}).fail([=] {
 		_loadMoreRequestId = 0;
 		_collectionsLoadedCallback = nullptr;
-		_entries->filter = _descriptor.current().filter;
-		_entries->allLoaded = true;
+		if (_entries->filter == _descriptor.current().filter) {
+			_entries->allLoaded = true;
+		}
 	}).send();
 }
 
@@ -697,6 +741,7 @@ void InnerWidget::loaded(const MTPpayments_SavedStarGifts &result) {
 	}
 	if (_entries->filter != filter) {
 		_entries->filter = filter;
+		cancelDragging();
 		_list->clear();
 	}
 	_list->reserve(_list->size() + data.vgifts().v.size());
@@ -794,9 +839,10 @@ void InnerWidget::validateButtons() {
 		: padding.bottom();
 	const auto row = _single.height() + st::giftBoxGiftSkip.y();
 	const auto totalRows = (int(_list->size()) + _perRow - 1) / _perRow;
-	const auto fromRow = std::max(
+	const auto fromRow = std::clamp(
 		(std::max(_visibleFrom - vskip, 0) / row) - kPreloadButtonRows,
-		0);
+		0,
+		totalRows);
 	const auto tillRow = std::min(
 		((_visibleTill - vskip + row - 1) / row) + kPreloadButtonRows,
 		totalRows);
@@ -952,6 +998,9 @@ void InnerWidget::validateButtons() {
 
 auto InnerWidget::pinnedSavedGifts()
 -> Fn<std::vector<Data::CreditsHistoryEntry>()> {
+	if (_descriptor.current().collectionId) {
+		return nullptr;
+	}
 	struct Entry {
 		Data::SavedStarGiftId id;
 		std::shared_ptr<Data::UniqueGift> unique;
@@ -968,7 +1017,7 @@ auto InnerWidget::pinnedSavedGifts()
 			break;
 		}
 	}
-	return [entries] {
+	return [entries, mine = _peer->isSelf()] {
 		auto result = std::vector<Data::CreditsHistoryEntry>();
 		result.reserve(entries.size());
 		for (const auto &entry : entries) {
@@ -979,6 +1028,7 @@ auto InnerWidget::pinnedSavedGifts()
 				.giftChannelSavedId = id.chatSavedId(),
 				.uniqueGift = entry.unique,
 				.stargift = true,
+				.in = mine,
 			});
 		}
 		return result;
@@ -1050,7 +1100,7 @@ void InnerWidget::editCollectionName(int id) {
 		peer(),
 		id,
 		i->title,
-		done));
+		crl::guard(this, done)));
 }
 
 void InnerWidget::confirmDeleteCollection(int id) {
@@ -1105,8 +1155,10 @@ void InnerWidget::addGiftToCollection(
 		.collectionId = collectionId,
 		.added = { giftId },
 	};
+	const auto session = &_window->session();
+	const auto weak = base::make_weak(this);
 	using Flag = MTPpayments_UpdateStarGiftCollection::Flag;
-	_window->session().api().request(
+	session->api().request(
 		MTPpayments_UpdateStarGiftCollection(
 			MTP_flags(Flag::f_add_stargift),
 			_peer->input(),
@@ -1118,7 +1170,10 @@ void InnerWidget::addGiftToCollection(
 			}),
 			MTPVector<MTPInputSavedStarGift>())
 	).done([=](const MTPStarGiftCollection &result) {
-		_window->session().data().notifyGiftsUpdate(base::duplicate(changes));
+		session->data().notifyGiftsUpdate(base::duplicate(changes));
+		if (!weak) {
+			return;
+		}
 
 		const auto i = ranges::find(
 			_collections,
@@ -1174,7 +1229,7 @@ void InnerWidget::showMenuFor(not_null<GiftButton*> button, QPoint point) {
 		_peer,
 		(*_list)[index].gift);
 	const auto collectionId = _descriptor.current().collectionId;
-	entry.pinnedSavedGifts = collectionId > 0 ? nullptr : pinnedSavedGifts();
+	entry.pinnedSavedGifts = pinnedSavedGifts();
 	_menu = base::make_unique_q<Ui::PopupMenu>(this, st::popupMenuWithIcons);
 	if (_peer->canManageGifts() && !_collections.empty()) {
 		const auto &gift = (*_list)[index].gift;
@@ -1219,7 +1274,7 @@ void InnerWidget::showGift(int index) {
 	Expects(index >= 0 && index < _list->size());
 
 	if (const auto id = _addingToCollectionId) {
-		auto &gift = (*_list)[index].gift;
+		const auto &gift = (*_list)[index].gift;
 		auto changes = _collectionChanges.current();
 		const auto selected = _inCollection.contains(gift.manageId);
 		if (selected) {
@@ -1438,7 +1493,7 @@ void InnerWidget::editCollectionGifts(int id) {
 				return;
 			}
 			state->saving = true;
-			const auto session = &_window->session();
+			const auto session = &changes.peer->session();
 			using Flag = MTPpayments_UpdateStarGiftCollection::Flag;
 			session->api().request(
 				MTPpayments_UpdateStarGiftCollection(
@@ -1447,7 +1502,7 @@ void InnerWidget::editCollectionGifts(int id) {
 						| (remove.isEmpty()
 							? Flag()
 							: Flag::f_delete_stargift)),
-					_peer->input(),
+					changes.peer->input(),
 					MTP_int(id),
 					MTPstring(),
 					MTP_vector<MTPInputSavedStarGift>(remove),
@@ -1545,7 +1600,7 @@ void InnerWidget::refreshCollectionsTabs() {
 					_window,
 					peer(),
 					Data::SavedStarGiftId(),
-					added));
+					crl::guard(this, added)));
 			} else {
 				_collectionsTabs->setActiveTab(id);
 
@@ -1600,8 +1655,10 @@ void InnerWidget::removeGiftFromCollection(
 		.collectionId = collectionId,
 		.removed = { giftId },
 	};
+	const auto session = &_window->session();
+	const auto weak = base::make_weak(this);
 	using Flag = MTPpayments_UpdateStarGiftCollection::Flag;
-	_window->session().api().request(
+	session->api().request(
 		MTPpayments_UpdateStarGiftCollection(
 			MTP_flags(Flag::f_delete_stargift),
 			_peer->input(),
@@ -1613,7 +1670,10 @@ void InnerWidget::removeGiftFromCollection(
 			MTPVector<MTPInputSavedStarGift>(),
 			MTPVector<MTPInputSavedStarGift>())
 	).done([=](const MTPStarGiftCollection &result) {
-		_window->session().data().notifyGiftsUpdate(base::duplicate(changes));
+		session->data().notifyGiftsUpdate(base::duplicate(changes));
+		if (!weak) {
+			return;
+		}
 
 		const auto i = ranges::find(
 			_collections,
@@ -1635,6 +1695,9 @@ void InnerWidget::removeGiftFromCollection(
 					_list->erase(it);
 					if (_entries->total > 0) {
 						--_entries->total;
+					}
+					if (_dragging.index >= 0) {
+						cancelDragging();
 					}
 					refreshButtons();
 				}
@@ -1757,11 +1820,11 @@ void InnerWidget::fillMenu(const Ui::Menu::MenuCallback &addAction) {
 	const auto canManage = _peer->canManageGifts();
 	const auto descriptor = _descriptor.current();
 	const auto filter = descriptor.filter;
-	const auto change = [=](Fn<void(Filter&)> update) {
+	const auto change = crl::guard(this, [=](Fn<void(Filter&)> update) {
 		auto now = _descriptor.current();
 		update(now.filter);
 		_descriptorChanges.fire(std::move(now));
-	};
+	});
 
 	const auto collectionId = descriptor.collectionId;
 	if (!collectionId) {
@@ -1777,7 +1840,7 @@ void InnerWidget::fillMenu(const Ui::Menu::MenuCallback &addAction) {
 		if (canManage && !_addingToCollectionId) {
 			const auto peer = _peer;
 			const auto weak = base::make_weak(_window);
-			addAction(tr::lng_gift_collection_add(tr::now), [=] {
+			const auto add = crl::guard(this, [=] {
 				if (const auto strong = weak.get()) {
 					const auto added = [=](MTPStarGiftCollection result) {
 						collectionAdded(result);
@@ -1789,16 +1852,23 @@ void InnerWidget::fillMenu(const Ui::Menu::MenuCallback &addAction) {
 						Data::SavedStarGiftId(),
 						crl::guard(this, added)));
 				}
-			}, &st::menuIconAddToFolder);
+			});
+			addAction(
+				tr::lng_gift_collection_add(tr::now),
+				add,
+				&st::menuIconAddToFolder);
 		}
 	} else if (canManage) {
-		addAction(tr::lng_gift_collection_add_button(tr::now), [=] {
-			editCollectionGifts(collectionId);
-		}, &st::menuIconGiftPremium);
+		const auto add = [=] { editCollectionGifts(collectionId); };
+		const auto remove = [=] { confirmDeleteCollection(collectionId); };
+		addAction(
+			tr::lng_gift_collection_add_button(tr::now),
+			crl::guard(this, add),
+			&st::menuIconGiftPremium);
 
 		addAction({
 			.text = tr::lng_gift_collection_delete(tr::now),
-			.handler = [=] { confirmDeleteCollection(collectionId); },
+			.handler = crl::guard(this, remove),
 			.icon = &st::menuIconDeleteAttention,
 			.isAttention = true,
 		});
@@ -1947,6 +2017,7 @@ void InnerWidget::mousePressEvent(QMouseEvent *e) {
 		}
 		_dragging.enabled = false;
 		_dragging.index = index;
+		_dragging.lastSelected = index;
 		_dragging.point = mapFromGlobal(e->globalPos()) - posFromIndex(index);
 		_dragging.startPos = e->globalPos();
 		grabMouse();

@@ -14,6 +14,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "chat_helpers/tabbed_selector.h"
 #include "core/application.h"
 #include "data/business/data_business_info.h"
+#include "data/data_changes.h"
 #include "data/data_document.h"
 #include "data/data_document_media.h"
 #include "data/data_session.h"
@@ -30,20 +31,22 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "ui/chat/chat_style.h"
 #include "ui/chat/chat_theme.h"
 #include "ui/effects/path_shift_gradient.h"
-#include "ui/text/text_utilities.h"
 #include "ui/widgets/fields/input_field.h"
 #include "ui/widgets/buttons.h"
-#include "ui/wrap/vertical_layout.h"
 #include "ui/wrap/slide_wrap.h"
-#include "ui/painter.h"
+#include "ui/wrap/vertical_layout.h"
+#include "ui/ui_utility.h"
 #include "ui/vertical_list.h"
 #include "window/themes/window_theme.h"
 #include "window/section_widget.h"
 #include "window/window_controller.h"
 #include "window/window_session_controller.h"
+
 #include "styles/style_chat.h"
 #include "styles/style_chat_helpers.h"
 #include "styles/style_settings.h"
+
+#include <QtGui/QPainter>
 
 namespace Settings {
 namespace {
@@ -112,8 +115,8 @@ public:
 private:
 	void create(const Descriptor &descriptor);
 
+	QPointer<QWidget> _panelButton; // Outlives _panel for its hide callback.
 	base::unique_qptr<ChatHelpers::TabbedPanel> _panel;
-	QPointer<QWidget> _panelButton;
 	rpl::event_stream<CustomChosen> _someCustomChosen;
 
 };
@@ -128,16 +131,16 @@ public:
 	[[nodiscard]] bool closeByOutsideClick() const override;
 	[[nodiscard]] rpl::producer<QString> title() override;
 
-	void setInnerFocus() override {
-		_setFocus();
-	}
+	void setInnerFocus() override;
 
 private:
+	void setupLoading(not_null<Window::SessionController*> controller);
 	void setupContent(not_null<Window::SessionController*> controller);
 	void save();
 
 	Fn<void()> _setFocus;
 
+	Data::ChatIntro _initial;
 	rpl::variable<Data::ChatIntro> _intro;
 
 };
@@ -400,7 +403,7 @@ void PreviewWrap::resizeTo(int width) {
 }
 
 void PreviewWrap::paintEvent(QPaintEvent *e) {
-	auto p = Painter(this);
+	auto p = QPainter(this);
 
 	const auto clip = e->rect();
 	if (!clip.isEmpty()) {
@@ -497,7 +500,11 @@ ChatIntro::ChatIntro(
 	QWidget *parent,
 	not_null<Window::SessionController*> controller)
 : Section(parent, controller) {
-	setupContent(controller);
+	if (controller->session().user()->isFullLoaded()) {
+		setupContent(controller);
+	} else {
+		setupLoading(controller);
+	}
 }
 
 ChatIntro::~ChatIntro() {
@@ -512,6 +519,14 @@ bool ChatIntro::closeByOutsideClick() const {
 
 rpl::producer<QString> ChatIntro::title() {
 	return tr::lng_chat_intro_title();
+}
+
+void ChatIntro::setInnerFocus() {
+	if (_setFocus) {
+		_setFocus();
+	} else {
+		AbstractSection::setInnerFocus();
+	}
 }
 
 [[nodiscard]] rpl::producer<Data::ChatIntro> IntroWithRandomSticker(
@@ -541,13 +556,36 @@ rpl::producer<QString> ChatIntro::title() {
 	});
 }
 
+void ChatIntro::setupLoading(
+		not_null<Window::SessionController*> controller) {
+	const auto loading = Ui::CreateChild<Ui::VerticalLayout>(this);
+	Ui::AddDividerText(loading, tr::lng_contacts_loading());
+	Ui::ResizeFitChild(this, loading);
+
+	const auto user = controller->session().user();
+	controller->session().changes().peerUpdates(
+		user,
+		Data::PeerUpdate::Flag::FullInfo
+	) | rpl::filter([=] {
+		return user->isFullLoaded();
+	}) | rpl::take(1) | rpl::on_next([=] {
+		delete loading;
+		setupContent(controller);
+		if (Ui::InFocusChain(this)) {
+			_setFocus();
+		}
+	}, lifetime());
+	user->updateFull();
+}
+
 void ChatIntro::setupContent(
 		not_null<Window::SessionController*> controller) {
 	using namespace rpl::mappers;
 
 	const auto content = Ui::CreateChild<Ui::VerticalLayout>(this);
 	const auto session = &controller->session();
-	_intro = controller->session().user()->businessDetails().intro;
+	_initial = controller->session().user()->businessDetails().intro;
+	_intro = _initial;
 
 	const auto change = [=](Fn<void(Data::ChatIntro &)> modify) {
 		auto intro = _intro.current();
@@ -626,10 +664,14 @@ void ChatIntro::setupContent(
 		title->setFocus();
 	});
 
+	content->show();
 	Ui::ResizeFitChild(this, content);
 }
 
 void ChatIntro::save() {
+	if (_intro.current() == _initial) {
+		return;
+	}
 	const auto fail = [=](QString error) {
 	};
 	controller()->session().data().businessInfo().saveChatIntro(

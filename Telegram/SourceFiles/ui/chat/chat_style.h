@@ -7,15 +7,17 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #pragma once
 
-#include "ui/cached_round_corners.h"
-#include "ui/chat/message_bubble.h"
+#include "base/weak_ptr.h"
+#include "layout/layout_selection.h"
 #include "ui/chat/chat_style_radius.h"
 #include "ui/controls/swipe_handler_data.h"
 #include "ui/style/style_core_palette.h"
-#include "layout/layout_selection.h"
-#include "styles/style_iv.h"
-#include "styles/style_basic.h"
+#include "ui/cached_round_corners.h"
 
+#include "styles/style_basic.h"
+#include "styles/style_iv.h"
+
+#include <memory>
 #include <vector>
 
 enum class ImageRoundRadius;
@@ -23,6 +25,10 @@ enum class ImageRoundRadius;
 namespace HistoryView {
 struct MessageSelection;
 } // namespace HistoryView
+
+namespace Iv {
+struct RichPage;
+} // namespace Iv
 
 namespace style {
 struct TwoIconButton;
@@ -33,11 +39,21 @@ namespace Ui::Text {
 class CustomEmoji;
 } // namespace Ui::Text
 
+namespace Wallet {
+class CardAngle;
+} // namespace Wallet
+
 namespace Ui {
 
 class ChatTheme;
 class ChatStyle;
 struct BubblePattern;
+struct ReactionBackgroundCache;
+
+enum class ChatSurface : uchar {
+	Wallpaper,
+	Page,
+};
 
 inline constexpr auto kColorPatternsCount = Text::kMaxQuoteOutlines;
 inline constexpr auto kColorIndexCount = uint8(1 << 6);
@@ -75,6 +91,7 @@ struct MessageStyle {
 	style::icon tailRight = { Qt::Uninitialized };
 	style::icon historyRepliesIcon = { Qt::Uninitialized };
 	style::icon historyViewsIcon = { Qt::Uninitialized };
+	style::icon historyForwardsIcon = { Qt::Uninitialized };
 	style::icon historyPinIcon = { Qt::Uninitialized };
 	style::icon historySilentIcon = { Qt::Uninitialized };
 	style::icon historySentIcon = { Qt::Uninitialized };
@@ -189,17 +206,31 @@ struct BackgroundEmojiData {
 		uint8 colorIndexPlusOne);
 };
 
+struct ChatPaintRichQuote {
+	std::shared_ptr<const Iv::RichPage> page;
+	int from = 0;
+	int till = 0;
+
+	explicit operator bool() const {
+		return page && (from < till);
+	}
+};
+
 struct ChatPaintHighlight {
 	float64 opacity = 0.;
 	float64 collapsion = 0.;
 	TextSelection range;
 	int todoItemId = 0;
 	QByteArray pollOption;
+	ChatPaintRichQuote richQuote;
 };
 
 struct ChatPaintContext {
 	not_null<const ChatStyle*> st;
+	not_null<const style::TextPalette*> textPalette = &st::defaultTextPalette;
 	const BubblePattern *bubblesPattern = nullptr;
+	std::optional<QColor> bubblesPatternAverage;
+	std::optional<QColor> backgroundAverage;
 	ReactionPaintInfo *reactionInfo = nullptr;
 	QRect viewport;
 	QRect area;
@@ -209,7 +240,7 @@ struct ChatPaintContext {
 	const HistoryView::MessageSelection *messageSelection = nullptr;
 	ChatPaintHighlight highlight;
 	QPainterPath *highlightPathCache = nullptr;
-	mutable QRect highlightInterpolateTo;
+	QRect highlightInterpolateTo;
 	crl::time now = 0;
 	Ui::Controls::SwipeContextData gestureHorizontal;
 
@@ -329,7 +360,9 @@ struct ColorIndexValues {
 [[nodiscard]] std::vector<Text::SpecialColor> SyntaxHighlightColors(
 	not_null<const style::palette*> palette);
 
-class ChatStyle final : public style::palette {
+class ChatStyle final
+	: public style::palette
+	, public base::has_weak_ptr {
 public:
 	explicit ChatStyle(rpl::producer<ColorIndicesCompressed> colorIndices);
 	explicit ChatStyle(not_null<const style::palette*> isolated);
@@ -337,12 +370,25 @@ public:
 	ChatStyle &operator=(const ChatStyle &other) = delete;
 	~ChatStyle();
 
-	void apply(not_null<ChatTheme*> theme);
+	void apply(
+		not_null<ChatTheme*> theme,
+		ChatSurface surface = ChatSurface::Wallpaper,
+		Fn<bool()> isClassic = nullptr);
 	void applyCustomPalette(const style::palette *palette);
 	void applyAdjustedServiceBg(QColor serviceBg);
+	void paintReactionBackground(
+		QPainter &p,
+		QRect rect,
+		const QColor &color) const;
 
 	[[nodiscard]] bool dark() const {
 		return _dark;
+	}
+	[[nodiscard]] ChatSurface surface() const {
+		return _surface;
+	}
+	[[nodiscard]] bool grayOutgoing() const {
+		return _grayOutgoing;
 	}
 
 	[[nodiscard]] std::span<Text::SpecialColor> highlightColors() const;
@@ -357,6 +403,10 @@ public:
 	template <typename Type>
 	[[nodiscard]] Type value(const Type &original) const {
 		auto my = Type();
+		// The result belongs to the caller and we know nothing about how
+		// long it lives, so its icons must not be tracked for reset.
+		_collectOwnedIcons = false;
+		const auto guard = gsl::finally([&] { _collectOwnedIcons = true; });
 		make(my, original);
 		return my;
 	}
@@ -366,7 +416,24 @@ public:
 			rpl::lifetime &parentLifetime,
 			const Type &original) const {
 		const auto my = parentLifetime.make_state<Type>();
+		const auto from = _ownedIcons.size();
 		make(*my, original);
+		if (_ownedIcons.size() != from) {
+			// These live in the caller's lifetime, not ours, so they have
+			// to leave _ownedIcons when it ends - otherwise the next
+			// assignPalette() resets through freed icons.
+			auto added = std::vector<not_null<style::icon*>>(
+				_ownedIcons.begin() + from,
+				_ownedIcons.end());
+			parentLifetime.add([
+				weak = base::make_weak(this),
+				added = std::move(added)
+			] {
+				if (const auto strong = weak.get()) {
+					strong->forgetOwnedIcons(added);
+				}
+			});
+		}
 		return *my;
 	}
 
@@ -393,7 +460,8 @@ public:
 		bool selected,
 		uint8 colorIndex) const;
 	[[nodiscard]] QColor collectibleNameColor(
-		const std::shared_ptr<ColorCollectible> &collectible) const;
+		const std::shared_ptr<ColorCollectible> &collectible,
+		bool selected) const;
 	[[nodiscard]] not_null<Text::QuotePaintCache*> coloredQuoteCache(
 		bool selected,
 		uint8 colorIndex) const;
@@ -417,6 +485,7 @@ public:
 	[[nodiscard]] not_null<BackgroundEmojiData*> backgroundEmojiData(
 		uint64 emojiId,
 		const std::shared_ptr<ColorCollectible> &collectible) const;
+	[[nodiscard]] not_null<Wallet::CardAngle*> gramCardAngle() const;
 
 	[[nodiscard]] const CornersPixmaps &msgBotKbOverBgAddCornersSmall() const;
 	[[nodiscard]] const CornersPixmaps &msgBotKbOverBgAddCornersLarge() const;
@@ -440,6 +509,9 @@ public:
 	}
 	[[nodiscard]] const style::icon &historyViewsInvertedIcon() const {
 		return _historyViewsInvertedIcon;
+	}
+	[[nodiscard]] const style::icon &historyForwardsInvertedIcon() const {
+		return _historyForwardsInvertedIcon;
 	}
 	[[nodiscard]] const style::icon &historyViewsSendingIcon() const {
 		return _historyViewsSendingIcon;
@@ -544,6 +616,7 @@ private:
 		std::unique_ptr<Text::QuotePaintCache> replySelected;
 		ColoredPalette palette;
 		ColoredPalette paletteSelected;
+		QColor nameSelected;
 	};
 
 	void assignPalette(not_null<const style::palette*> palette);
@@ -556,7 +629,8 @@ private:
 		uint8 colorIndex) const;
 	[[nodiscard]] not_null<Text::QuotePaintCache*> collectibleCache(
 		std::unique_ptr<Text::QuotePaintCache> &cache,
-		const std::shared_ptr<ColorCollectible> &collectible) const;
+		const std::shared_ptr<ColorCollectible> &collectible,
+		bool selected) const;
 	[[nodiscard]] CollectibleColors &resolveCollectibleCaches(
 		const std::shared_ptr<ColorCollectible> &collectible) const;
 
@@ -594,17 +668,38 @@ private:
 		style::MarkdownDetails &my,
 		const style::MarkdownDetails &original) const;
 	void make(
+		style::MarkdownEmbedPost &my,
+		const style::MarkdownEmbedPost &original) const;
+	void make(
+		style::MarkdownPlaceholder &my,
+		const style::MarkdownPlaceholder &original) const;
+	void make(
 		style::MarkdownPhoto &my,
 		const style::MarkdownPhoto &original) const;
 	void make(
 		style::MarkdownAudio &my,
 		const style::MarkdownAudio &original) const;
 	void make(
+		style::MarkdownChannelButton &my,
+		const style::MarkdownChannelButton &original) const;
+	void make(
+		style::MarkdownChannel &my,
+		const style::MarkdownChannel &original) const;
+	void make(
+		style::MarkdownRelatedArticle &my,
+		const style::MarkdownRelatedArticle &original) const;
+	void make(
 		style::MarkdownGroupedMedia &my,
 		const style::MarkdownGroupedMedia &original) const;
 	void make(
 		style::MarkdownFailure &my,
 		const style::MarkdownFailure &original) const;
+	void make(
+		style::MarkdownButtonRow &my,
+		const style::MarkdownButtonRow &original) const;
+	void make(
+		style::MarkdownInlineButton &my,
+		const style::MarkdownInlineButton &original) const;
 	void make(style::Markdown &my, const style::Markdown &original) const;
 	void make(
 		style::TwoIconButton &my,
@@ -639,6 +734,7 @@ private:
 		const Type &original,
 		const Type &originalSelected);
 
+	mutable std::unique_ptr<ReactionBackgroundCache> _reactionBackground;
 	mutable CornersPixmaps _serviceBgCornersNormal;
 	mutable CornersPixmaps _serviceBgCornersInverted;
 
@@ -670,6 +766,7 @@ private:
 		CollectibleColors,
 		ColorCollectiblePtrCompare> _collectibleCaches;
 	mutable base::flat_map<uint64, BackgroundEmojiData> _backgroundEmojis;
+	mutable std::unique_ptr<Wallet::CardAngle> _gramCardAngle;
 
 	style::TextPalette _historyPsaForwardPalette;
 	style::TextPalette _imgReplyTextPalette;
@@ -677,6 +774,7 @@ private:
 	style::TextPalette _priceTagTextPalette;
 	style::icon _historyRepliesInvertedIcon = { Qt::Uninitialized };
 	style::icon _historyViewsInvertedIcon = { Qt::Uninitialized };
+	style::icon _historyForwardsInvertedIcon = { Qt::Uninitialized };
 	style::icon _historyViewsSendingIcon = { Qt::Uninitialized };
 	style::icon _historyViewsSendingInvertedIcon = { Qt::Uninitialized };
 	style::icon _historyPinInvertedIcon = { Qt::Uninitialized };
@@ -708,11 +806,23 @@ private:
 	ColorIndicesCompressed _colorIndices;
 
 	bool _dark = false;
+	bool _grayOutgoing = false;
+	ChatSurface _surface = ChatSurface::Wallpaper;
 	int _paletteVersion = 0;
+	Fn<bool()> _isClassic;
 
 	rpl::event_stream<> _paletteChanged;
 
 	rpl::lifetime _defaultPaletteChangeLifetime;
+	void forgetOwnedIcons(
+		const std::vector<not_null<style::icon*>> &icons) const;
+
+	// Every icon this palette copy owns, collected by make(): they are
+	// withPalette() copies of it, so assignPalette() resets exactly these
+	// instead of every icon in the process.
+	mutable std::vector<not_null<style::icon*>> _ownedIcons;
+	mutable bool _collectOwnedIcons = true;
+
 	rpl::lifetime _colorIndicesLifetime;
 
 };

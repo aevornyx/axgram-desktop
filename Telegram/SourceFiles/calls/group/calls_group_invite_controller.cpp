@@ -8,36 +8,37 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "calls/group/calls_group_invite_controller.h"
 
 #include "api/api_chat_participants.h"
+#include "apiwrap.h"
+#include "boxes/peer_lists_box.h"
 #include "calls/group/calls_group_call.h"
 #include "calls/group/calls_group_common.h"
 #include "calls/group/calls_group_menu.h"
 #include "calls/calls_call.h"
 #include "calls/calls_instance.h"
 #include "core/application.h"
-#include "boxes/peer_lists_box.h"
-#include "data/data_user.h"
 #include "data/data_channel.h"
-#include "data/data_session.h"
 #include "data/data_group_call.h"
+#include "data/data_session.h"
+#include "data/data_user.h"
 #include "info/profile/info_profile_icon.h"
+#include "lang/lang_keys.h"
 #include "main/session/session_show.h"
 #include "main/main_app_config.h"
 #include "main/main_session.h"
 #include "ui/effects/ripple_animation.h"
-#include "ui/text/text_utilities.h"
 #include "ui/layers/generic_box.h"
 #include "ui/widgets/buttons.h"
 #include "ui/widgets/labels.h"
 #include "ui/widgets/scroll_area.h"
-#include "ui/painter.h"
 #include "ui/vertical_list.h"
-#include "apiwrap.h"
-#include "lang/lang_keys.h"
 #include "window/window_session_controller.h"
+
 #include "styles/style_boxes.h" // membersMarginTop
 #include "styles/style_calls.h"
 #include "styles/style_dialogs.h" // searchedBarHeight
 #include "styles/style_layers.h" // boxWideWidth
+
+#include <QtGui/QPainter>
 
 namespace Calls::Group {
 namespace {
@@ -87,6 +88,7 @@ public:
 	void setAlreadyIn(bool alreadyIn);
 	void setVideo(bool video);
 
+	QSize rightActionSize() const override;
 	int elementsCount() const override;
 	QRect elementGeometry(int element, int outerWidth) const override;
 	bool elementDisabled(int element) const override;
@@ -97,7 +99,7 @@ public:
 		Fn<void()> updateCallback) override;
 	void elementsStopLastRipple() override;
 	void elementsPaint(
-		Painter &p,
+		QPainter &p,
 		int outerWidth,
 		bool selected,
 		int selectedElement) override;
@@ -156,6 +158,7 @@ protected:
 private:
 	[[nodiscard]] int fullCount() const;
 	void toggleRowSelected(not_null<PeerListRow*> row, bool video);
+	void setRowVideo(not_null<PeerListRow*> row, bool video);
 	[[nodiscard]] bool toggleRowGetChecked(
 		not_null<PeerListRow*> row,
 		bool video);
@@ -215,6 +218,23 @@ const style::IconButton &ConfInviteRow::buttonSt(int element) const {
 	return (element == 1)
 		? (_st.video ? *_st.video : st::createCallVideo)
 		: (_st.audio ? *_st.audio : st::createCallAudio);
+}
+
+QSize ConfInviteRow::rightActionSize() const {
+	if (_alreadyIn) {
+		return QSize();
+	}
+	// The name and the status end before both call buttons.
+	const auto &video = buttonSt(1);
+	const auto &audio = buttonSt(2);
+	return QSize(
+		(st::createCallVideoMargins.right()
+			+ video.width
+			+ st::createCallAudioMargins.right()
+			+ audio.width),
+		std::max(
+			st::createCallVideoMargins.top() + video.height,
+			st::createCallAudioMargins.top() + audio.height));
 }
 
 int ConfInviteRow::elementsCount() const {
@@ -280,7 +300,7 @@ void ConfInviteRow::elementsStopLastRipple() {
 }
 
 void ConfInviteRow::elementsPaint(
-		Painter &p,
+		QPainter &p,
 		int outerWidth,
 		bool selected,
 		int selectedElement) {
@@ -323,7 +343,7 @@ void ConfInviteRow::elementsPaint(
 		std::vector<not_null<UserData*>> users,
 		Fn<bool(not_null<PeerListRow*>, bool, anim::type)> toggleGetChecked,
 		Fn<bool()> lastSelectWithVideo,
-		Fn<void(bool)> setLastSelectWithVideo) {
+		Fn<void(not_null<PeerListRow*>, bool)> setRowVideo) {
 	class PrioritizedController final : public PeerListController {
 	public:
 		PrioritizedController(
@@ -334,12 +354,12 @@ void ConfInviteRow::elementsPaint(
 				bool,
 				anim::type)> toggleGetChecked,
 			Fn<bool()> lastSelectWithVideo,
-			Fn<void(bool)> setLastSelectWithVideo)
+			Fn<void(not_null<PeerListRow*>, bool)> setRowVideo)
 		: _st(st)
 		, _users(std::move(users))
 		, _toggleGetChecked(std::move(toggleGetChecked))
 		, _lastSelectWithVideo(std::move(lastSelectWithVideo))
-		, _setLastSelectWithVideo(std::move(setLastSelectWithVideo)) {
+		, _setRowVideo(std::move(setRowVideo)) {
 			Expects(!_users.empty());
 		}
 
@@ -359,9 +379,7 @@ void ConfInviteRow::elementsPaint(
 				not_null<PeerListRow*> row,
 				int element) override {
 			if (row->checked()) {
-				static_cast<ConfInviteRow*>(row.get())->setVideo(
-					element == 1);
-				_setLastSelectWithVideo(element == 1);
+				_setRowVideo(row, element == 1);
 			} else if (element == 1) {
 				toggleRowSelected(row, true);
 			} else if (element == 2) {
@@ -388,7 +406,7 @@ void ConfInviteRow::elementsPaint(
 		std::vector<not_null<UserData*>> _users;
 		Fn<bool(not_null<PeerListRow*>, bool, anim::type)> _toggleGetChecked;
 		Fn<bool()> _lastSelectWithVideo;
-		Fn<void(bool)> _setLastSelectWithVideo;
+		Fn<void(not_null<PeerListRow*>, bool)> _setRowVideo;
 
 	};
 
@@ -404,7 +422,7 @@ void ConfInviteRow::elementsPaint(
 		users,
 		toggleGetChecked,
 		lastSelectWithVideo,
-		setLastSelectWithVideo);
+		std::move(setRowVideo));
 	controller->setStyleOverrides(&st::createCallList);
 	const auto content = container->add(object_ptr<PeerListContent>(
 		container,
@@ -540,8 +558,7 @@ void ConfInviteController::rowElementClicked(
 		not_null<PeerListRow*> row,
 		int element) {
 	if (row->checked()) {
-		static_cast<ConfInviteRow*>(row.get())->setVideo(element == 1);
-		_lastSelectWithVideo = (element == 1);
+		setRowVideo(row, element == 1);
 	} else if (element == 1) {
 		toggleRowSelected(row, true);
 	} else if (element == 2) {
@@ -577,28 +594,34 @@ void ConfInviteController::toggleRowSelected(
 	_hasSelected = (delegate()->peerListSelectedRowsCount() > 0);
 }
 
-bool ConfInviteController::toggleRowGetChecked(
+void ConfInviteController::setRowVideo(
 		not_null<PeerListRow*> row,
 		bool video) {
-	auto count = fullCount();
-	const auto conferenceLimit = session().appConfig().confcallSizeLimit();
-	if (!row->checked() && count >= conferenceLimit) {
-		delegate()->peerListUiShow()->showToast(
-			tr::lng_group_call_invite_limit(tr::now));
-		return false;
-	}
-	const auto real = static_cast<ConfInviteRow*>(row.get());
-	if (!row->checked()) {
-		real->setVideo(video);
-		_lastSelectWithVideo = video;
-	}
+	static_cast<ConfInviteRow*>(row.get())->setVideo(video);
+	_lastSelectWithVideo = video;
 	const auto user = row->peer()->asUser();
-	if (!row->checked() && video) {
+	if (video) {
 		_withVideo.emplace(user);
 	} else {
 		_withVideo.remove(user);
 	}
-	return !row->checked();
+}
+
+bool ConfInviteController::toggleRowGetChecked(
+		not_null<PeerListRow*> row,
+		bool video) {
+	if (row->checked()) {
+		_withVideo.remove(row->peer()->asUser());
+		return false;
+	}
+	const auto conferenceLimit = session().appConfig().confcallSizeLimit();
+	if (fullCount() >= conferenceLimit) {
+		delegate()->peerListUiShow()->showToast(
+			tr::lng_group_call_invite_limit(tr::now));
+		return false;
+	}
+	setRowVideo(row, video);
+	return true;
 }
 
 void ConfInviteController::noSearchSubmit() {
@@ -642,7 +665,9 @@ void ConfInviteController::addPriorityInvites() {
 		_prioritize,
 		toggleGetChecked,
 		[=] { return _lastSelectWithVideo; },
-		[=](bool video) { _lastSelectWithVideo = video; });
+		[=](not_null<PeerListRow*> row, bool video) {
+			setRowVideo(row, video);
+		});
 	if (auto &scrollTo = _prioritizeRows.scrollToRequests) {
 		std::move(
 			scrollTo

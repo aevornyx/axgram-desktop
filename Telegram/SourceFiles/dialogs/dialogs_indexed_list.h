@@ -9,18 +9,22 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 
 #include "dialogs/dialogs_list.h"
 
-class History;
-
 namespace Dialogs {
 
 struct RowsByLetter;
 class Row;
+class Entry;
+
+[[nodiscard]] bool MatchesNameWords(
+	not_null<Entry*> entry,
+	const QStringList &words);
 
 class IndexedList {
 public:
 	IndexedList(SortMode sortMode, FilterId filterId = 0);
 
 	RowsByLetter addToEnd(Key key);
+	void setHidden(not_null<Row*> row, bool hidden);
 	Row *addByName(Key key);
 	void adjustByDate(const RowsByLetter &links);
 	void moveToTop(Key key);
@@ -42,6 +46,10 @@ public:
 		FilterId filterId,
 		not_null<PeerData*> peer,
 		const base::flat_set<QChar> &oldChars);
+	void entryNameChanged(
+		FilterId filterId,
+		Key key,
+		const base::flat_set<QChar> &oldChars);
 
 	void remove(Key key, Row *replacedBy = nullptr);
 	void clear();
@@ -49,10 +57,7 @@ public:
 	[[nodiscard]] const List &all() const {
 		return _list;
 	}
-	[[nodiscard]] const List *filtered(QChar ch) const {
-		const auto i = _index.find(ch);
-		return (i != _index.end()) ? &i->second : nullptr;
-	}
+	[[nodiscard]] const List *filtered(QChar ch) const;
 	[[nodiscard]] std::vector<not_null<Row*>> filtered(
 		const QStringList &words) const;
 
@@ -63,7 +68,10 @@ public:
 	[[nodiscard]] bool contains(Key key) const {
 		return all().contains(key);
 	}
-	[[nodiscard]] Row *getRow(Key key) const { return all().getRow(key); }
+	[[nodiscard]] Row *getRow(Key key) const {
+		const auto row = all().getRow(key);
+		return (row && row->index() >= 0) ? row : nullptr;
+	}
 	[[nodiscard]] Row *rowAtY(int y) const { return all().rowAtY(y); }
 
 	using iterator = List::iterator;
@@ -92,13 +100,14 @@ private:
 		const base::flat_set<QChar> &oldChars);
 	void adjustNames(
 		FilterId filterId,
-		not_null<History*> history,
+		Key key,
 		const base::flat_set<QChar> &oldChars);
 
 	SortMode _sortMode = SortMode();
 	FilterId _filterId = 0;
+	uint64 _dateVersion = 1;
 	List _list, _empty;
-	base::flat_map<QChar, List> _index;
+	mutable base::flat_map<QChar, List> _index;
 
 };
 

@@ -9,11 +9,14 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 
 #include "history/view/history_view_element.h"
 
+class QPainter;
+
 namespace Data {
 class Session;
 } // namespace Data
 
 namespace Ui {
+struct SpoilerMessFrame;
 class SpoilerAnimation;
 struct BackgroundEmojiData;
 struct BackgroundEmojiCache;
@@ -58,8 +61,17 @@ void FillBackgroundEmoji(
 	const Ui::BackgroundEmojiCache &cache,
 	const QImage &firstGiftFrame);
 
+void FillPreviewSpoiler(
+	QPainter &p,
+	QRect rect,
+	const QPixmap &preview,
+	const Ui::SpoilerMessFrame &frame,
+	QImage &cache);
+
 class Reply final : public RuntimeComponent<Reply, Element> {
 public:
+	struct PlainLayout;
+
 	Reply();
 	Reply(const Reply &other) = delete;
 	Reply(Reply &&other) = delete;
@@ -85,7 +97,7 @@ public:
 	bool expand();
 
 	void paint(
-		Painter &p,
+		QPainter &p,
 		not_null<const Element*> view,
 		const Ui::ChatPaintContext &context,
 		int x,
@@ -94,7 +106,21 @@ public:
 		bool inBubble) const;
 	void unloadPersistentAnimation();
 
-	void createRippleAnimation(not_null<const Element*> view, QSize size);
+	[[nodiscard]] PlainLayout layoutPlain(
+		int column,
+		int iconSkip,
+		int secondLimit) const;
+	void paintPlain(
+		QPainter &p,
+		not_null<const Element*> view,
+		const Ui::ChatPaintContext &context,
+		QPoint origin,
+		const PlainLayout &layout,
+		bool pressed) const;
+
+	void createRippleAnimation(
+		not_null<const Element*> view,
+		QSize size) const;
 	void saveRipplePoint(QPoint point) const;
 	void addRipple();
 	void stopLastRipple();
@@ -111,8 +137,13 @@ public:
 		not_null<History*> history,
 		not_null<HistoryItem*> to,
 		const FullReplyTo &replyTo);
+	[[nodiscard]] static const TextWithEntities &ComposePreviewQuote(
+		const FullReplyTo &replyTo);
 
 private:
+	[[nodiscard]] bool hasBackgroundEmoji() const;
+	[[nodiscard]] int nameIconsSkip() const;
+	[[nodiscard]] int previewSkip() const;
 	[[nodiscard]] Ui::Text::GeometryDescriptor textGeometry(
 		int available,
 		int firstLineSkip,
@@ -122,6 +153,19 @@ private:
 	void setLinkFrom(
 		not_null<Element*> view,
 		not_null<HistoryMessageReply*> data);
+	void updatePlain(
+		not_null<Element*> view,
+		not_null<HistoryMessageReply*> data,
+		const TextWithEntities &text,
+		const Ui::Text::MarkedContext &context);
+	void updatePlainAuthor(
+		not_null<Element*> view,
+		not_null<HistoryMessageReply*> data);
+	void paintPreview(
+		QPainter &p,
+		not_null<const Element*> view,
+		const Ui::ChatPaintContext &context,
+		QRect to) const;
 
 	[[nodiscard]] PeerData *sender(
 		not_null<const Element*> view,
@@ -136,6 +180,7 @@ private:
 
 	ClickHandlerPtr _link;
 	std::unique_ptr<Ui::SpoilerAnimation> _spoiler;
+	mutable QImage _spoilerCache;
 	mutable PeerData *_externalSender = nullptr;
 	mutable PeerData *_colorPeer = nullptr;
 	mutable struct {
@@ -152,13 +197,16 @@ private:
 	mutable int _nameVersion = 0;
 	uint8 _hiddenSenderColorIndexPlusOne : 7 = 0;
 	uint8 _hasQuoteIcon : 1 = 0;
+	uint8 _hasBackgroundEmoji : 1 = 0;
 	uint8 _expanded : 1 = 0;
 	mutable uint8 _expandable : 1 = 0;
 	mutable uint8 _minHeightExpandable : 1 = 0;
 	mutable uint8 _nameTwoLines : 1 = 0;
 	mutable uint8 _hasPreview : 1 = 0;
+	mutable uint8 _previewHidden : 1 = 0;
 	mutable uint8 _displaying : 1 = 0;
 	mutable uint8 _multiline : 1 = 0;
+	uint8 _plainIcon : 1 = 0;
 
 };
 

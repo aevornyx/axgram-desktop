@@ -27,8 +27,10 @@ namespace Window {
 class MediaPreviewWidget;
 class SectionMemento;
 struct SectionShow;
+class LockWidget;
 class PasscodeLockWidget;
 class SetupEmailLockWidget;
+class SimLockWidget;
 namespace Theme {
 struct BackgroundUpdate;
 class WarningWidget;
@@ -58,11 +60,16 @@ public:
 	void clearPasscodeLock();
 	void setupSetupEmailLock();
 	void clearSetupEmailLock();
+	void setSimLock(bool locked);
+	[[nodiscard]] bool simLocked() const;
 	void setupIntro(
 		Intro::EnterPoint point,
 		Main::Account *accountBeforeIntro,
 		QPixmap oldContentCache);
-	void setupMain(MsgId singlePeerShowAtMsgId, QPixmap oldContentCache);
+	void setupMain(
+		MsgId singlePeerShowAtMsgId,
+		const MessageHighlightId &highlight,
+		QPixmap oldContentCache);
 
 	void showSettings();
 
@@ -72,10 +79,11 @@ public:
 
 	void checkActivation() override;
 	[[nodiscard]] bool markingAsRead() const;
+	[[nodiscard]] bool countingReads() const;
 
 	bool takeThirdSectionFromLayer();
 
-	void handleStartFiles(QStringList interprets, QStringList paths);
+	void handleStartFiles(QStringList paths);
 
 	[[nodiscard]] bool contentOverlapped(const QRect &globalRect);
 	[[nodiscard]] bool contentOverlapped(QWidget *w, QPaintEvent *e) {
@@ -109,6 +117,7 @@ public:
 	void ui_hideSettingsAndLayer(anim::type animated);
 	void ui_removeLayerBlackout();
 	[[nodiscard]] bool ui_isLayerShown() const;
+	[[nodiscard]] rpl::producer<bool> ui_layerShownValue() const;
 	[[nodiscard]] rpl::producer<bool> ui_boxShownValue() const;
 	bool closeLayerByBackButton();
 	bool showMediaPreview(
@@ -129,9 +138,15 @@ protected:
 	void clearWidgetsHook() override;
 
 private:
+	[[nodiscard]] bool contentShown() const;
+	[[nodiscard]] Window::LockWidget *accountLock() const;
+	void hideContentUnderLock();
+	void revealUnderLock(QPixmap oldContentCache);
+
 	void applyInitialWorkMode();
 	void ensureLayerCreated();
 	void destroyLayer();
+	void raiseMediaPreview();
 
 	void themeUpdated(const Window::Theme::BackgroundUpdate &data);
 
@@ -139,10 +154,12 @@ private:
 
 	object_ptr<Window::PasscodeLockWidget> _passcodeLock = { nullptr };
 	object_ptr<Window::SetupEmailLockWidget> _setupEmailLock = { nullptr };
+	object_ptr<Window::SimLockWidget> _simLock = { nullptr };
 	object_ptr<Intro::Widget> _intro = { nullptr };
 	object_ptr<MainWidget> _main = { nullptr };
 	base::unique_qptr<Ui::LayerStackWidget> _layer;
 	rpl::variable<bool> _boxShown = false;
+	rpl::variable<bool> _layerShown = false;
 	object_ptr<Window::MediaPreviewWidget> _mediaPreview = { nullptr };
 
 	object_ptr<Window::Theme::WarningWidget> _testingThemeWarning = { nullptr };

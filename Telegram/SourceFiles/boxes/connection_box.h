@@ -7,10 +7,9 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #pragma once
 
-#include "base/timer.h"
 #include "base/object_ptr.h"
+#include "base/timer.h"
 #include "core/core_settings_proxy.h"
-#include "mtproto/connection_abstract.h"
 #include "mtproto/mtproto_proxy_data.h"
 
 namespace Ui {
@@ -46,6 +45,8 @@ public:
 		Type type,
 		const QMap<QString, QString> &fields);
 
+	[[nodiscard]] static ProxyData ProxyFromLink(const QString &link);
+
 	static object_ptr<Ui::BoxContent> CreateOwningBox(
 		not_null<Main::Account*> account,
 		const QString &highlightId = QString());
@@ -58,8 +59,10 @@ public:
 		Connecting,
 		Online,
 		Checking,
+		NotTested,
 		Available,
-		Unavailable
+		Unavailable,
+		WaitingForBrowser,
 	};
 	struct ItemView {
 		int id = 0;
@@ -70,21 +73,24 @@ public:
 		bool selected = false;
 		bool deleted = false;
 		bool supportsShare = false;
-		bool supportsCalls = false;
+		bool web = false;
+		bool canOpenBrowser = false;
 		ItemState state = ItemState::Checking;
 
 	};
 
 	void deleteItem(int id);
 	void deleteItems();
+	void deleteItems(const base::flat_set<int> &ids);
 	void restoreItem(int id);
 	void shareItem(int id, bool qr);
 	void shareItems();
+	void shareItems(const base::flat_set<int> &ids);
 	void applyItem(int id);
+	void openBrowser(int id);
 	object_ptr<Ui::BoxContent> editItemBox(int id);
 	object_ptr<Ui::BoxContent> addNewItemBox();
 	bool setProxySettings(ProxyData::Settings value);
-	void setProxyForCalls(bool enabled);
 	void setProxyRotationEnabled(bool enabled);
 	void setProxyRotationTimeout(int value);
 	void setTryIPv6(bool enabled);
@@ -100,13 +106,11 @@ public:
 	~ProxiesBoxController();
 
 private:
-	using Checker = MTP::details::ConnectionPointer;
 	struct Item {
 		int id = 0;
 		ProxyData data;
 		bool deleted = false;
-		Checker checker;
-		Checker checkerv6;
+		rpl::lifetime check;
 		ItemState state = ItemState::Checking;
 		int ping = 0;
 

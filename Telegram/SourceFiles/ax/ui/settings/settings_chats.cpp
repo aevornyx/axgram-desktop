@@ -7,19 +7,20 @@
 #include "ax/ui/settings/settings_chats.h"
 
 #include "lang_auto.h"
-#include "ax/ax_settings.h"
 #include "ax/ui/boxes/edit_mark_box.h"
 #include "ax/ui/components/message_preview.h"
 #include "ax/ui/settings/ax_builder.h"
 #include "ax/ui/settings/settings_ax_utils.h"
 #include "ax/ui/settings/settings_main.h"
+#include "ax/ax_settings.h"
 #include "settings/settings_builder.h"
 #include "settings/settings_common.h"
+#include "ui/wrap/vertical_layout.h"
+#include "window/window_session_controller.h"
+
 #include "styles/style_ax_icons.h"
 #include "styles/style_menu_icons.h"
 #include "styles/style_settings.h"
-#include "ui/wrap/vertical_layout.h"
-#include "window/window_session_controller.h"
 
 #include <memory>
 
@@ -33,6 +34,16 @@ namespace {
 struct PreviewState {
 	MessagePreview *widget = nullptr;
 };
+
+using ContextMenuSetter = void (AxSettings::*)(ContextMenuVisibility);
+
+[[nodiscard]] Fn<void(int)> SetContextMenuVisibility(
+		ContextMenuSetter setter) {
+	return [=](int index) {
+		(AxSettings::getInstance().*setter)(
+			static_cast<ContextMenuVisibility>(index));
+	};
+}
 
 void BuildStickersAndEmoji(SectionBuilder &builder, AxSectionBuilder &ax) {
 	builder.addSubsectionTitle(tr::lng_settings_stickers_emoji());
@@ -79,24 +90,34 @@ void BuildStickersAndEmoji(SectionBuilder &builder, AxSectionBuilder &ax) {
 }
 
 void BuildGroupsAndChannels(SectionBuilder &builder, AxSectionBuilder &ax) {
-	auto *settings = &AxSettings::getInstance();
+	const auto settings = &AxSettings::getInstance();
 
 	builder.addSubsectionTitle(tr::lng_premium_double_limits_subtitle_channels());
 
+	static constexpr auto kBottomButtons = std::array{
+		ChannelBottomButton::Hidden,
+		ChannelBottomButton::AddToNews,
+		ChannelBottomButton::MuteUnmute,
+		ChannelBottomButton::DiscussWithFallback,
+	};
+	const auto bottomButton = ranges::find(
+		kBottomButtons,
+		settings->channelBottomButton());
 	ax.addChooseButton({
 		.id = u"ax/channelBottomButton"_q,
 		.altIds = { u"ax/bottomButton"_q },
 		.title = tr::ax_ChannelBottomButton(),
 		.boxTitle = tr::ax_ChannelBottomButton(),
-		.initialSelection = static_cast<int>(settings->channelBottomButton()),
+		.initialSelection = int(bottomButton - kBottomButtons.begin()),
 		.options = {
 			tr::ax_ChannelBottomButtonHide(tr::now),
+			tr::lng_channel_add_to_news(tr::now),
 			tr::ax_ChannelBottomButtonMute(tr::now),
 			tr::ax_ChannelBottomButtonDiscuss(tr::now),
 		},
 		.setter = [](int index) {
 			AxSettings::getInstance().setChannelBottomButton(
-				static_cast<ChannelBottomButton>(index));
+				kBottomButtons[index]);
 		},
 	});
 
@@ -111,6 +132,12 @@ void BuildGroupsAndChannels(SectionBuilder &builder, AxSectionBuilder &ax) {
 		.title = tr::ax_DisableGreetingSticker(),
 		.getter = &AxSettings::disableGreetingSticker,
 		.setter = &AxSettings::setDisableGreetingSticker,
+	});
+	ax.addSettingToggle({
+		.id = u"ax/autoRunWidgets"_q,
+		.title = tr::ax_AutoRunWidgets(),
+		.getter = &AxSettings::autoRunWidgets,
+		.setter = &AxSettings::setAutoRunWidgets,
 	});
 	ax.addSettingToggle({
 		.id = u"ax/showMessageShot"_q,
@@ -128,7 +155,7 @@ void BuildMarks(
 		SectionBuilder &builder,
 		AxSectionBuilder &ax,
 		std::shared_ptr<PreviewState> previewState) {
-	auto *settings = &AxSettings::getInstance();
+	const auto settings = &AxSettings::getInstance();
 	const auto controller = builder.controller();
 
 	builder.addSubsectionTitle(tr::lng_settings_messages());
@@ -161,14 +188,13 @@ void BuildMarks(
 			.st = &st::settingsButtonNoIcon,
 			.label = AxSettings::getInstance().deletedMarkValue(),
 			.onClick = [=] {
-				auto box = Box<EditMarkBox>(
+				controller->show(Box<EditMarkBox>(
 					tr::ax_DeletedMarkText(),
 					settings->deletedMark(),
-					QString("🧹"),
+					u"🧹"_q,
 					[=](const QString &value) {
 						AxSettings::getInstance().setDeletedMark(value);
-					});
-				Ui::show(std::move(box));
+					}));
 			},
 		});
 
@@ -178,14 +204,13 @@ void BuildMarks(
 			.st = &st::settingsButtonNoIcon,
 			.label = AxSettings::getInstance().editedMarkValue(),
 			.onClick = [=] {
-				auto box = Box<EditMarkBox>(
+				controller->show(Box<EditMarkBox>(
 					tr::ax_EditedMarkText(),
 					settings->editedMark(),
 					tr::lng_edited(tr::now),
 					[=](const QString &value) {
 						AxSettings::getInstance().setEditedMark(value);
-					});
-				Ui::show(std::move(box));
+					}));
 			},
 		});
 	}, AxSettings::getInstance().replaceBottomInfoWithIconsValue()
@@ -196,6 +221,12 @@ void BuildMarks(
 		.title = tr::ax_RemoveMessageTail(),
 		.getter = &AxSettings::removeMessageTail,
 		.setter = &AxSettings::setRemoveMessageTail,
+	});
+	ax.addSettingToggle({
+		.id = u"ax/showForwardsCount"_q,
+		.title = tr::ax_ShowForwardsCount(),
+		.getter = &AxSettings::showForwardsCount,
+		.setter = &AxSettings::setShowForwardsCount,
 	});
 
 	ax.addSettingToggle({
@@ -231,7 +262,7 @@ void BuildWideMessagesMultiplier(
 		SectionBuilder &builder,
 		AxSectionBuilder &ax,
 		std::shared_ptr<PreviewState> previewState) {
-	auto *settings = &AxSettings::getInstance();
+	const auto settings = &AxSettings::getInstance();
 
 	constexpr auto kMinSize = 1.00;
 	constexpr auto kStep = 0.05;
@@ -289,7 +320,7 @@ void BuildWideMessagesMultiplier(
 }
 
 void BuildContextMenuElements(SectionBuilder &builder, AxSectionBuilder &ax) {
-	auto *settings = &AxSettings::getInstance();
+	const auto settings = &AxSettings::getInstance();
 
 	builder.addSubsectionTitle(tr::ax_ContextMenuElementsHeader());
 
@@ -305,7 +336,8 @@ void BuildContextMenuElements(SectionBuilder &builder, AxSectionBuilder &ax) {
 		.boxTitle = tr::ax_SettingsContextMenuTitle(),
 		.initialSelection = static_cast<int>(settings->showReactionsPanelInContextMenu()),
 		.options = options,
-		.setter = [](int i) { AxSettings::getInstance().setShowReactionsPanelInContextMenu(static_cast<ContextMenuVisibility>(i)); },
+		.setter = SetContextMenuVisibility(
+			&AxSettings::setShowReactionsPanelInContextMenu),
 		.icon = { &st::menuIconReactions },
 	});
 	ax.addChooseButton({
@@ -314,7 +346,8 @@ void BuildContextMenuElements(SectionBuilder &builder, AxSectionBuilder &ax) {
 		.boxTitle = tr::ax_SettingsContextMenuTitle(),
 		.initialSelection = static_cast<int>(settings->showViewsPanelInContextMenu()),
 		.options = options,
-		.setter = [](int i) { AxSettings::getInstance().setShowViewsPanelInContextMenu(static_cast<ContextMenuVisibility>(i)); },
+		.setter = SetContextMenuVisibility(
+			&AxSettings::setShowViewsPanelInContextMenu),
 		.icon = { &st::menuIconShowInChat },
 	});
 	ax.addChooseButton({
@@ -323,7 +356,8 @@ void BuildContextMenuElements(SectionBuilder &builder, AxSectionBuilder &ax) {
 		.boxTitle = tr::ax_SettingsContextMenuTitle(),
 		.initialSelection = static_cast<int>(settings->showHideMessageInContextMenu()),
 		.options = options,
-		.setter = [](int i) { AxSettings::getInstance().setShowHideMessageInContextMenu(static_cast<ContextMenuVisibility>(i)); },
+		.setter = SetContextMenuVisibility(
+			&AxSettings::setShowHideMessageInContextMenu),
 		.icon = { &st::menuIconClear },
 	});
 	ax.addChooseButton({
@@ -332,7 +366,8 @@ void BuildContextMenuElements(SectionBuilder &builder, AxSectionBuilder &ax) {
 		.boxTitle = tr::ax_SettingsContextMenuTitle(),
 		.initialSelection = static_cast<int>(settings->showUserMessagesInContextMenu()),
 		.options = options,
-		.setter = [](int i) { AxSettings::getInstance().setShowUserMessagesInContextMenu(static_cast<ContextMenuVisibility>(i)); },
+		.setter = SetContextMenuVisibility(
+			&AxSettings::setShowUserMessagesInContextMenu),
 		.icon = { &st::menuIconTTL },
 	});
 	ax.addChooseButton({
@@ -341,7 +376,8 @@ void BuildContextMenuElements(SectionBuilder &builder, AxSectionBuilder &ax) {
 		.boxTitle = tr::ax_SettingsContextMenuTitle(),
 		.initialSelection = static_cast<int>(settings->showMessageDetailsInContextMenu()),
 		.options = options,
-		.setter = [](int i) { AxSettings::getInstance().setShowMessageDetailsInContextMenu(static_cast<ContextMenuVisibility>(i)); },
+		.setter = SetContextMenuVisibility(
+			&AxSettings::setShowMessageDetailsInContextMenu),
 		.icon = { &st::menuIconInfo },
 	});
 	ax.addChooseButton({
@@ -350,7 +386,8 @@ void BuildContextMenuElements(SectionBuilder &builder, AxSectionBuilder &ax) {
 		.boxTitle = tr::ax_SettingsContextMenuTitle(),
 		.initialSelection = static_cast<int>(settings->showRepeatMessageInContextMenu()),
 		.options = options,
-		.setter = [](int i) { AxSettings::getInstance().setShowRepeatMessageInContextMenu(static_cast<ContextMenuVisibility>(i)); },
+		.setter = SetContextMenuVisibility(
+			&AxSettings::setShowRepeatMessageInContextMenu),
 		.icon = { &st::axRepeatMenuIcon },
 	});
 	if (settings->filtersEnabled()) {
@@ -360,7 +397,8 @@ void BuildContextMenuElements(SectionBuilder &builder, AxSectionBuilder &ax) {
 			.boxTitle = tr::ax_SettingsContextMenuTitle(),
 			.initialSelection = static_cast<int>(settings->showAddFilterInContextMenu()),
 			.options = options,
-			.setter = [](int i) { AxSettings::getInstance().setShowAddFilterInContextMenu(static_cast<ContextMenuVisibility>(i)); },
+			.setter = SetContextMenuVisibility(
+				&AxSettings::setShowAddFilterInContextMenu),
 			.icon = { &st::menuIconAddToFolder },
 		});
 	}
@@ -472,8 +510,8 @@ rpl::producer<QString> AxChats::title() {
 }
 
 AxChats::AxChats(
-	QWidget *parent,
-	not_null<Window::SessionController*> controller)
+		QWidget *parent,
+		not_null<Window::SessionController*> controller)
 : Section(parent, controller) {
 	setupContent();
 }

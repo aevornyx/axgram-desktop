@@ -10,23 +10,29 @@
 #include "base/unique_qptr.h"
 #include "chat_helpers/share_message_phrase_factory.h"
 #include "data/components/top_peers.h"
+#include "data/data_folder.h"
 #include "data/data_peer.h"
 #include "data/data_session.h"
 #include "data/data_user.h"
+#include "dialogs/dialogs_indexed_list.h"
+#include "dialogs/dialogs_main_list.h"
+#include "dialogs/dialogs_row.h"
 #include "history/history.h"
+#include "history/history_item_helpers.h"
 #include "info/profile/info_profile_values.h"
 #include "lang/lang_keys.h"
-#include "main/main_session.h"
 #include "main/session/session_show.h"
+#include "main/main_session.h"
 #include "ui/controls/dynamic_images_strip.h"
 #include "ui/controls/popup_selector.h"
-#include "ui/dynamic_image.h"
-#include "ui/dynamic_thumbnails.h"
 #include "ui/effects/animations.h"
-#include "ui/rect.h"
 #include "ui/widgets/labels.h"
 #include "ui/widgets/tooltip.h"
 #include "ui/wrap/padding_wrap.h"
+#include "ui/dynamic_image.h"
+#include "ui/dynamic_thumbnails.h"
+#include "ui/rect.h"
+
 #include "styles/style_chat_helpers.h"
 
 namespace HistoryView {
@@ -37,17 +43,98 @@ constexpr auto kMaxPeers = 5;
 [[nodiscard]] std::vector<not_null<PeerData*>> CollectPeers(
 		not_null<Main::Session*> session) {
 	const auto user = session->user();
-	auto topPeers = session->topPeers().list();
-	const auto it = ranges::find(topPeers, user);
-	if (it != topPeers.end()) {
-		topPeers.erase(it);
-	}
 	auto result = std::vector<not_null<PeerData*>>();
-	result.push_back(user);
-	for (const auto &peer : topPeers | ranges::views::take(kMaxPeers - 1)) {
+	const auto full = [&] {
+		return int(result.size()) >= kMaxPeers;
+	};
+	const auto add = [&](not_null<PeerData*> peer) {
+		if (full() || ranges::contains(result, peer)) {
+			return;
+		}
 		result.push_back(peer);
+	};
+	const auto addUser = [&](not_null<PeerData*> peer) {
+		const auto asUser = peer->asUser();
+		if (asUser
+			&& !asUser->isBot()
+			&& !asUser->isInaccessible()
+			&& !asUser->isServiceUser()) {
+			add(asUser);
+		}
+	};
+	add(user);
+	if (!session->topPeers().disabled()) {
+		for (const auto &peer : session->topPeers().list()) {
+			if (peer->isUser()) {
+				add(peer);
+			}
+		}
+	}
+	const auto addList = [&](not_null<Dialogs::IndexedList*> list) {
+		for (const auto &row : list->all()) {
+			if (full()) {
+				return;
+			}
+			if (const auto history = row->history()) {
+				addUser(history->peer);
+			}
+		}
+	};
+	auto &data = session->data();
+	addList(data.chatsList()->indexed());
+	if (const auto folder = data.folderLoaded(Data::Folder::kId)) {
+		addList(folder->chatsList()->indexed());
 	}
 	return result;
+}
+
+void ForwardToPeer(
+		std::shared_ptr<Main::SessionShow> show,
+		FullMsgId fullId,
+		not_null<PeerData*> peer,
+		int starsApproved) {
+	if (!show->valid()) {
+		return;
+	}
+	const auto session = &show->session();
+	const auto item = session->data().message(fullId);
+	if (!item) {
+		return;
+	}
+	const auto items = session->data().idsToItems(
+		session->data().itemOrItsGroup(item));
+	const auto options = Api::SendOptions{ .starsApproved = starsApproved };
+	const auto payment = std::make_shared<SendPaymentHelper>();
+	const auto withPaymentApproved = crl::guard(session, [=](int approved) {
+		payment->clear();
+		ForwardToPeer(show, fullId, peer, approved);
+	});
+	const auto checked = payment->check(
+		show,
+		peer,
+		options,
+		int(items.size()),
+		withPaymentApproved);
+	if (!checked) {
+		return;
+	}
+	const auto single = (items.size() == 1);
+	session->api().forwardMessages(
+		Data::ResolvedForwardDraft{ .items = items },
+		Api::SendAction(session->data().history(peer), options),
+		[=] {
+			using namespace ChatHelpers;
+			auto text = rpl::variable<TextWithEntities>(
+				ForwardedMessagePhrase({
+					.toCount = 1,
+					.singleMessage = single,
+					.to1 = peer,
+				})).current();
+			show->showToast({
+				.text = std::move(text),
+				.filter = ForwardedToSavedMessagesFilter(session),
+			});
+		});
 }
 
 } // namespace
@@ -67,30 +154,6 @@ void ShowTopPeersSelector(
 			: Ui::MakeUserpicThumbnail(peer));
 	}
 
-	const auto send = [=](not_null<PeerData*> peer) {
-		if (const auto item = session->data().message(fullId)) {
-			const auto items = session->data().idsToItems(
-				session->data().itemOrItsGroup(item));
-			const auto single = (items.size() == 1);
-			session->api().forwardMessages(
-				Data::ResolvedForwardDraft{ .items = items },
-				Api::SendAction(session->data().history(peer)),
-				[=] {
-					using namespace ChatHelpers;
-					auto text = rpl::variable<TextWithEntities>(
-						ForwardedMessagePhrase({
-							.toCount = 1,
-							.singleMessage = single,
-							.to1 = peer,
-						})).current();
-					show->showToast({
-						.text = std::move(text),
-						.filter = ForwardedToSavedMessagesFilter(session),
-					});
-				});
-		}
-	};
-
 	const auto contentWidth = peers.size() * st::topPeersSelectorUserpicSize
 		+ (peers.size() - 1) * st::topPeersSelectorUserpicGap;
 	const auto contentHeight = int(
@@ -103,22 +166,17 @@ void ShowTopPeersSelector(
 		: (contentWidth + 2 * st::topPeersSelectorPadding);
 
 	struct State {
-		base::unique_qptr<Ui::PopupSelector> selector;
 		base::unique_qptr<Ui::ImportantTooltip> tooltip;
 		Ui::Animations::Simple animation;
 		bool finishing = false;
 	};
-	const auto state = std::make_shared<State>();
-
-	state->selector = base::make_unique_q<Ui::PopupSelector>(
-		parent,
+	const auto selector = Ui::CreateChild<Ui::PopupSelector>(
+		parent.get(),
 		QSize(selectorWidth, selectorHeight));
-	const auto selector = state->selector.get();
-	selector->setHideFinishedCallback([=, state = std::weak_ptr(state)] {
-		if (const auto s = state.lock()) {
-			s->selector = nullptr;
-			s->tooltip = nullptr;
-		}
+	const auto state = selector->lifetime().make_state<State>();
+	selector->setHideFinishedCallback([=] {
+		state->tooltip = nullptr;
+		selector->deleteLater();
 	});
 	const auto userpicsWidget = Ui::CreateChild<Ui::DynamicImagesStrip>(
 		selector,
@@ -147,7 +205,7 @@ void ShowTopPeersSelector(
 		if (state->finishing) {
 			return;
 		}
-		send(peers[index]);
+		ForwardToPeer(show, fullId, peers[index], 0);
 		hideAll();
 	});
 	userpicsWidget->hoveredItemValue(

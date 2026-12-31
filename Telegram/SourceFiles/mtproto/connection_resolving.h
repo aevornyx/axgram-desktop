@@ -32,9 +32,11 @@ public:
 		const QString &address,
 		int port,
 		const bytes::vector &protocolSecret,
-		int16 protocolDcId,
-		bool protocolForFiles) override;
+		int16 protocolDcId) override;
+	void timedOut() override;
 	bool isConnected() const override;
+	bool usingHttpWait() override;
+	bool needHttpWait() override;
 
 	int32 debugState() const override;
 
@@ -56,14 +58,16 @@ private:
 	void handleReceivedData();
 
 	not_null<Instance*> _instance;
+	mutable QMutex _childMutex;
 	ConnectionPointer _child;
 	bool _connected = false;
+	bool _lookupFailed = false;
 	int _ipIndex = -1;
 	QString _address;
 	int _port = 0;
+	int _childError = 0;
 	bytes::vector _protocolSecret;
 	int16 _protocolDcId = 0;
-	bool _protocolForFiles = false;
 	base::Timer _timeoutTimer;
 
 };

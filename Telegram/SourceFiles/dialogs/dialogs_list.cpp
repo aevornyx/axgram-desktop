@@ -7,9 +7,9 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "dialogs/dialogs_list.h"
 
-#include "dialogs/dialogs_entry.h"
-#include "dialogs/ui/dialogs_layout.h"
 #include "data/data_session.h"
+#include "dialogs/ui/dialogs_layout.h"
+#include "dialogs/dialogs_entry.h"
 
 namespace Dialogs {
 
@@ -18,8 +18,17 @@ List::List(SortMode sortMode, FilterId filterId)
 , _filterId(filterId) {
 }
 
+void List::forEachRow(Fn<void(not_null<Row*>)> callback) const {
+	for (const auto &row : _rows) {
+		callback(row);
+	}
+	for (const auto &row : _hidden) {
+		callback(row);
+	}
+}
+
 List::const_iterator List::cfind(Row *value) const {
-	return value
+	return (value && value->index() >= 0)
 		? (cbegin() + value->index())
 		: cend();
 }
@@ -83,6 +92,9 @@ void List::adjustByName(not_null<Row*> row) {
 
 void List::adjustByDate(not_null<Row*> row) {
 	Expects(_sortMode == SortMode::Date);
+	if (row->index() < 0) {
+		return;
+	}
 	Expects(row->index() >= 0 && row->index() < _rows.size());
 
 	if (_frozen) {
@@ -98,19 +110,24 @@ void List::adjustByDate(not_null<Row*> row) {
 	const auto key = row->sortKey(_filterId);
 	const auto index = row->index();
 	const auto i = _rows.begin() + index;
-	const auto before = std::find_if(i + 1, _rows.end(), [&](Row *row) {
-		return (row->sortKey(_filterId) <= key);
-	});
-	if (before != i + 1) {
+	if (i + 1 != _rows.end() && (*(i + 1))->sortKey(_filterId) > key) {
+		const auto before = std::lower_bound(
+			i + 2,
+			_rows.end(),
+			key,
+			[&](not_null<Row*> row, uint64 key) {
+				return (row->sortKey(_filterId) > key);
+			});
 		rotate(i, i + 1, before);
-	} else {
-		const auto from = std::make_reverse_iterator(i);
-		const auto after = std::find_if(from, _rows.rend(), [&](Row *row) {
-			return (row->sortKey(_filterId) >= key);
-		}).base();
-		if (after != i) {
-			rotate(after, i, i + 1);
-		}
+	} else if (i != _rows.begin() && (*(i - 1))->sortKey(_filterId) < key) {
+		const auto after = std::lower_bound(
+			_rows.begin(),
+			i - 1,
+			key,
+			[&](not_null<Row*> row, uint64 key) {
+				return (row->sortKey(_filterId) >= key);
+			});
+		rotate(after, i, i + 1);
 	}
 }
 
@@ -168,6 +185,9 @@ bool List::updateHeight(Key key, float64 narrowRatio) {
 	}
 	const auto row = i->second.get();
 	const auto index = row->index();
+	if (index < 0) {
+		return false;
+	}
 	auto top = row->top();
 	const auto was = row->height();
 	row->recountHeight(narrowRatio, _filterId);
@@ -199,6 +219,9 @@ bool List::moveToTop(Key key) {
 		return false;
 	}
 	const auto index = i->second->index();
+	if (index < 0) {
+		return false;
+	}
 	const auto begin = _rows.begin();
 	rotate(begin, begin + index, begin + index + 1);
 	return true;
@@ -228,6 +251,39 @@ bool List::remove(Key key, Row *replacedBy) {
 	}
 
 	const auto row = i->second.get();
+	if (row->index() >= 0) {
+		detach(row, replacedBy);
+	} else {
+		_hidden.remove(row);
+	}
+	_rowByKey.erase(i);
+	return true;
+}
+
+void List::setHidden(not_null<Row*> row, bool hidden) {
+	Expects(row == getRow(row->key()));
+
+	if (hidden == (row->index() < 0)) {
+		return;
+	} else if (hidden) {
+		detach(row, nullptr);
+		_hidden.emplace(row);
+	} else {
+		_hidden.remove(row);
+		const auto frozen = _frozen;
+		if (frozen) {
+			unfreeze();
+		}
+		row->_index = _rows.size();
+		row->_top = height();
+		row->recountHeight(_narrowRatio, _filterId);
+		_rows.push_back(row);
+		adjustByDate(row);
+		_frozen = frozen;
+	}
+}
+
+void List::detach(not_null<Row*> row, Row *replacedBy) {
 	_pendingAdjust.remove(row);
 	row->entry()->owner().dialogsRowReplaced({ row, replacedBy });
 
@@ -240,8 +296,8 @@ bool List::remove(Key key, Row *replacedBy) {
 		row->_top = top;
 		top += row->height();
 	}
-	_rowByKey.erase(i);
-	return true;
+	row->_index = -1;
+	row->_top = -row->height();
 }
 
 Row *List::rowAtY(int y) const {

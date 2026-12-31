@@ -36,7 +36,6 @@ historyPollFillingMin: 4px;
 historyPollFillingHeight: 4px;
 historyPollFillingRadius: 2px;
 historyPollFillingBgOpacity: 0.15;
-historyPollFillingBottom: 2px;
 historyPollFillingTop: 6px;
 historyPollFillingRight: 4px;
 historyPollRadio: Radio(defaultRadio) {
@@ -62,6 +61,7 @@ historyPollRadialAnimation: InfiniteRadialAnimation(defaultInfiniteRadialAnimati
 	size: size(18px, 18px);
 }
 historyPollRippleOpacity: 0.3;
+historyPollRippleDateInfoSkip: 2px;
 historyPollRecentVotersSkip: 4px;
 historyPollRecentVoterSize: 18px;
 historyPollRecentVoterSkip: 13px;
@@ -98,7 +98,6 @@ historyPollInChosenSelected: icon {{ "poll_select_check", historyFileInIconFgSel
 
 historyPollAddOptionTop: 3px;
 historyPollAddOptionButtonSize: 26px;
-historyPollAddOptionEmojiLeft: -4px;
 historyPollAddOptionField: InputField(defaultInputField) {
 	textBg: transparent;
 	textFg: windowFg;
@@ -236,6 +235,9 @@ createPollLinkUrlField: InputField(dialogsFilter) {
 	textMargins: margins(14px, 8px, 14px, 5px);
 	placeholderMargins: margins(0px, 0px, 2px, 0px);
 	heightMin: 36px;
+}
+createPollLinkDescription: FlatLabel(defaultFlatLabel) {
+	minWidth: 1px;
 }
 
 createTodoOptionField: InputField(createPollOptionField) {

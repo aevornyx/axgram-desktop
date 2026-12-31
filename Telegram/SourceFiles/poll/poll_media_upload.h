@@ -8,10 +8,13 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #pragma once
 
 #include "data/data_poll.h"
+#include "mtproto/sender.h"
 #include "storage/localimageloader.h"
-#include "ui/dynamic_image.h"
 #include "ui/effects/radial_animation.h"
 #include "ui/widgets/buttons.h"
+#include "ui/dynamic_image.h"
+
+class QPainter;
 
 struct FilePrepareResult;
 
@@ -95,7 +98,7 @@ protected:
 
 private:
 	void paintCover(
-		Painter &p,
+		QPainter &p,
 		QRect target,
 		QImage image,
 		bool rounded) const;
@@ -215,6 +218,7 @@ private:
 	const not_null<Main::Session*> _session;
 	const not_null<PeerData*> _peer;
 	const Fn<void(const QString&)> _showError;
+	MTP::Sender _api;
 	std::unique_ptr<TaskQueue> _prepareQueue;
 	base::flat_map<FullMsgId, UploadContext> _uploads;
 	rpl::lifetime _lifetime;

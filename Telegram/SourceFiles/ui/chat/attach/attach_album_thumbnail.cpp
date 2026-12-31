@@ -8,19 +8,20 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "ui/chat/attach/attach_album_thumbnail.h"
 
 #include "core/mime_type.h" // Core::IsMimeSticker.
+#include "lang/lang_keys.h"
 #include "ui/chat/attach/attach_prepare.h"
+#include "ui/effects/spoiler_mess.h"
 #include "ui/image/image_prepare.h"
 #include "ui/text/format_values.h"
 #include "ui/text/text_utilities.h"
 #include "ui/widgets/buttons.h"
-#include "ui/effects/spoiler_mess.h"
-#include "ui/ui_utility.h"
 #include "ui/painter.h"
 #include "ui/power_saving.h"
-#include "base/call_delayed.h"
+#include "ui/ui_utility.h"
+
+#include "styles/style_boxes.h"
 #include "styles/style_chat.h"
 #include "styles/style_chat_helpers.h"
-#include "styles/style_boxes.h"
 #include "styles/style_chat_style.h"
 
 #include <QtCore/QFileInfo>
@@ -42,11 +43,20 @@ AlbumThumbnail::AlbumThumbnail(
 , _fullPreview(file.videoCover ? file.videoCover->preview : file.preview)
 , _shrinkSize(int(std::ceil(st::roundRadiusLarge / 1.4)))
 , _isPhoto(file.type == PreparedFile::Type::Photo)
-, _isVideo(file.type == PreparedFile::Type::Video)
+, _isVideo((file.type == PreparedFile::Type::Video)
+	|| file.hasAudioEditScene())
+, _canEditVideo(file.canEditVideo())
 , _canShowHighQualityBadge(file.canUseHighQualityPhoto())
+, _canShowAnimatedBadge(file.hasSilentAnimatedEdit())
+, _videoQuality(file.videoQuality())
+, _ttlSeconds(file.ttlSeconds)
 , _isCompressedSticker(Core::IsMimeSticker(file.information->filemime))
 , _repaint(std::move(repaint))
-, _repaintRect(std::move(repaintRect)) {
+, _repaintRect(std::move(repaintRect))
+, _selectCheck(_st.files.selectCheck, _repaint)
+, _selectable(!_isCompressedSticker
+	&& !file.archive
+	&& !file.path.isEmpty()) {
 	Expects(!_fullPreview.isNull());
 
 	moveToLayout(layout);
@@ -94,7 +104,10 @@ AlbumThumbnail::AlbumThumbnail(
 		- st::sendBoxAlbumGroupSkipRight;
 	_captionAvailableWidth = availableCaptionWidth;
 	const auto filepath = file.path;
-	if (filepath.isEmpty()) {
+	if (file.archive) {
+		_name = file.displayName;
+		_status = tr::lng_folder_archive_status(tr::now);
+	} else if (filepath.isEmpty()) {
 		_name = file.displayName.isEmpty()
 			? "image.png"
 			: file.displayName;
@@ -142,16 +155,14 @@ AlbumThumbnail::AlbumThumbnail(
 	_editMedia.create(parent, _st.files.buttonFile);
 	_deleteMedia.create(parent, _st.files.buttonFile);
 
-	const auto duration = st::historyAttach.ripple.hideDuration;
-	_editMedia->setClickedCallback([=] {
-		base::call_delayed(duration, parent, editCallback);
-	});
+	_editMedia->setClickedCallback(editCallback);
 	_deleteMedia->setClickedCallback(deleteCallback);
 
 	_editMedia->setIconOverride(&_st.files.buttonFileEdit);
 	_deleteMedia->setIconOverride(&_st.files.buttonFileDelete);
 
 	setSpoiler(file.spoiler);
+	setSelected(file.selected, anim::type::instant);
 	setButtonVisible(false);
 }
 
@@ -176,6 +187,18 @@ void AlbumThumbnail::setCaption(const TextWithTags &caption) {
 		kMarkupTextOptions,
 		_captionContext);
 	_repaint();
+}
+
+void AlbumThumbnail::setSelected(bool selected, anim::type animated) {
+	_selectCheck.setChecked(selected, animated);
+}
+
+bool AlbumThumbnail::selected() const {
+	return _selectCheck.checked();
+}
+
+bool AlbumThumbnail::selectable() const {
+	return _selectable;
 }
 
 bool AlbumThumbnail::hasSpoiler() const {
@@ -207,10 +230,22 @@ void AlbumThumbnail::animateLayoutToInitial() {
 }
 
 void AlbumThumbnail::moveToLayout(const GroupMediaLayout &layout) {
-	using namespace Images;
-
 	animateLayoutToInitial();
 	_layout = layout;
+	prepareAlbumImage();
+}
+
+void AlbumThumbnail::setReorderOnly() {
+	_reorderOnly = true;
+}
+
+void AlbumThumbnail::setAlbumImage(QImage image) {
+	_fullPreview = std::move(image);
+	prepareAlbumImage();
+}
+
+void AlbumThumbnail::prepareAlbumImage() {
+	using namespace Images;
 
 	const auto width = _layout.geometry.width();
 	const auto height = _layout.geometry.height();
@@ -245,6 +280,18 @@ int AlbumThumbnail::fileHeight() const {
 
 bool AlbumThumbnail::isCompressedSticker() const {
 	return _isCompressedSticker;
+}
+
+bool AlbumThumbnail::canEditVideo() const {
+	return _canEditVideo;
+}
+
+void AlbumThumbnail::setModifyAllowed(bool value) {
+	_modifyAllowed = value;
+}
+
+bool AlbumThumbnail::canModify() const {
+	return !_isCompressedSticker && (_isPhoto || _modifyAllowed);
 }
 
 void AlbumThumbnail::paintInAlbum(
@@ -312,6 +359,9 @@ void AlbumThumbnail::paintInAlbum(
 		p.setOpacity(1.);
 	}
 
+	if (_reorderOnly) {
+		return;
+	}
 	_lastRectOfButtons = paintButtons(
 		p,
 		geometry,
@@ -319,6 +369,15 @@ void AlbumThumbnail::paintInAlbum(
 	_lastRectOfModify = geometry;
 	if (showHighQualityBadge && _canShowHighQualityBadge) {
 		PaintHighQualityBadge(p, _st, paintedTo);
+	}
+	if (_canShowAnimatedBadge) {
+		PaintAnimatedBadge(p, _st, paintedTo);
+	}
+	if (_videoQuality && !shrinkProgress) {
+		PaintVideoQualityBadge(p, paintedTo, _videoQuality);
+	}
+	if (_ttlSeconds && !shrinkProgress) {
+		PaintMediaTtlBadge(p, paintedTo, _ttlSeconds);
 	}
 }
 
@@ -330,7 +389,7 @@ void AlbumThumbnail::paintPlayVideo(QPainter &p, QRect geometry) {
 		innerSize,
 		innerSize);
 	{
-		PainterHighQualityEnabler hq(p);
+		auto hq = PainterHighQualityEnabler(p);
 		p.setPen(Qt::NoPen);
 		p.setBrush(st::msgDateImgBg);
 		p.drawEllipse(inner);
@@ -354,7 +413,7 @@ void AlbumThumbnail::prepareCache(QSize size, int shrink) {
 	}
 	_albumCache.fill(Qt::transparent);
 	{
-		Painter p(&_albumCache);
+		auto p = QPainter(&_albumCache);
 		const auto to = QRect(QPoint(), size).marginsRemoved(
 			{ shrink, shrink, shrink, shrink }
 		);
@@ -483,7 +542,7 @@ void AlbumThumbnail::drawSimpleFrame(QPainter &p, QRect to, QSize size) const {
 }
 
 void AlbumThumbnail::paintPhoto(
-		Painter &p,
+		QPainter &p,
 		int left,
 		int top,
 		int outerWidth,
@@ -500,7 +559,8 @@ void AlbumThumbnail::paintPhoto(
 		top,
 		pixmap.width() / pixmap.devicePixelRatio(),
 		pixmap.height() / pixmap.devicePixelRatio());
-	p.drawPixmapLeft(
+	Ui::DrawPixmapLeft(
+		p,
 		left + (st::sendMediaPreviewSize - size.width()) / 2,
 		top,
 		outerWidth,
@@ -529,10 +589,16 @@ void AlbumThumbnail::paintPhoto(
 	if (showHighQualityBadge && _canShowHighQualityBadge) {
 		PaintHighQualityBadge(p, _st, rect);
 	}
+	if (_canShowAnimatedBadge) {
+		PaintAnimatedBadge(p, _st, rect);
+	}
+	if (_videoQuality) {
+		PaintVideoQualityBadge(p, rect, _videoQuality);
+	}
 }
 
 void AlbumThumbnail::paintFile(
-		Painter &p,
+		QPainter &p,
 		int left,
 		int top,
 		int outerWidth) {
@@ -547,9 +613,16 @@ void AlbumThumbnail::paintFile(
 	const auto textLeft = left + st.thumbSize + st.thumbSkip;
 
 	p.drawPixmap(left, top, _fileThumb);
+	const auto checkSize = _st.files.selectCheck.size;
+	_selectCheck.paint(
+		p,
+		left + st.thumbSize - checkSize,
+		top + st.thumbSize - checkSize,
+		outerWidth);
 	p.setFont(st::semiboldFont);
 	p.setPen(_st.files.nameFg);
-	p.drawTextLeft(
+	Ui::DrawTextLeft(
+		p,
 		textLeft,
 		top + st.nameTop,
 		outerWidth,
@@ -557,7 +630,8 @@ void AlbumThumbnail::paintFile(
 		_nameWidth);
 	p.setFont(st::normalFont);
 	p.setPen(_st.files.statusFg);
-	p.drawTextLeft(
+	Ui::DrawTextLeft(
+		p,
 		textLeft,
 		top + st.statusTop,
 		outerWidth,
@@ -600,7 +674,7 @@ bool AlbumThumbnail::containsPoint(QPoint position) const {
 }
 
 bool AlbumThumbnail::buttonsContainPoint(QPoint position) const {
-	return ((_isPhoto && !_isCompressedSticker)
+	return (canModify()
 		? _lastRectOfModify
 		: _lastRectOfButtons).contains(position);
 }
@@ -609,7 +683,7 @@ AttachButtonType AlbumThumbnail::buttonTypeFromPoint(QPoint position) const {
 	if (!buttonsContainPoint(position)) {
 		return AttachButtonType::None;
 	}
-	return (!_lastRectOfButtons.contains(position) && !_isCompressedSticker)
+	return (!_lastRectOfButtons.contains(position) && canModify())
 		? AttachButtonType::Modify
 		: (_buttons.vertical()
 			? (position.y() < _lastRectOfButtons.center().y())

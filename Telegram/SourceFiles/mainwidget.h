@@ -76,6 +76,7 @@ namespace Window {
 class SessionController;
 template <typename Inner>
 class TopBarWrapWidget;
+class AbstractSectionWidget;
 class SectionMemento;
 class SectionWidget;
 class SlideAnimation;
@@ -83,8 +84,11 @@ class ConnectionState;
 struct SectionSlideParams;
 struct SectionShow;
 enum class Column;
+enum class SlideDirection;
 class HistoryHider;
+class UndoToast;
 struct SeparateId;
+struct SavedChat;
 } // namespace Window
 
 namespace Calls {
@@ -98,6 +102,7 @@ class Changelogs;
 } // namespace Core
 
 extern const char kForceComposeSearchOneColumn[];
+extern const char kOptionUseNewChatView[];
 
 class MainWidget final
 	: public Ui::RpWidget
@@ -115,7 +120,7 @@ public:
 	[[nodiscard]] Window::SeparateId windowId() const;
 	[[nodiscard]] bool isPrimary() const;
 	[[nodiscard]] bool isMainSectionShown() const;
-	[[nodiscard]] bool isThirdSectionShown() const;
+	[[nodiscard]] bool chatsSearchOpened() const;
 
 	[[nodiscard]] Dialogs::RowDescriptor resolveChatNext(
 		Dialogs::RowDescriptor from) const;
@@ -127,9 +132,13 @@ public:
 	void showAnimated(QPixmap oldContentCache, bool back = false);
 
 	void activate();
-	void handleStartFiles(QStringList interprets, QStringList paths);
+	void handleStartFiles(QStringList paths);
 
 	void windowShown();
+
+	[[nodiscard]] Window::UndoToast &undoToast() const {
+		return *_undoToast;
+	}
 
 	void dialogsToUp();
 	void checkActivation();
@@ -142,7 +151,9 @@ public:
 		std::shared_ptr<Window::SectionMemento> memento,
 		const SectionShow &params);
 	void updateColumnLayout();
+	void columnsRestored();
 	bool stackIsEmpty() const;
+	[[nodiscard]] std::vector<Window::SavedChat> chatStackForSave() const;
 	bool showBackFromStack(const SectionShow &params);
 	void orderWidgets();
 	QPixmap grabForShowAnimation(const Window::SectionSlideParams &params);
@@ -170,6 +181,9 @@ public:
 		not_null<Data::Thread*> thread,
 		not_null<const QMimeData*> data,
 		bool forumResolved = false);
+	void textDrop(
+		not_null<Data::Thread*> thread,
+		not_null<const QMimeData*> data);
 
 	void sendBotCommand(Bot::SendCommandRequest request);
 	void hideSingleUseKeyboard(FullMsgId replyToId);
@@ -210,10 +224,17 @@ public:
 		not_null<const HistoryItem*> item,
 		const SectionShow &params);
 	void showForum(not_null<Data::Forum*> forum, const SectionShow &params);
+	void showFirstSection(
+		std::shared_ptr<Window::SectionMemento> memento,
+		anim::type animated);
+	void closeFirstSection(anim::type animated);
+	[[nodiscard]] Window::SectionWidget *firstSection() const;
 
 	bool notify_switchInlineBotButtonReceived(const QString &query, UserData *samePeerBot, MsgId samePeerReplyTo);
 
+	[[nodiscard]] Window::AbstractSectionWidget *chatColumn() const;
 	using FloatDelegate::floatPlayerAreaUpdated;
+	using FloatDelegate::floatPlayerAreaUpdates;
 
 	void stopAndClosePlayer();
 
@@ -221,6 +242,7 @@ public:
 	bool preventsCloseSection(
 		Fn<void()> callback,
 		const SectionShow &params) const;
+	[[nodiscard]] bool preventsLock(Fn<void()> callback) const;
 
 	void showNonPremiumLimitToast(bool download);
 
@@ -243,6 +265,10 @@ private:
 	void updateControlsGeometry();
 	void updateMainSectionShown();
 	void updateDialogsWidthAnimated();
+	[[nodiscard]] Window::AbstractSectionWidget *firstColumn() const;
+	void showFirstColumn(
+		Window::SlideDirection direction,
+		const Window::SectionSlideParams &params);
 	void updateThirdColumnToCurrentChat(
 		Dialogs::Key key,
 		bool canWrite);
@@ -271,6 +297,9 @@ private:
 	void showNewSection(
 		std::shared_ptr<Window::SectionMemento> memento,
 		const SectionShow &params);
+	[[nodiscard]] bool animatesNewSection(
+		const SectionShow &params,
+		bool third) const;
 	void destroyThirdSection();
 
 	Window::SectionSlideParams prepareThirdSectionAnimation(Window::SectionWidget *section);
@@ -280,7 +309,6 @@ private:
 		Window::SectionWidget *section,
 		bool fromBottom);
 	Window::SectionSlideParams prepareHistoryAnimation(PeerId historyPeerId);
-	Window::SectionSlideParams prepareDialogsAnimation();
 
 	bool saveSectionInStack(
 		const SectionShow &params,
@@ -346,6 +374,8 @@ private:
 
 	const base::unique_qptr<Dialogs::Widget> _dialogs;
 	const base::unique_qptr<HistoryWidget> _history;
+	const std::unique_ptr<Window::UndoToast> _undoToast;
+	object_ptr<Window::SectionWidget> _firstSection = { nullptr };
 	object_ptr<Window::SectionWidget> _mainSection = { nullptr };
 	object_ptr<Window::SectionWidget> _thirdSection = { nullptr };
 	std::shared_ptr<Window::SectionMemento> _thirdSectionFromStack;

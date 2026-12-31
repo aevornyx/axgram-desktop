@@ -7,16 +7,21 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "export/data/export_data_types.h"
 
+struct GeoPointLocation;
+
 #include "export/export_settings.h"
 #include "export/output/export_output_file.h"
 #include "base/base_file_utilities.h"
 #include "ui/text/format_values.h"
 #include "core/mime_type.h"
 #include "core/utils.h"
+#include "data/data_location.h"
 #include <QtCore/QDateTime>
+#include <QtCore/QLocale>
 #include <QtCore/QTimeZone>
 #include <QtCore/QRegularExpression>
 #include <QtGui/QImageReader>
+#include <range/v3/algorithm/contains.hpp>
 #include <range/v3/algorithm/max_element.hpp>
 #include <range/v3/view/all.hpp>
 #include <range/v3/view/transform.hpp>
@@ -67,94 +72,61 @@ std::vector<std::vector<HistoryMessageMarkupButton>> ButtonRowsFromTL(
 		auto row = std::vector<HistoryMessageMarkupButton>();
 		row.reserve(tlRow.data().vbuttons().v.size());
 		for (const auto &button : tlRow.data().vbuttons().v) {
-			button.match([&](const MTPDkeyboardButton &data) {
-				row.push_back({ Type::Default, qs(data.vtext()) });
-			}, [&](const MTPDkeyboardButtonCallback &data) {
-				row.push_back({
-					(data.is_requires_password()
-						? Type::CallbackWithPassword
-						: Type::Callback),
-					qs(data.vtext()),
-					qba(data.vdata())
-				});
-			}, [&](const MTPDkeyboardButtonRequestGeoLocation &data) {
-				row.push_back({ Type::RequestLocation, qs(data.vtext()) });
-			}, [&](const MTPDkeyboardButtonRequestPhone &data) {
-				row.push_back({ Type::RequestPhone, qs(data.vtext()) });
-			}, [&](const MTPDkeyboardButtonRequestPeer &data) {
-				row.push_back({
-					Type::RequestPeer,
-					qs(data.vtext()),
-					QByteArray("unsupported"),
-					QString(),
-					int64(data.vbutton_id().v),
-				});
-			}, [&](const MTPDkeyboardButtonUrl &data) {
+			const auto &fields = button.data();
+			const auto text = qs(fields.vtext());
+			fields.vtype().match([&](const MTPDinlineButtonTypeUrl &data) {
 				row.push_back({
 					Type::Url,
-					qs(data.vtext()),
+					text,
 					qba(data.vurl())
 				});
-			}, [&](const MTPDkeyboardButtonSwitchInline &data) {
-				const auto type = data.is_same_peer()
-					? Type::SwitchInlineSame
-					: Type::SwitchInline;
-				row.push_back({ type, qs(data.vtext()), qba(data.vquery()) });
-			}, [&](const MTPDkeyboardButtonGame &data) {
-				row.push_back({ Type::Game, qs(data.vtext()) });
-			}, [&](const MTPDkeyboardButtonBuy &data) {
-				row.push_back({ Type::Buy, qs(data.vtext()) });
-			}, [&](const MTPDkeyboardButtonUrlAuth &data) {
+			}, [&](const MTPDinlineButtonTypeUrlAuth &data) {
 				row.push_back({
 					Type::Auth,
-					qs(data.vtext()),
+					text,
 					qba(data.vurl()),
 					qs(data.vfwd_text().value_or_empty()),
 					data.vbutton_id().v,
 				});
-			}, [&](const MTPDkeyboardButtonRequestPoll &data) {
-				const auto quiz = [&] {
-					if (!data.vquiz()) {
-						return QByteArray();
-					}
-					return data.vquiz()->match([&](const MTPDboolTrue&) {
-						return QByteArray(1, 1);
-					}, [&](const MTPDboolFalse&) {
-						return QByteArray(1, 0);
-					});
-				}();
-				row.push_back({
-					Type::RequestPoll,
-					qs(data.vtext()),
-					quiz
-				});
-			}, [&](const MTPDkeyboardButtonUserProfile &data) {
-				row.push_back({
-					Type::UserProfile,
-					qs(data.vtext()),
-					QByteArray::number(data.vuser_id().v)
-				});
-			}, [&](const MTPDinputKeyboardButtonUrlAuth &data) {
-			}, [&](const MTPDinputKeyboardButtonUserProfile &data) {
-			}, [&](const MTPDkeyboardButtonWebView &data) {
+			}, [&](const MTPDinputInlineButtonTypeUrlAuth &) {
+			}, [&](const MTPDinlineButtonTypeWebView &data) {
 				row.push_back({
 					Type::WebView,
-					qs(data.vtext()),
+					text,
 					data.vurl().v
 				});
-			}, [&](const MTPDkeyboardButtonSimpleWebView &data) {
+			}, [&](const MTPDinlineButtonTypeCallback &data) {
 				row.push_back({
-					Type::SimpleWebView,
-					qs(data.vtext()),
-					data.vurl().v
+					(data.is_requires_password()
+						? Type::CallbackWithPassword
+						: Type::Callback),
+					text,
+					qba(data.vdata())
 				});
-			}, [&](const MTPDkeyboardButtonCopy &data) {
+			}, [&](const MTPDinlineButtonTypeGame &) {
+				row.push_back({ Type::Game, text });
+			}, [&](const MTPDinlineButtonTypeBuy &) {
+				row.push_back({ Type::Buy, text });
+			}, [&](const MTPDinlineButtonTypeSwitchInline &data) {
+				const auto type = data.is_same_peer()
+					? Type::SwitchInlineSame
+					: Type::SwitchInline;
+				row.push_back({ type, text, qba(data.vquery()) });
+			}, [&](const MTPDinlineButtonTypeUserProfile &data) {
+				row.push_back({
+					Type::UserProfile,
+					text,
+					QByteArray::number(data.vuser_id().v)
+				});
+			}, [&](const MTPDinputInlineButtonTypeUserProfile &) {
+			}, [&](const MTPDinlineButtonTypeCopy &data) {
 				row.push_back({
 					Type::CopyText,
-					qs(data.vtext()),
+					text,
 					data.vcopy_text().v,
 				});
-			}, [&](const MTPDinputKeyboardButtonRequestPeer &data) {
+			}, [&](const MTPDinlineButtonTypeDisabled &) {
+				row.push_back({ Type::Disabled, text });
 			});
 		}
 		if (!row.empty()) {
@@ -166,6 +138,62 @@ std::vector<std::vector<HistoryMessageMarkupButton>> ButtonRowsFromTL(
 }
 
 } // namespace
+
+Utf8String InlineButtonAction::TypeToString(
+		const InlineButtonAction &action) {
+	using Type = InlineButtonAction::Type;
+	switch (action.type) {
+	case Type::Url: return "url";
+	case Type::Auth: return "auth";
+	case Type::WebView: return "web_view";
+	case Type::Callback: return "callback";
+	case Type::CallbackWithPassword: return "callback_with_password";
+	case Type::Game: return "game";
+	case Type::Buy: return "buy";
+	case Type::SwitchInline: return "switch_inline";
+	case Type::SwitchInlineSame: return "switch_inline_same";
+	case Type::UserProfile: return "user_profile";
+	case Type::CopyText: return "copy_text";
+	case Type::Disabled: return "disabled";
+	}
+	Unexpected("Type in InlineButtonAction::Type.");
+}
+
+Utf8String InlineButtonPeerTypeToString(InlineButtonPeerType type) {
+	using Type = InlineButtonPeerType;
+	switch (type) {
+	case Type::SameBotPM: return "same_bot_pm";
+	case Type::PM: return "pm";
+	case Type::Chat: return "chat";
+	case Type::Megagroup: return "megagroup";
+	case Type::Broadcast: return "broadcast";
+	case Type::BotPM: return "bot_pm";
+	}
+	Unexpected("Type in InlineButtonPeerType.");
+}
+
+Utf8String RichButtonStyleToString(RichButtonStyle style) {
+	using Style = RichButtonStyle;
+	switch (style) {
+	case Style::Default: return "default";
+	case Style::Primary: return "primary";
+	case Style::Success: return "success";
+	case Style::Danger: return "danger";
+	case Style::Link: return "link";
+	}
+	Unexpected("Style in RichButtonStyle.");
+}
+
+Utf8String RichButtonAlignmentToString(RichButtonAlignment alignment) {
+	using Alignment = RichButtonAlignment;
+	switch (alignment) {
+	case Alignment::Stretch: return "stretch";
+	case Alignment::Left: return "left";
+	case Alignment::Center: return "center";
+	case Alignment::Right: return "right";
+	}
+	Unexpected("Alignment in RichButtonAlignment.");
+}
 
 QByteArray HistoryMessageMarkupButton::TypeToString(
 		const HistoryMessageMarkupButton &button) {
@@ -188,6 +216,7 @@ QByteArray HistoryMessageMarkupButton::TypeToString(
 	case Type::WebView: return "web_view";
 	case Type::SimpleWebView: return "simple_web_view";
 	case Type::CopyText: return "copy_text";
+	case Type::Disabled: return "disabled";
 	}
 	Unexpected("Type in HistoryMessageMarkupButton::Type.");
 }
@@ -249,7 +278,7 @@ std::vector<TextPart> ParseText(
 		const QVector<MTPMessageEntity> &entities) {
 	using Type = TextPart::Type;
 	const auto text = QString::fromUtf8(data.v);
-	const auto size = data.v.size();
+	const auto size = int(text.size());
 	const auto mid = [&](int offset, int length) {
 		return text.mid(offset, length).toUtf8();
 	};
@@ -302,6 +331,8 @@ std::vector<TextPart> ParseText(
 			[](const MTPDmessageEntityBlockquote&) {
 				return Type::Blockquote; },
 			[](const MTPDmessageEntityBankCard&) { return Type::BankCard; },
+			[](const MTPDmessageEntityTonAddress&) {
+				return Type::TonAddress; },
 			[](const MTPDmessageEntitySpoiler&) { return Type::Spoiler; },
 			[](const MTPDmessageEntityCustomEmoji&) { return Type::CustomEmoji; },
 			[](const MTPDmessageEntityFormattedDate&) { return Type::Unknown; },
@@ -351,6 +382,142 @@ RichText ParseRichText(const MTPRichText &text);
 RichBlock ParseRichBlock(const MTPPageBlock &block);
 std::vector<RichBlock> ParseRichBlocks(
 		const QVector<MTPPageBlock> &blocks);
+
+InlineButtonPeerType ParseInlineButtonPeerType(
+		const MTPInlineQueryPeerType &type) {
+	using Type = InlineButtonPeerType;
+	return type.match(
+		[](const MTPDinlineQueryPeerTypeSameBotPM &) {
+			return Type::SameBotPM;
+		}, [](const MTPDinlineQueryPeerTypePM &) {
+			return Type::PM;
+		}, [](const MTPDinlineQueryPeerTypeChat &) {
+			return Type::Chat;
+		}, [](const MTPDinlineQueryPeerTypeMegagroup &) {
+			return Type::Megagroup;
+		}, [](const MTPDinlineQueryPeerTypeBroadcast &) {
+			return Type::Broadcast;
+		}, [](const MTPDinlineQueryPeerTypeBotPM &) {
+			return Type::BotPM;
+		});
+}
+
+std::optional<InlineButtonAction> ParseInlineButtonAction(
+		const MTPInlineButtonType &type) {
+	using Type = InlineButtonAction::Type;
+	auto result = std::optional<InlineButtonAction>();
+	type.match([&](const MTPDinlineButtonTypeUrl &data) {
+		auto &action = result.emplace();
+		action.type = Type::Url;
+		action.url = ParseString(data.vurl());
+	}, [&](const MTPDinlineButtonTypeUrlAuth &data) {
+		auto &action = result.emplace();
+		action.type = Type::Auth;
+		action.url = ParseString(data.vurl());
+		action.buttonId = data.vbutton_id().v;
+		if (const auto forwardText = data.vfwd_text()) {
+			action.forwardText = ParseString(*forwardText);
+		}
+	}, [&](const MTPDinputInlineButtonTypeUrlAuth &) {
+	}, [&](const MTPDinlineButtonTypeWebView &data) {
+		auto &action = result.emplace();
+		action.type = Type::WebView;
+		action.url = ParseString(data.vurl());
+	}, [&](const MTPDinlineButtonTypeCallback &data) {
+		auto &action = result.emplace();
+		action.requiresPassword = data.is_requires_password();
+		action.type = action.requiresPassword
+			? Type::CallbackWithPassword
+			: Type::Callback;
+		action.callbackData = qba(data.vdata());
+	}, [&](const MTPDinlineButtonTypeGame &) {
+		auto &action = result.emplace();
+		action.type = Type::Game;
+	}, [&](const MTPDinlineButtonTypeBuy &) {
+		auto &action = result.emplace();
+		action.type = Type::Buy;
+	}, [&](const MTPDinlineButtonTypeSwitchInline &data) {
+		auto &action = result.emplace();
+		action.samePeer = data.is_same_peer();
+		action.type = action.samePeer
+			? Type::SwitchInlineSame
+			: Type::SwitchInline;
+		action.query = ParseString(data.vquery());
+		if (const auto peerTypes = data.vpeer_types()) {
+			auto &parsed = action.peerTypes.emplace();
+			parsed.reserve(peerTypes->v.size());
+			for (const auto &peerType : peerTypes->v) {
+				parsed.push_back(ParseInlineButtonPeerType(peerType));
+			}
+		}
+	}, [&](const MTPDinlineButtonTypeUserProfile &data) {
+		auto &action = result.emplace();
+		action.type = Type::UserProfile;
+		action.userId = uint64(data.vuser_id().v);
+	}, [&](const MTPDinputInlineButtonTypeUserProfile &) {
+	}, [&](const MTPDinlineButtonTypeCopy &data) {
+		auto &action = result.emplace();
+		action.type = Type::CopyText;
+		action.copyText = ParseString(data.vcopy_text());
+	}, [&](const MTPDinlineButtonTypeDisabled &) {
+		auto &action = result.emplace();
+		action.type = Type::Disabled;
+	});
+	return result;
+}
+
+bool RichButtonLinkStyleAllowed(InlineButtonAction::Type type) {
+	using Type = InlineButtonAction::Type;
+	return (type == Type::Callback)
+		|| (type == Type::CallbackWithPassword)
+		|| (type == Type::Disabled);
+}
+
+std::optional<RichButtonStyle> ParseRichButtonStyle(
+		const tl::conditional<MTPRichButtonStyle> &style,
+		InlineButtonAction::Type actionType,
+		bool inlineButton) {
+	if (!style) {
+		return std::nullopt;
+	}
+	const auto &data = style->data();
+	if (inlineButton
+		&& data.is_link()
+		&& RichButtonLinkStyleAllowed(actionType)) {
+		return RichButtonStyle::Link;
+	}
+	return data.is_bg_danger()
+		? RichButtonStyle::Danger
+		: data.is_bg_primary()
+		? RichButtonStyle::Primary
+		: data.is_bg_success()
+		? RichButtonStyle::Success
+		: RichButtonStyle::Default;
+}
+
+std::optional<RichText> ParseRichButton(
+		const MTPRichText &text,
+		const MTPInlineButtonType &type,
+		const tl::conditional<MTPRichButtonStyle> &style,
+		bool inlineButton) {
+	auto action = ParseInlineButtonAction(type);
+	if (!action) {
+		return std::nullopt;
+	}
+	auto result = RichText();
+	result.type = RichText::Type::Button;
+	result.children.reserve(1);
+	result.children.push_back(ParseRichText(text));
+	auto buttonStyle = ParseRichButtonStyle(
+		style,
+		action->type,
+		inlineButton);
+	result.button = std::make_unique<RichButtonPayload>(RichButtonPayload{
+		.action = std::move(*action),
+		.style = std::move(buttonStyle),
+	});
+	return result;
+}
 
 RichText ParseRichTextWrapper(
 		RichText::Type type,
@@ -453,6 +620,8 @@ RichText ParseRichText(const MTPRichText &text) {
 		return ParseRichTextWrapper(Type::AutoPhone, data.vtext());
 	}, [](const MTPDtextBankCard &data) {
 		return ParseRichTextWrapper(Type::BankCard, data.vtext());
+	}, [](const MTPDtextTonAddress &data) {
+		return ParseRichTextWrapper(Type::TonAddress, data.vtext());
 	}, [](const MTPDtextMentionName &data) {
 		auto result = ParseRichTextWrapper(Type::MentionName, data.vtext());
 		result.id = uint64(data.vuser_id().v);
@@ -476,6 +645,15 @@ RichText ParseRichText(const MTPRichText &text) {
 		result.oldChildren.reserve(1);
 		result.oldChildren.push_back(ParseRichText(data.vold_text()));
 		return result;
+	}, [](const MTPDtextButton &data) {
+		if (auto button = ParseRichButton(
+				data.vtext(),
+				data.vtype(),
+				data.vstyle(),
+				true)) {
+			return std::move(*button);
+		}
+		return ParseRichText(data.vtext());
 	});
 }
 
@@ -621,6 +799,19 @@ RichRelatedArticle ParseRichRelatedArticle(
 	return result;
 }
 
+std::optional<Utf8String> ParseChannelUsername(const MTPDchannel &data) {
+	if (const auto usernames = data.vusernames()) {
+		for (const auto &name : usernames->v) {
+			if (name.data().is_active()) {
+				return ParseString(name.data().vusername());
+			}
+		}
+	} else if (const auto username = data.vusername()) {
+		return ParseString(*username);
+	}
+	return std::nullopt;
+}
+
 RichChannel ParseRichChannel(const MTPChat &chat) {
 	using Source = RichChannel::Source;
 	return chat.match([](const MTPDchatEmpty &data) {
@@ -651,9 +842,7 @@ RichChannel ParseRichChannel(const MTPChat &chat) {
 		if (const auto accessHash = data.vaccess_hash()) {
 			result.accessHash = int64(accessHash->v);
 		}
-		if (const auto username = data.vusername()) {
-			result.username = ParseString(*username);
-		}
+		result.username = ParseChannelUsername(data);
 		return result;
 	}, [](const MTPDchannelForbidden &data) {
 		auto result = RichChannel();
@@ -888,6 +1077,7 @@ RichBlock ParseRichBlock(const MTPPageBlock &block) {
 		auto result = ParseRichTextBlock(Kind::Table, data.vtitle());
 		result.bordered = data.is_bordered();
 		result.striped = data.is_striped();
+		result.compact = data.is_compact();
 		const auto &rows = data.vrows().v;
 		result.tableRows.reserve(rows.size());
 		for (const auto &row : rows) {
@@ -967,6 +1157,33 @@ RichBlock ParseRichBlock(const MTPPageBlock &block) {
 		result.quoteContent = RichQuoteContent::Blocks;
 		result.blocks = ParseRichBlocks(data.vblocks().v);
 		result.quoteCaption = ParseRichText(data.vcaption());
+		return result;
+	}, [](const MTPDpageBlockButtonRow &data) {
+		auto result = ParseRichSupportedBlock(Kind::ButtonRow);
+		result.buttonAlignment = data.is_align_left()
+			? RichButtonAlignment::Left
+			: data.is_align_center()
+			? RichButtonAlignment::Center
+			: data.is_align_right()
+			? RichButtonAlignment::Right
+			: RichButtonAlignment::Stretch;
+		const auto &buttons = data.vbuttons().v;
+		result.buttons.reserve(buttons.size());
+		for (const auto &button : buttons) {
+			const auto &fields = button.data();
+			if (auto parsed = ParseRichButton(
+					fields.vtext(),
+					fields.vtype(),
+					fields.vstyle(),
+					false)) {
+				result.buttons.push_back(std::move(*parsed));
+			}
+		}
+		return result;
+	}, [](const MTPDpageBlockDocument &data) {
+		auto result = ParseRichSupportedBlock(Kind::File);
+		result.documentId = uint64(data.vdocument_id().v);
+		result.caption = ParseRichCaption(data.vcaption());
 		return result;
 	});
 }
@@ -1271,18 +1488,18 @@ QString ComputeDocumentName(
 }
 
 QString DocumentFolder(const Document &data) {
-	if (data.isVideoFile) {
-		return "video_files";
-	} else if (data.isAnimated) {
-		return "animations";
-	} else if (data.isSticker) {
-		return "stickers";
-	} else if (data.isVoiceMessage) {
-		return "voice_messages";
+	if (data.isSticker) {
+		return u"stickers"_q;
 	} else if (data.isVideoMessage) {
-		return "round_video_messages";
+		return u"round_video_messages"_q;
+	} else if (data.isVoiceMessage) {
+		return u"voice_messages"_q;
+	} else if (data.isAnimated) {
+		return u"animations"_q;
+	} else if (data.isVideoFile) {
+		return u"video_files"_q;
 	}
-	return "files";
+	return u"files"_q;
 }
 
 Image ParseDocumentThumb(
@@ -1400,9 +1617,13 @@ SharedContact ParseSharedContact(
 GeoPoint ParseGeoPoint(const MTPGeoPoint &data) {
 	auto result = GeoPoint();
 	data.match([&](const MTPDgeoPoint &data) {
-		result.latitude = data.vlat().v;
-		result.longitude = data.vlong().v;
-		result.valid = true;
+		const auto latitude = data.vlat().v;
+		const auto longitude = data.vlong().v;
+		if (::Data::ValidGeoCoordinates(latitude, longitude)) {
+			result.latitude = latitude;
+			result.longitude = longitude;
+			result.valid = true;
+		}
 	}, [](const MTPDgeoPointEmpty &data) {});
 	return result;
 }
@@ -1603,6 +1824,8 @@ UserpicsSlice ParseUserpicsSlice(
 	}, [&](const MTPDstarGiftUnique &gift) {
 		return ActionStarGift{
 			.giftId = uint64(gift.vid().v),
+			.title = ParseString(gift.vtitle()),
+			.num = gift.vnum().v,
 		};
 	});
 }
@@ -1701,6 +1924,21 @@ StoriesSlice ParseStoriesSlice(
 	return result;
 }
 
+bool IsSupportedFormat(const QByteArray &format) {
+	static const auto kFormats = std::array{
+		"jpeg"_q,
+		"webp"_q,
+		"png"_q,
+		"gif"_q,
+		"bmp"_q,
+		"avif"_q,
+		"heif"_q,
+		"jxl"_q,
+		"qoi"_q,
+	};
+	return ranges::contains(kFormats, format.toLower());
+}
+
 std::pair<QString, QSize> WriteImageThumb(
 		const QString &basePath,
 		const QString &largePath,
@@ -1713,7 +1951,7 @@ std::pair<QString, QSize> WriteImageThumb(
 	}
 	const auto path = basePath + largePath;
 	QImageReader reader(path);
-	if (!reader.canRead()) {
+	if (!reader.canRead() || !IsSupportedFormat(reader.format())) {
 		return {};
 	}
 	const auto size = reader.size();
@@ -1899,9 +2137,7 @@ Chat ParseChat(const MTPChat &data) {
 		result.monoforumLinkId
 			= data.vlinked_monoforum_id().value_or_empty();
 		result.title = ParseString(data.vtitle());
-		if (const auto username = data.vusername()) {
-			result.username = ParseString(*username);
-		}
+		result.username = ParseChannelUsername(data).value_or(Utf8String());
 		result.input = MTP_inputPeerChannel(
 			MTP_long(result.bareId),
 			MTP_long(data.vaccess_hash().value_or_empty()));
@@ -2153,6 +2389,8 @@ Media ParseMedia(
 		result.content = ParsePaidMedia(context, data, folder, date);
 	}, [](const MTPDmessageMediaVideoStream &data) {
 		// Live stories.
+	}, [](const MTPDmessageMediaWidget &data) {
+		// #TODO widgets
 	}, [](const MTPDmessageMediaEmpty &data) {});
 	return result;
 }
@@ -2446,8 +2684,8 @@ ServiceAction ParseServiceAction(
 			data.vamount().v,
 			qs(data.vcurrency())).toUtf8();
 		content.amount = CreditsAmount(
-			data.vamount().v / uint64(1'000'000'000),
-			data.vamount().v % uint64(1'000'000'000),
+			data.vcrypto_amount().v / uint64(1'000'000'000),
+			data.vcrypto_amount().v % uint64(1'000'000'000),
 			CreditsType::Ton);
 		result.content = content;
 	}, [&](const MTPDmessageActionPrizeStars &data) {
@@ -2495,8 +2733,6 @@ ServiceAction ParseServiceAction(
 				| ranges::views::transform(ParseTodoListItem)
 				| ranges::to_vector,
 		};
-	}, [&](const MTPDmessageActionPollAppendAnswer &data) {
-		result.content = ActionPollAppendAnswer{};
 	}, [&](const MTPDmessageActionSuggestedPostApproval &data) {
 		result.content = ActionSuggestedPostApproval{
 			.rejectComment = data.vreject_comment().value_or_empty(),
@@ -2548,6 +2784,7 @@ ServiceAction ParseServiceAction(
 		auto content = ParseStarGift(data.vgift());
 		content.offer = true;
 		content.offerDeclined = true;
+		content.offerOutcome = true;
 		content.offerExpired = data.is_expired();
 		content.offerPrice = CreditsAmountFromTL(data.vprice());
 		result.content = content;
@@ -2591,6 +2828,37 @@ ServiceAction ParseServiceAction(
 		}, [](const auto &) {});
 		result.content = content;
 	}, [](const MTPDmessageActionChangeCommunity &) {
+	}, [&](const MTPDmessageActionChatJoinedViaCommunity &data) {
+		auto content = ActionChatJoinedViaCommunity();
+		content.communityId = ChannelId(data.vcommunity_id().v);
+		result.content = content;
+	}, [&](const MTPDmessageActionGramTransfer &data) {
+		result.content = ActionGramTransfer{
+			.amount = int64(data.vamount().v),
+			.peerAddress = data.vpeer_address().v,
+			.transactionId = data.vtransaction_id().v,
+			.comment = data.vcomment().value_or_empty(),
+			.onrampProviderName = QString::fromUtf8(
+				data.vonramp_provider_name().value_or_empty()
+			).trimmed().toUtf8(),
+			.commentEncrypted = data.is_comment_encrypted(),
+		};
+	}, [&](const MTPDmessageActionWalletTonConnectRequest &data) {
+		result.content = ActionWalletTonConnectRequest{
+			.sessionId = data.vsession_id().v,
+			.expires = data.vexpires().v,
+			.topic = data.vtopic().value_or_empty(),
+			.traceId = data.vtrace_id().value_or_empty(),
+			.accepted = data.is_accepted(),
+			.declined = data.is_declined(),
+		};
+	}, [&](const MTPDmessageActionNoPaidMessagesTokenUsed &data) {
+		result.content = ActionNoPaidMessagesTokenUsed();
+	}, [](const MTPDmessageActionStarGiftOnchainOffer &data) {
+	}, [&](const MTPDmessageActionBotInvite &data) {
+		auto content = ActionBotInvite();
+		content.inviterId = data.vinviter_id().v;
+		result.content = content;
 	}, [](const MTPDmessageActionEmpty &data) {});
 	return result;
 }
@@ -2704,20 +2972,6 @@ Message ParseMessage(
 		}
 		if (const auto postAuthor = data.vpost_author()) {
 			result.signature = ParseString(*postAuthor);
-		}
-		if (const auto replyTo = data.vreply_to()) {
-			replyTo->match([&](const MTPDmessageReplyHeader &data) {
-				if (const auto replyToMsg = data.vreply_to_msg_id()) {
-					result.replyToMsgId = replyToMsg->v;
-					result.replyToPeerId = data.vreply_to_peer_id()
-						? ParsePeerId(*data.vreply_to_peer_id())
-						: PeerId(0);
-				} else {
-					// #TODO export replies
-				}
-			}, [&](const MTPDmessageReplyStoryHeader &data) {
-				// #TODO export stories
-			});
 		}
 		if (const auto viaBotId = data.vvia_bot_id()) {
 			result.viaBotId = viaBotId->v;
@@ -3284,36 +3538,6 @@ MessagesSlice AdjustMigrateMessageIds(MessagesSlice slice) {
 	return slice;
 }
 
-TimeId SingleMessageDate(const MTPmessages_Messages &data) {
-	return data.match([&](const MTPDmessages_messagesNotModified &data) {
-		return 0;
-	}, [&](const auto &data) {
-		const auto &list = data.vmessages().v;
-		if (list.isEmpty()) {
-			return 0;
-		}
-		return list[0].match([](const MTPDmessageEmpty &data) {
-			return 0;
-		}, [](const auto &data) {
-			return data.vdate().v;
-		});
-	});
-}
-
-bool SingleMessageBefore(
-		const MTPmessages_Messages &data,
-		TimeId date) {
-	const auto single = SingleMessageDate(data);
-	return (single > 0 && single < date);
-}
-
-bool SingleMessageAfter(
-		const MTPmessages_Messages &data,
-		TimeId date) {
-	const auto single = SingleMessageDate(data);
-	return (single > 0 && single > date);
-}
-
 bool SkipMessageByDate(const Message &message, const Settings &settings) {
 	const auto goodFrom = (settings.singlePeerFrom <= 0)
 		|| (settings.singlePeerFrom <= message.date);
@@ -3338,11 +3562,19 @@ Utf8String FormatDateTime(
 		return Utf8String();
 	}
 	const auto value = QDateTime::fromSecsSinceEpoch(date);
-	const auto timeZoneOffset = hasTimeZone
-		? separator + value.timeZone().displayName(
+	auto timeZoneOffset = QString();
+	if (hasTimeZone) {
+		// A repeated local time can have two offsets with the same DST flag.
+		const auto wallAsUtc = QDateTime(
+			value.date(),
+			value.time(),
+			QTimeZone::utc());
+		const auto offset = int(wallAsUtc.toSecsSinceEpoch() - date);
+		timeZoneOffset = separator + QTimeZone(offset).displayName(
 			QTimeZone::StandardTime,
-			QTimeZone::OffsetName)
-		: QString();
+			QTimeZone::OffsetName,
+			QLocale::c());
+	}
 	return (QString("%1") + dateSeparator + "%2" + dateSeparator + "%3"
 		+ separator + "%4" + timeSeparator + "%5" + timeSeparator + "%6"
 		+ "%7"
@@ -3362,8 +3594,38 @@ Utf8String FormatMoneyAmount(int64 amount, const Utf8String &currency) {
 		QString::fromUtf8(currency)).toUtf8();
 }
 
+Utf8String FormatDecimalAmount(bool negative, uint64 whole, uint64 nano) {
+	auto fraction = NumberToString(nano, 9);
+	while (fraction.endsWith('0')) {
+		fraction.chop(1);
+	}
+	return (negative ? Utf8String("-") : Utf8String())
+		+ NumberToString(whole)
+		+ (fraction.isEmpty() ? Utf8String() : ('.' + fraction));
+}
+
+Utf8String FormatGramsAmount(int64 nanos) {
+	constexpr auto kNanos = uint64(kNanosInGram);
+
+	const auto negative = (nanos < 0);
+	const auto absolute = negative ? (0 - uint64(nanos)) : uint64(nanos);
+	return FormatDecimalAmount(negative, absolute / kNanos, absolute % kNanos)
+		+ ((absolute == kNanos) ? " Gram" : " Grams");
+}
+
 Utf8String FormatFileSize(int64 size) {
-	return Ui::FormatSizeText(size).toUtf8();
+	// Exports are written in English and off the main thread.
+	const auto tenths = [](int64 value) {
+		return QByteArray::number(value / 10)
+			+ '.'
+			+ QByteArray::number(value % 10);
+	};
+	if (size >= 1024 * 1024) {
+		return tenths(size * 10 / (1024 * 1024)) + " MB";
+	} else if (size >= 1024) {
+		return tenths(size * 10 / 1024) + " KB";
+	}
+	return QByteArray::number(size) + " B";
 }
 
 Utf8String FormatDuration(int64 seconds) {

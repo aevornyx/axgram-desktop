@@ -7,14 +7,22 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #pragma once
 
+#include "core/cli/cli_ipc.h"
 #include "mtproto/mtproto_proxy_data.h"
 
-#include <QtWidgets/QApplication>
+#include <QtCore/QAbstractNativeEventFilter>
 #include <QtNetwork/QLocalServer>
 #include <QtNetwork/QLocalSocket>
-#include <QtCore/QAbstractNativeEventFilter>
+#include <QtWidgets/QApplication>
 
 class QLockFile;
+
+namespace Test {
+
+// Defined in test/test_popup_hold.cpp, so core includes no test/ header.
+[[nodiscard]] bool KeepPopupsOnDeactivate();
+
+} // namespace Test
 
 namespace Core {
 
@@ -38,7 +46,7 @@ public:
 	Sandbox(const Sandbox &other) = delete;
 	Sandbox &operator=(const Sandbox &other) = delete;
 
-	int start();
+	int start(Cli::Activation activation);
 
 	void refreshGlobalProxy();
 
@@ -73,7 +81,6 @@ public:
 		return *static_cast<Sandbox*>(QCoreApplication::instance());
 	}
 	static void QuitWhenStarted();
-	static void NotifySystemShuttingDown();
 
 	~Sandbox();
 
@@ -81,7 +88,10 @@ protected:
 	bool event(QEvent *e) override;
 
 private:
-	typedef QPair<QLocalSocket*, QByteArray> LocalClient;
+	struct LocalClient {
+		QLocalSocket *socket = nullptr;
+		Cli::RequestReader reader;
+	};
 	typedef QList<LocalClient> LocalClients;
 
 	struct PostponedCall {
@@ -105,18 +115,20 @@ private:
 	void setupScreenScale();
 
 	// Return window id for activation.
-	uint64 execExternal(const QString &cmd);
+	uint64 applyActivation(Cli::Activation activation);
 
 	// Single instance application
-	void socketConnected();
-	void socketError(QLocalSocket::LocalSocketError e);
-	void socketDisconnected();
+	enum class Forwarding { Connecting, WaitingReply, Done };
+	void socketError();
+	void finishForwarding(const QString &error = {});
+	void sendLaunchRequest();
+	void startPrimary();
 	void socketWritten(qint64 bytes);
 	void socketReading();
 	void newInstanceConnected();
 	int stopRunningInstance();
 
-	void readClients();
+	void readClient(not_null<QLocalSocket*> socket);
 	void removeClients();
 
 	QEventLoopLocker _eventLoopLocker;
@@ -127,17 +139,19 @@ private:
 	std::vector<PostponedCall> _postponedCalls;
 	bool _postponedCallsDeferred = false;
 
+	Cli::Activation _activation;
 	std::unique_ptr<Application> _application;
 
-	QString _localServerName, _localSocketReadData;
+	QString _localServerName;
+	QByteArray _localSocketReadData;
 	QLocalServer _localServer;
 	QLocalSocket _localSocket;
 	LocalClients _localClients;
 	std::unique_ptr<QLockFile> _lockFile;
-	bool _secondInstance = false;
+	int _forwardingError = 0;
+	Forwarding _forwarding = Forwarding::Connecting;
 	bool _started = false;
 	static bool QuitOnStartRequested;
-	static bool SystemShuttingDown;
 
 	std::unique_ptr<UpdateChecker> _updateChecker;
 

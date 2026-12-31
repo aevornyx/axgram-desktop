@@ -7,17 +7,19 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "inline_bots/inline_results_widget.h"
 
-#include "data/data_user.h"
+#include "data/data_chat_participant_status.h"
 #include "data/data_session.h"
+#include "data/data_user.h"
 #include "inline_bots/inline_bot_result.h"
 #include "inline_bots/inline_results_inner.h"
 #include "main/main_session.h"
-#include "window/window_session_controller.h"
-#include "ui/widgets/shadow.h"
-#include "ui/widgets/scroll_area.h"
 #include "ui/image/image_prepare.h"
+#include "ui/widgets/scroll_area.h"
+#include "ui/widgets/shadow.h"
 #include "ui/cached_round_corners.h"
 #include "ui/ui_utility.h"
+#include "window/window_session_controller.h"
+
 #include "styles/style_chat_helpers.h"
 
 namespace InlineBots {
@@ -86,6 +88,12 @@ Widget::Widget(
 	forceRepaintOnScroll->setAttribute(Qt::WA_TransparentForMouseEvents);
 	forceRepaintOnScroll->show();
 
+	shownValue() | rpl::on_next([=](bool shown) {
+		if (!shown) {
+			_gifPauseLifetime.destroy();
+		}
+	}, lifetime());
+
 	setMouseTracking(true);
 	setAttribute(Qt::WA_OpaquePaintEvent, false);
 }
@@ -97,7 +105,9 @@ void Widget::moveBottom(int bottom) {
 
 void Widget::updateContentHeight() {
 	auto addedHeight = innerPadding().top() + innerPadding().bottom();
-	auto wantedContentHeight = qRound(st::emojiPanHeightRatio * _bottom) - addedHeight;
+	const auto wanted
+		= int(base::SafeRound(st::emojiPanHeightRatio * _bottom));
+	auto wantedContentHeight = wanted - addedHeight;
 	auto contentHeight = std::clamp(
 		wantedContentHeight,
 		st::inlineResultsMinHeight,
@@ -181,11 +191,8 @@ void Widget::paintContent(QPainter &p) {
 	p.fillRect(myrtlrect(inner.x(), sidesTop, st::roundRadiusSmall, sidesHeight), st::emojiPanBg);
 }
 
-void Widget::moveByBottom() {
-	updateContentHeight();
-}
-
 void Widget::hideFast() {
+	_gifPauseLifetime.destroy();
 	if (isHidden()) return;
 
 	_hiding = false;
@@ -283,8 +290,7 @@ Widget::~Widget() = default;
 
 void Widget::hideFinished() {
 	hide();
-	_controller->disableGifPauseReason(
-		Window::GifPauseReason::InlineResults);
+	_gifPauseLifetime.destroy();
 
 	_inner->hideFinished();
 	_a_show.stop();
@@ -304,7 +310,7 @@ void Widget::showStarted() {
 		recountContentMaxHeight();
 		_inner->preloadImages();
 		show();
-		_controller->enableGifPauseReason(
+		_gifPauseLifetime = _controller->pauseGifs(
 			Window::GifPauseReason::InlineResults);
 		startShowAnimation();
 	} else if (_hiding) {
@@ -375,10 +381,10 @@ void Widget::inlineResultsDone(const MTPmessages_BotResults &result) {
 	auto it = _inlineCache.find(_inlineQuery);
 	auto adding = (it != _inlineCache.cend());
 	if (result.type() == mtpc_messages_botResults) {
-		auto &d = result.c_messages_botResults();
+		const auto &d = result.c_messages_botResults();
 		_controller->session().data().processUsers(d.vusers());
 
-		auto &v = d.vresults().v;
+		const auto &v = d.vresults().v;
 		auto queryId = d.vquery_id().v;
 
 		if (it == _inlineCache.cend()) {
@@ -436,7 +442,7 @@ void Widget::queryInlineBot(UserData *bot, PeerData *peer, QString query) {
 		force = true;
 	}
 
-	if (_inlineQuery != query || force) {
+	if (_inlineNextQuery != query || force) {
 		if (_inlineRequestId) {
 			_api.request(_inlineRequestId).cancel();
 			_inlineRequestId = 0;
@@ -461,7 +467,10 @@ void Widget::onInlineRequest() {
 	auto it = _inlineCache.find(_inlineQuery);
 	if (it != _inlineCache.cend()) {
 		nextOffset = it->second->nextOffset;
-		if (nextOffset.isEmpty()) {
+		if (nextOffset.isEmpty()
+			|| Data::RestrictionError(
+				_inlineQueryPeer,
+				ChatRestriction::SendInline)) {
 			return;
 		}
 	}
@@ -484,7 +493,7 @@ void Widget::onInlineRequest() {
 
 bool Widget::refreshInlineRows(int *added) {
 	auto it = _inlineCache.find(_inlineQuery);
-	const CacheEntry *entry = nullptr;
+	auto entry = (const CacheEntry*)nullptr;
 	if (it != _inlineCache.cend()) {
 		if (!it->second->results.empty() || !it->second->switchPmText.isEmpty()) {
 			entry = it->second.get();

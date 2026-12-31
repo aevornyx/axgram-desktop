@@ -7,12 +7,12 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #pragma once
 
+#include "base/object_ptr.h"
+#include "base/timer.h"
 #include "ui/effects/animations.h"
 #include "ui/effects/panel_animation.h"
-#include "ui/rp_widget.h"
 #include "ui/widgets/shadow.h"
-#include "base/timer.h"
-#include "base/object_ptr.h"
+#include "ui/rp_widget.h"
 
 namespace Window {
 class SessionController;
@@ -44,9 +44,7 @@ public:
 		object_ptr<TabbedSelector> selector);
 	TabbedPanel(QWidget *parent, TabbedPanelDescriptor &&descriptor);
 
-	[[nodiscard]] bool isSelectorStolen() const;
 	[[nodiscard]] not_null<TabbedSelector*> selector() const;
-	[[nodiscard]] rpl::producer<bool> pauseAnimations() const;
 
 	void moveBottomRight(int bottom, int right);
 	void moveTopRight(int top, int right);
@@ -64,8 +62,12 @@ public:
 
 	bool overlaps(const QRect &globalRect) const;
 
+	enum class HideOption {
+		Default,
+		IgnoreShow,
+	};
 	void showAnimated();
-	void hideAnimated();
+	void hideAnimated(HideOption option = HideOption::Default);
 	void toggleAnimated();
 
 	~TabbedPanel();
@@ -97,7 +99,6 @@ private:
 	void opacityAnimationCallback();
 
 	void hideFinished();
-	void showStarted();
 
 	bool preventAutoHide() const;
 	void updateContentHeight();
@@ -105,7 +106,6 @@ private:
 	Window::SessionController * const _regularWindow = nullptr;
 	const object_ptr<TabbedSelector> _ownedSelector = { nullptr };
 	const not_null<TabbedSelector*> _selector;
-	rpl::event_stream<bool> _pauseAnimations;
 
 	int _contentMaxHeight = 0;
 	int _contentHeight = 0;
@@ -129,6 +129,7 @@ private:
 	QPixmap _cache;
 	Ui::Animations::Simple _a_opacity;
 	base::Timer _hideTimer;
+	rpl::lifetime _gifPauseLifetime;
 
 };
 

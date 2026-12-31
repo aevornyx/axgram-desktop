@@ -40,6 +40,10 @@ class TonSite;
 class Instance final : public base::has_weak_ptr {
 public:
 	using RichMessageResolved = Fn<void(std::shared_ptr<const RichPage>)>;
+	struct ShownCallback {
+		FullMsgId source; // The post whose click opens the page.
+		Fn<void(rpl::lifetime &window)> callback;
+	};
 
 	explicit Instance(not_null<Delegate*> delegate);
 	~Instance();
@@ -47,7 +51,8 @@ public:
 	void show(
 		not_null<Window::SessionController*> controller,
 		not_null<Data*> data,
-		QString hash);
+		QString hash,
+		ShownCallback shown = {});
 	void show(
 		std::shared_ptr<Main::SessionShow> show,
 		not_null<Data*> data,
@@ -60,11 +65,13 @@ public:
 	void openWithIvPreferred(
 		not_null<Window::SessionController*> controller,
 		QString uri,
-		QVariant context = {});
+		QVariant context = {},
+		ShownCallback shown = {});
 	void openWithIvPreferred(
 		not_null<Main::Session*> session,
 		QString uri,
-		QVariant context = {});
+		QVariant context = {},
+		ShownCallback shown = {});
 
 	void showTonSite(
 		const QString &uri,
@@ -135,7 +142,13 @@ private:
 		not_null<Main::Session*> session,
 		not_null<Data*> data,
 		QString hash,
-		bool requestFullOnOpen);
+		bool requestFullOnOpen,
+		ShownCallback shown = {});
+	void moveShown(
+		not_null<Main::Session*> session,
+		not_null<Data*> data,
+		QString hash,
+		ShownCallback shown);
 	void primeFullRequest(
 		not_null<Main::Session*> session,
 		not_null<Data*> data);
@@ -144,7 +157,12 @@ private:
 		not_null<Window::SessionController*> controller,
 		not_null<HistoryItem*> item,
 		std::shared_ptr<const RichPage> page,
-		QString initialFragment = QString());
+		QString initialFragment = QString(),
+		bool refresh = false);
+	void refreshRichMessageButtons(
+		not_null<Main::Session*> session,
+		FullMsgId itemId);
+	void refreshPendingRichMessageButtons(not_null<Main::Session*> session);
 	void finishRichMessageRequest(
 		not_null<Main::Session*> session,
 		FullMsgId itemId,
@@ -159,6 +177,16 @@ private:
 	void eraseSettledHtmlExports();
 
 	void trackSession(not_null<Main::Session*> session);
+
+	// Each markdown window is a parentless top level window, and
+	// Markdown::Controller::active() is that window's isActiveWindow(),
+	// so at most one entry of _markdowns can report itself active. That
+	// lets a single key stand for "the focused markdown window": a caller
+	// acting only on the returned key is not skipping a second focused
+	// window that a scan of the whole map would have found.
+	[[nodiscard]] QString activeMarkdownKey() const;
+	void takeMarkdown(const QString &key);
+
 	void bindMarkdown(
 		const QString &key,
 		not_null<Main::Session*> session,
@@ -168,6 +196,13 @@ private:
 		FullMsgId itemId);
 	void closeMarkdownsForSession(not_null<Main::Session*> session);
 	void closeSessionDataViews(not_null<Main::Session*> session);
+	void cancelRichMessageRequests(not_null<Main::Session*> session);
+	void finishInPageRequest(
+		not_null<Main::Session*> session,
+		mtpRequestId requestId);
+	void cancelInPageRequests(not_null<Main::Session*> session);
+	void cancelIvRequest();
+	void closeLegacyWindows();
 
 	ProcessReceivedPageResult processReceivedPage(
 		not_null<Main::Session*> session,
@@ -181,7 +216,10 @@ private:
 
 	// Destroys `object` right away when no blocking popup event loop is
 	// running, or otherwise from a clean stack once that loop is finished.
+	// A view kept until then drops its content now: its data may die first.
 	void destroyLater(std::shared_ptr<void> object);
+	void destroyLater(std::unique_ptr<Shown> shown);
+	void destroyLater(std::unique_ptr<Markdown::Controller> controller);
 
 	const not_null<Delegate*> _delegate;
 
@@ -189,6 +227,7 @@ private:
 
 	std::unique_ptr<Shown> _shown;
 	Main::Session *_shownSession = nullptr;
+	FullMsgId _shownSource;
 	base::flat_set<not_null<Main::Session*>> _tracking;
 	base::flat_map<
 		not_null<Main::Session*>,
@@ -207,12 +246,17 @@ private:
 	Main::Session *_ivRequestSession = nullptr;
 	QString _ivRequestUri;
 	mtpRequestId _ivRequestId = 0;
+	base::flat_map<
+		not_null<Main::Session*>,
+		base::flat_set<mtpRequestId>> _inPageRequested;
 
 	std::unique_ptr<TonSite> _tonSite;
 
 	struct MarkdownBinding {
 		Main::Session *session = nullptr;
 		FullMsgId itemId;
+		base::weak_ptr<Window::SessionController> window;
+		std::shared_ptr<const RichPage> disabledButtonsPage;
 	};
 
 	base::flat_map<

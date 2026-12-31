@@ -101,6 +101,7 @@ struct UniqueGiftValue {
 	QString currency;
 	int64 valuePrice = 0;
 	int64 valuePriceUsd = 0;
+	int64 valueWeekAgoUsd = 0;
 	CreditsAmount initialPriceStars;
 	int64 initialSalePrice = 0;
 	TimeId initialSaleDate = 0;
@@ -127,15 +128,20 @@ struct UniqueGift {
 	PeerData *releasedBy = nullptr;
 	PeerData *themeUser = nullptr;
 	int64 nanoTonForResale = -1;
+	int64 nanoTonMinOffer = 0;
 	int craftChancePermille = 0;
 	int starsForResale = -1;
 	int starsForTransfer = -1;
 	int starsMinOffer = -1;
+	std::optional<int> feeBps;
 	int number = 0;
 	bool onlyAcceptTon = false;
 	bool canBeTheme = false;
 	bool crafted = false;
 	bool burned = false;
+	bool onchainSale = false;
+	bool fixedSale = false;
+	bool mySale = false;
 	TimeId exportAt = 0;
 	TimeId canTransferAt = 0;
 	TimeId canResellAt = 0;
@@ -151,11 +157,25 @@ struct UniqueGift {
 [[nodiscard]] QString UniqueGiftName(const UniqueGift &gift);
 [[nodiscard]] QString UniqueGiftName(const QString &title, int number);
 
+[[nodiscard]] bool UniqueGiftOnSale(const UniqueGift &gift);
+[[nodiscard]] bool UniqueGiftOnchainPurchase(const UniqueGift &gift);
+
 [[nodiscard]] CreditsAmount UniqueGiftResaleStars(const UniqueGift &gift);
 [[nodiscard]] CreditsAmount UniqueGiftResaleTon(const UniqueGift &gift);
 [[nodiscard]] CreditsAmount UniqueGiftResaleAsked(const UniqueGift &gift);
+[[nodiscard]] bool UniqueGiftResaleBuyTon(
+	const UniqueGift &gift,
+	bool preferTon);
 
+[[nodiscard]] std::optional<int64> PriceAfterSaleFee(
+	int64 price,
+	std::optional<int> feeBps);
+
+[[nodiscard]] int64 GiftDisplayNanos(int64 nanos);
+[[nodiscard]] QString FormatGiftGramAmount(int64 nanos);
+[[nodiscard]] QString FormatGiftGramAmountWithUnit(int64 nanos);
 [[nodiscard]] TextWithEntities FormatGiftResaleStars(const UniqueGift &gift);
+[[nodiscard]] TextWithEntities FormatGiftResaleTon(int64 nanos);
 [[nodiscard]] TextWithEntities FormatGiftResaleTon(const UniqueGift &gift);
 [[nodiscard]] TextWithEntities FormatGiftResaleAsked(const UniqueGift &gift);
 
@@ -203,6 +223,7 @@ struct StarGift {
 	bool upgradable : 1 = false;
 	bool birthday : 1 = false;
 	bool soldOut : 1 = false;
+	bool isNew : 1 = false;
 
 	[[nodiscard]] bool auction() const {
 		return !auctionSlug.isEmpty();
@@ -212,6 +233,8 @@ struct StarGift {
 		const StarGift &,
 		const StarGift &) = default;
 };
+
+[[nodiscard]] bool SameServedStarGift(const StarGift &a, const StarGift &b);
 
 class SavedStarGiftId {
 public:
@@ -281,6 +304,7 @@ struct SavedStarGift {
 	bool pinned = false;
 	bool hidden = false;
 	bool mine = false;
+	bool refunded = false;
 };
 
 struct GiftUpgradeSpinner {
@@ -324,6 +348,7 @@ struct GiftCollection {
 struct UniqueGiftModelCount {
 	UniqueGiftModel model;
 	int count = 0;
+	bool crafted = false;
 };
 
 struct UniqueGiftBackdropCount {
@@ -340,6 +365,7 @@ enum class ResaleGiftsSort {
 	Date,
 	Price,
 	Number,
+	PriceDescending,
 };
 
 enum class GiftAttributeIdType {
@@ -374,10 +400,21 @@ enum class MyUniqueType {
 	OnlyOwned,
 };
 
+[[nodiscard]] rpl::producer<MyGiftsDescriptor> PeerUniqueGiftsSlice(
+	not_null<PeerData*> peer,
+	MyUniqueType type,
+	QString offset = QString());
 [[nodiscard]] rpl::producer<MyGiftsDescriptor> MyUniqueGiftsSlice(
 	not_null<Main::Session*> session,
 	MyUniqueType type,
 	QString offset = QString());
+
+struct ResaleGiftsAttributes {
+	std::vector<UniqueGiftModelCount> models;
+	std::vector<UniqueGiftBackdropCount> backdrops;
+	std::vector<UniqueGiftPatternCount> patterns;
+	uint64 hash = 0;
+};
 
 struct ResaleGiftsDescriptor {
 	uint64 giftId = 0;
@@ -387,21 +424,34 @@ struct ResaleGiftsDescriptor {
 	std::vector<UniqueGiftModelCount> models;
 	std::vector<UniqueGiftBackdropCount> backdrops;
 	std::vector<UniqueGiftPatternCount> patterns;
-	uint64 attributesHash = 0;
 	int count = 0;
+	int unlistedCount = 0;
 	ResaleGiftsSort sort = ResaleGiftsSort::Date;
 };
 
 struct ResaleGiftsFilter {
-	uint64 attributesHash = 0;
 	base::flat_set<GiftAttributeId> attributes;
+	QString query;
+	std::vector<uint64> giftIds;
 	ResaleGiftsSort sort = ResaleGiftsSort::Price;
 	bool forCraft = false;
 	bool starsOnly = false;
+	bool tonOnly = false;
+	bool fragmentOnly = false;
 
 	friend inline bool operator==(
 		const ResaleGiftsFilter &,
 		const ResaleGiftsFilter &) = default;
+};
+
+struct UnlistedGiftsFilter {
+	std::vector<uint64> giftIds;
+	base::flat_set<GiftAttributeId> attributes;
+	int number = 0;
+
+	friend inline bool operator==(
+		const UnlistedGiftsFilter &,
+		const UnlistedGiftsFilter &) = default;
 };
 
 [[nodiscard]] rpl::producer<ResaleGiftsDescriptor> ResaleGiftsSlice(

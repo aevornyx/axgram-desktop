@@ -7,63 +7,66 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "history/view/history_view_scheduled_section.h"
 
+#include "api/api_editing.h"
+#include "api/api_sending.h"
+#include "apiwrap.h"
+#include "base/call_delayed.h"
+#include "boxes/delete_messages_box.h"
+#include "boxes/premium_limits_box.h"
+#include "boxes/send_files_box.h"
+#include "chat_helpers/tabbed_selector.h"
+#include "core/application.h"
+#include "core/mime_type.h"
+#include "data/components/recent_inline_bots.h"
+#include "data/components/scheduled_messages.h"
+#include "data/data_changes.h"
+#include "data/data_chat_participant_status.h"
+#include "data/data_document.h"
+#include "data/data_forum.h"
+#include "data/data_forum_topic.h"
+#include "data/data_message_reactions.h"
+#include "data/data_peer_values.h"
+#include "data/data_premium_limits.h"
+#include "data/data_session.h"
+#include "data/data_user.h"
 #include "history/view/controls/history_view_compose_controls.h"
+#include "history/view/history_view_chat_section.h"
 #include "history/view/history_view_empty_list_bubble.h"
-#include "history/view/history_view_top_bar_widget.h"
 #include "history/view/history_view_schedule_box.h"
 #include "history/view/history_view_sticker_toast.h"
-#include "data/data_chat_participant_status.h"
+#include "history/view/history_view_top_bar_widget.h"
 #include "history/history.h"
 #include "history/history_drag_area.h"
 #include "history/history_item_helpers.h" // GetErrorForSending.
 #include "history/history_view_swipe_back_session.h"
+#include "inline_bots/inline_bot_result.h"
+#include "lang/lang_keys.h"
+#include "main/main_session.h"
+#include "mainwindow.h"
 #include "menu/menu_send.h" // SendMenu::Type.
+#include "storage/localimageloader.h"
+#include "storage/storage_account.h"
+#include "storage/storage_folder_archive.h"
+#include "storage/storage_media_prepare.h"
+#include "ui/chat/chat_style.h"
+#include "ui/toast/toast.h"
 #include "ui/widgets/buttons.h"
-#include "ui/widgets/tooltip.h"
 #include "ui/widgets/elastic_scroll.h"
 #include "ui/widgets/shadow.h"
-#include "ui/chat/chat_style.h"
-#include "ui/text/text_utilities.h"
-#include "ui/toast/toast.h"
+#include "ui/widgets/tooltip.h"
 #include "ui/dynamic_image.h"
 #include "ui/dynamic_thumbnails.h"
 #include "ui/screen_reader_mode.h"
 #include "ui/ui_utility.h"
-#include "api/api_editing.h"
-#include "api/api_sending.h"
-#include "apiwrap.h"
-#include "boxes/delete_messages_box.h"
-#include "boxes/send_files_box.h"
-#include "boxes/premium_limits_box.h"
-#include "window/window_session_controller.h"
+#include "window/window_controller.h"
 #include "window/window_peer_menu.h"
-#include "base/call_delayed.h"
-#include "base/qt/qt_key_modifiers.h"
-#include "core/mime_type.h"
-#include "chat_helpers/tabbed_selector.h"
-#include "main/main_session.h"
-#include "mainwindow.h"
-#include "data/components/recent_inline_bots.h"
-#include "data/components/scheduled_messages.h"
-#include "data/data_document.h"
-#include "data/data_file_origin.h"
-#include "data/data_forum.h"
-#include "data/data_forum_topic.h"
-#include "data/data_session.h"
-#include "data/data_changes.h"
-#include "data/data_user.h"
-#include "data/data_message_reactions.h"
-#include "data/data_peer_values.h"
-#include "data/data_premium_limits.h"
-#include "storage/storage_media_prepare.h"
-#include "storage/storage_account.h"
-#include "storage/localimageloader.h"
-#include "inline_bots/inline_bot_result.h"
-#include "lang/lang_keys.h"
+#include "window/window_session_controller.h"
+
+#include "styles/style_boxes.h"
 #include "styles/style_chat.h"
 #include "styles/style_chat_helpers.h"
-#include "styles/style_boxes.h"
 
+#include <QtGui/QPainter>
 #include <QtCore/QMimeData>
 
 // AxGram includes
@@ -134,6 +137,14 @@ object_ptr<Window::SectionWidget> ScheduledMemento::createWidget(
 	if (column == Window::Column::Third) {
 		return nullptr;
 	}
+	if (_forumTopic
+		&& (_forumTopic->dying() || _forumTopic->creating())) {
+		// WHY: a back navigation inside a dying topic's destruction must not
+		// rebuild it, and a topic being created is discarded, without
+		// destroyed(), by the chat this section replaces.
+		auto memento = ChatMemento(ChatViewId{ .history = _history });
+		return memento.createWidget(parent, controller, column, geometry);
+	}
 	auto result = object_ptr<ScheduledWidget>(
 		parent,
 		controller,
@@ -143,13 +154,17 @@ object_ptr<Window::SectionWidget> ScheduledMemento::createWidget(
 	return result;
 }
 
+Data::ForumTopic *ScheduledMemento::topicForRemoveRequests() const {
+	return _forumTopic;
+}
+
 ScheduledWidget::ScheduledWidget(
 	QWidget *parent,
 	not_null<Window::SessionController*> controller,
 	not_null<History*> history,
 	const Data::ForumTopic *forumTopic)
 : Window::SectionWidget(parent, controller, history->peer)
-, WindowListDelegate(controller)
+, WindowListDelegate(controller, PlainMode::Supported)
 , _show(controller->uiShow())
 , _history(history)
 , _forumTopic(forumTopic)
@@ -181,18 +196,20 @@ ScheduledWidget::ScheduledWidget(
 		_scroll->updateBars();
 	}, _scroll->lifetime());
 
-	Window::ChatThemeValueFromPeer(
-		controller,
-		history->peer
-	) | rpl::on_next([=](std::shared_ptr<Ui::ChatTheme> &&theme) {
+	rpl::combine(
+		Window::ChatThemeValueFromPeer(controller, history->peer),
+		listBubblelessIncomingValue()
+	) | rpl::on_next([=](std::shared_ptr<Ui::ChatTheme> theme, bool) {
 		_theme = std::move(theme);
-		controller->setChatStyleTheme(_theme);
+		refreshChatStyle(_theme);
+		refreshBottomShadow();
+		update();
 	}, lifetime());
 
 	if (_forumTopic) {
 		_forumTopic->destroyed(
 		) | rpl::on_next([=] {
-			controller->showBackFromStack();
+			topicDestroyed();
 		}, lifetime());
 	}
 
@@ -278,7 +295,23 @@ ScheduledWidget::ScheduledWidget(
 	Window::SetupSwipeBackSection(this, _scroll, _inner);
 }
 
-ScheduledWidget::~ScheduledWidget() = default;
+ScheduledWidget::~ScheduledWidget() {
+	if (const auto box = _sendFilesBox.data()) {
+		box->closeBox();
+	}
+	_composeControls->closeSendAsFileBox();
+	_composeControls->cancelSendWithAiStyle();
+}
+
+void ScheduledWidget::topicDestroyed() {
+	const auto window = &controller()->window();
+	const auto id = controller()->windowId();
+	if (id.chat() == _forumTopic) {
+		Core::App().closeWindow(window);
+		return;
+	}
+	showHistoryAfterThreadDestroyed(_history);
+}
 
 void ScheduledWidget::setupComposeControls() {
 	auto writeRestriction = _forumTopic
@@ -373,6 +406,7 @@ void ScheduledWidget::setupComposeControls() {
 		}();
 	_composeControls->setHistory({
 		.history = _history.get(),
+		.lookupView = _inner->viewLookup(),
 		.sendActionFactory = [=] { return prepareSendAction({}); },
 		.writeRestriction = std::move(writeRestriction),
 	});
@@ -392,8 +426,8 @@ void ScheduledWidget::setupComposeControls() {
 	}, lifetime());
 
 	_composeControls->sendRequests(
-	) | rpl::on_next([=] {
-		send();
+	) | rpl::on_next([=](Api::SendOptions options) {
+		sendScheduled({ .skipAiRewrite = options.skipAiRewrite });
 	}, lifetime());
 
 	_composeControls->sendVoiceRequests(
@@ -411,10 +445,13 @@ void ScheduledWidget::setupComposeControls() {
 	) | rpl::on_next([=](auto data) {
 		if (const auto item = session().data().message(data.fullId)) {
 			if (item->isScheduled()) {
-				const auto spoiler = data.spoilered;
 				auto &options = data.options;
 				options.scheduleRepeatPeriod = item->scheduleRepeatPeriod();
-				edit(item, options, saveEditMsgRequestId, spoiler);
+				edit(
+					item,
+					options,
+					saveEditMsgRequestId,
+					std::move(data.media));
 			}
 		}
 	}, lifetime());
@@ -446,8 +483,16 @@ void ScheduledWidget::setupComposeControls() {
 			messageToSend.textWithTags = data.caption;
 			sendExistingDocument(document, std::move(messageToSend));
 		});
-		controller()->show(
-			PrepareScheduleBox(this, _show, sendMenuDetails(), callback));
+		if (data.options.scheduled) {
+			callback(data.options);
+		} else {
+			controller()->show(PrepareScheduleBox(
+				this,
+				_show,
+				sendMenuDetails(),
+				callback,
+				data.options));
+		}
 	}, lifetime());
 
 	_composeControls->photoChosen(
@@ -476,16 +521,19 @@ void ScheduledWidget::setupComposeControls() {
 		_composeControls->scrollKeyEvents(),
 		_inner->scrollKeyEvents()
 	) | rpl::on_next([=](not_null<QKeyEvent*> e) {
+		Tgw::ListScroll::Input(_inner.data());
 		_scroll->keyPressEvent(e);
 	}, lifetime());
 
 	_composeControls->editLastMessageRequests(
 	) | rpl::on_next([=](not_null<QKeyEvent*> e) {
 		if (!_inner->lastMessageEditRequestNotify()) {
+			Tgw::ListScroll::Input(_inner.data());
 			_scroll->keyPressEvent(e);
 		}
 	}, lifetime());
 
+	_composeControls->setPasteToastParent(_scroll.data());
 	_composeControls->setMimeDataHook([=](
 		not_null<const QMimeData*> data,
 		Ui::InputField::MimeAction action) {
@@ -555,6 +603,25 @@ bool ScheduledWidget::confirmSendingFiles(
 	const auto premium = controller()->session().user()->isPremium();
 
 	if (const auto urls = Core::ReadMimeUrls(data); !urls.empty()) {
+		const auto folder = Storage::SingleFolderPath(urls);
+		if (!folder.isEmpty()) {
+			if (overrideSendImagesAsPhotos == false
+				&& !_composeControls->isEditingMessage()) {
+				const auto files = Storage::FolderFilesForSending(folder);
+				if (!files.isEmpty()) {
+					auto list = Storage::PrepareMediaList(
+						files,
+						st::sendMediaPreviewSize,
+						premium);
+					confirmSendingFiles(std::move(list), QString());
+				}
+			} else {
+				auto list = Ui::PreparedList();
+				list.files.push_back(Storage::PrepareFolderArchive(folder));
+				confirmSendingFiles(std::move(list), QString());
+			}
+			return true;
+		}
 		auto list = Storage::PrepareMediaList(
 			urls,
 			st::sendMediaPreviewSize,
@@ -598,8 +665,8 @@ bool ScheduledWidget::confirmSendingFiles(
 		(CanScheduleUntilOnline(_history->peer)
 			? Api::SendType::ScheduledToUser
 			: Api::SendType::Scheduled),
-		SendMenu::Details(),
-		[=](const TextWithTags &text) { _composeControls->setText(text); });
+		SendMenu::Details());
+	_sendFilesBox = box.data();
 
 	box->setConfirmedCallback(crl::guard(this, [=](
 			std::shared_ptr<Ui::PreparedBundle> bundle,
@@ -623,6 +690,18 @@ void ScheduledWidget::sendingFilesConfirmed(
 		std::shared_ptr<Ui::PreparedBundle> bundle,
 		Api::SendOptions options) {
 	if (showSendingFilesError(*bundle)) {
+		return;
+	}
+	if (!options.scheduled) {
+		const auto callback = [=](Api::SendOptions chosen) {
+			sendingFilesConfirmed(bundle, chosen);
+		};
+		controller()->show(PrepareScheduleBox(
+			this,
+			_show,
+			sendMenuDetails(),
+			callback,
+			options));
 		return;
 	}
 	const auto compress = bundle->way.sendImagesAsPhotos();
@@ -716,12 +795,11 @@ Api::SendAction ScheduledWidget::prepareSendAction(
 	return result;
 }
 
-void ScheduledWidget::send() {
-	const auto textWithTags = _composeControls->getTextWithAppliedMarkdown();
-	if (textWithTags.text.isEmpty() && !_composeControls->readyToForward()) {
-		return;
+bool ScheduledWidget::showSendMessageError(
+		const TextWithTags &textWithTags) const {
+	if (_composeControls->showEphemeralScheduleError(textWithTags.text)) {
+		return true;
 	}
-
 	const auto error = GetErrorForSending(
 		_history->peer,
 		{
@@ -734,20 +812,56 @@ void ScheduledWidget::send() {
 			.text = &textWithTags,
 			.ignoreSlowmodeCountdown = true,
 		});
-	if (error) {
-		Data::ShowSendErrorToast(controller(), _history->peer, error);
+	if (!error) {
+		return false;
+	}
+	Data::ShowSendErrorToast(controller(), _history->peer, error);
+	return true;
+}
+
+void ScheduledWidget::sendScheduled(Api::SendOptions initialOptions) {
+	const auto textWithTags = _composeControls->getTextWithAppliedMarkdown();
+	if (textWithTags.text.isEmpty() && !_composeControls->readyToForward()) {
+		return;
+	} else if (showSendMessageError(textWithTags)) {
 		return;
 	}
 	const auto callback = [=](Api::SendOptions options) { send(options); };
-	controller()->show(
-		PrepareScheduleBox(this, _show, sendMenuDetails(), callback));
+	controller()->show(PrepareScheduleBox(
+		this,
+		_show,
+		sendMenuDetails(),
+		callback,
+		initialOptions));
 }
 
 void ScheduledWidget::send(Api::SendOptions options) {
+	options.fromStickerSet = _composeControls->hasEmojiFromPack();
+	const auto intercepted = _composeControls->interceptSendWithAiStyle(
+		options,
+		[=] {
+			return showSendMessageError(
+				_composeControls->getTextWithAppliedMarkdown());
+		},
+		[=](TextWithTags result, Api::SendOptions chosen) {
+			sendTextWithTags(std::move(result), chosen);
+		});
+	if (intercepted) {
+		return;
+	}
+	sendTextWithTags(_composeControls->getTextWithAppliedMarkdown(), options);
+}
+
+void ScheduledWidget::sendTextWithTags(
+		TextWithTags textWithTags,
+		Api::SendOptions options) {
+	if (showSendMessageError(textWithTags)) {
+		return;
+	}
 	const auto webPageDraft = _composeControls->webPageDraft();
 
 	auto message = Api::MessageToSend(prepareSendAction(options));
-	message.textWithTags = _composeControls->getTextWithAppliedMarkdown();
+	message.textWithTags = std::move(textWithTags);
 	message.webPage = webPageDraft;
 
 	session().api().sendMessage(std::move(message));
@@ -780,15 +894,17 @@ void ScheduledWidget::sendVoice(
 		data.waveform,
 		data.duration,
 		data.video,
+		data.videoSource,
+		data.transcription,
 		prepareSendAction(options));
-	_composeControls->clearListenState();
+	_composeControls->clearListenState(data.preview);
 }
 
 void ScheduledWidget::edit(
 		not_null<HistoryItem*> item,
 		Api::SendOptions options,
 		mtpRequestId *const saveEditMsgRequestId,
-		bool spoilered) {
+		Api::MediaEdit mediaEdit) {
 	if (*saveEditMsgRequestId) {
 		return;
 	}
@@ -838,7 +954,10 @@ void ScheduledWidget::edit(
 			*saveEditMsgRequestId = 0;
 		}
 
-		if (ranges::contains(Api::kDefaultEditMessagesErrors, error)) {
+		if (error == Api::kAlbumOrderFailed) {
+			controller()->showToast(
+				tr::lng_unconfirmed_auth_review_failed(tr::now));
+		} else if (ranges::contains(Api::kDefaultEditMessagesErrors, error)) {
 			controller()->showToast(tr::lng_edit_error(tr::now));
 		} else if (error == u"MESSAGE_NOT_MODIFIED"_q) {
 			_composeControls->cancelEditMessage();
@@ -858,7 +977,7 @@ void ScheduledWidget::edit(
 		options,
 		crl::guard(this, done),
 		crl::guard(this, fail),
-		spoilered);
+		mediaEdit);
 
 	_composeControls->hidePanelsAnimated();
 	_composeControls->focus();
@@ -879,6 +998,7 @@ bool ScheduledWidget::sendExistingDocument(
 
 	Api::SendExistingDocument(std::move(messageToSend), document);
 
+	_composeControls->clearFieldAfterStickerSend();
 	_composeControls->hidePanelsAnimated();
 	_composeControls->focus();
 	return true;
@@ -1023,6 +1143,14 @@ void ScheduledWidget::updateAdaptiveLayout() {
 	_topBarShadow->moveToLeft(
 		controller()->adaptive().isOneColumn() ? 0 : st::lineWidth,
 		_topBar->height());
+	refreshBottomShadow();
+}
+
+void ScheduledWidget::refreshBottomShadow() {
+	updateBottomShadow(_bottomShadow, this, _scroll->geometry());
+	if (_bottomShadow) {
+		_bottomShadow->stackUnder(_topBar.data());
+	}
 }
 
 not_null<History*> ScheduledWidget::history() const {
@@ -1044,7 +1172,7 @@ QPixmap ScheduledWidget::grabForShowAnimation(const Window::SectionSlideParams &
 	_topBar->updateControlsVisibility();
 	if (params.withTopBarShadow) _topBarShadow->hide();
 	_composeControls->showForGrab();
-	auto result = Ui::GrabWidget(this);
+	auto result = grabWithChatStyle(this, _theme);
 	if (params.withTopBarShadow) _topBarShadow->show();
 	return result;
 }
@@ -1094,19 +1222,27 @@ bool ScheduledWidget::returnTabbedSelector() {
 }
 
 std::shared_ptr<Window::SectionMemento> ScheduledWidget::createMemento() {
+	auto result = createIdentityMementoTyped();
+	saveState(result.get());
+	return result;
+}
+
+auto ScheduledWidget::createIdentityMemento()
+-> std::shared_ptr<Window::SectionMemento> {
+	return createIdentityMementoTyped();
+}
+
+auto ScheduledWidget::createIdentityMementoTyped()
+-> std::shared_ptr<ScheduledMemento> {
 	if (_forumTopic) {
 		if (const auto forum = history()->asForum()) {
 			const auto rootId = _forumTopic->topicRootId();
 			if (const auto topic = forum->topicFor(rootId)) {
-				auto result = std::make_shared<ScheduledMemento>(topic);
-				saveState(result.get());
-				return result;
+				return std::make_shared<ScheduledMemento>(topic);
 			}
 		}
 	}
-	auto result = std::make_shared<ScheduledMemento>(history());
-	saveState(result.get());
-	return result;
+	return std::make_shared<ScheduledMemento>(history());
 }
 
 void ScheduledWidget::saveState(not_null<ScheduledMemento*> memento) {
@@ -1162,6 +1298,7 @@ void ScheduledWidget::updateControlsGeometry() {
 		_inner->resizeToWidth(scrollSize.width(), _scroll->height());
 		_skipScrollEvent = false;
 	}
+	refreshBottomShadow();
 	if (!_scroll->isHidden()) {
 		if (newScrollTop) {
 			_scroll->scrollToY(*newScrollTop);
@@ -1188,8 +1325,7 @@ void ScheduledWidget::paintEvent(QPaintEvent *e) {
 	//auto ms = crl::now();
 	//_historyDownShown.step(ms);
 
-	const auto clip = e->rect();
-	SectionWidget::PaintBackground(controller(), _theme.get(), this, clip);
+	paintChatBackground(this, _theme.get(), e->rect());
 }
 
 void ScheduledWidget::onScroll() {
@@ -1363,6 +1499,7 @@ void ScheduledWidget::showAnimatedHook(
 }
 
 void ScheduledWidget::showFinishedHook() {
+	applyChatStyle(_theme);
 	_topBar->setAnimatingMode(false);
 	_composeControls->showFinished();
 	_inner->showFinished();
@@ -1554,9 +1691,16 @@ bool ScheduledWidget::showMessage(
 		}
 		return nullptr;
 	}();
-	showAtPosition(
-		message->position(),
-		originItem ? originItem->fullId() : FullMsgId());
+	const auto position = message->position();
+	const auto originId = originItem ? originItem->fullId() : FullMsgId();
+	if (params.highlight.richQuote) {
+		_inner->showAtPosition(
+			position,
+			params,
+			_cornerButtons.doneJumpFrom(position.fullId, originId));
+	} else {
+		showAtPosition(position, originId);
+	}
 	return true;
 }
 
@@ -1572,6 +1716,13 @@ Window::SectionActionResult ScheduledWidget::sendBotCommand(
 void ScheduledWidget::listSendBotCommand(
 		const QString &command,
 		const FullMsgId &context) {
+	const auto wrapped = Bot::WrapCommandInChat(
+		_history->peer,
+		command,
+		context);
+	if (_composeControls->showEphemeralScheduleError(wrapped)) {
+		return;
+	}
 	const auto callback = [=](Api::SendOptions options) {
 		const auto text = Bot::WrapCommandInChat(
 			_history->peer,
@@ -1666,7 +1817,7 @@ void ScheduledWidget::listOpenDocument(
 }
 
 void ScheduledWidget::listPaintEmpty(
-	Painter &p,
+	QPainter &p,
 	const Ui::ChatPaintContext &context) {
 }
 
@@ -1713,7 +1864,9 @@ void ScheduledWidget::setupDragArea() {
 		this,
 		[=](auto d) { return _history && !_composeControls->isRecording(); },
 		nullptr,
-		[=] { updateControlsGeometry(); });
+		[=] { updateControlsGeometry(); },
+		nullptr,
+		[=] { return _composeControls->isEditingMessage(); });
 
 	const auto droppedCallback = [=](bool overrideSendImagesAsPhotos) {
 		return [=](const QMimeData *data) {
@@ -1723,6 +1876,15 @@ void ScheduledWidget::setupDragArea() {
 	};
 	areas.document->setDroppedCallback(droppedCallback(false));
 	areas.photo->setDroppedCallback(droppedCallback(true));
+	areas.photo->setArchiveDroppedCallback([=](const QMimeData *data) {
+		const auto urls = Core::ReadMimeUrls(data);
+		if (!urls.isEmpty()) {
+			auto list = Ui::PreparedList();
+			list.files.push_back(Storage::PrepareFilesArchive(urls));
+			confirmSendingFiles(std::move(list), QString());
+		}
+		Window::ActivateWindow(controller());
+	});
 }
 
 bool ShowScheduledVideoPublished(

@@ -11,6 +11,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "api/api_text_entities.h"
 #include "apiwrap.h"
 #include "base/event_filter.h"
+#include "boxes/message_video_edit.h"
 #include "boxes/premium_limits_box.h"
 #include "boxes/premium_preview_box.h"
 #include "boxes/send_files_box.h"
@@ -23,31 +24,30 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "core/core_settings.h"
 #include "core/file_utilities.h"
 #include "core/mime_type.h"
+#include "data/stickers/data_custom_emoji.h"
+#include "data/stickers/data_stickers.h"
 #include "data/data_document.h"
 #include "data/data_photo_media.h"
-#include "data/data_session.h"
-#include "data/data_user.h"
 #include "data/data_premium_limits.h"
-#include "data/stickers/data_stickers.h"
-#include "data/stickers/data_custom_emoji.h"
+#include "data/data_session.h"
+#include "editor/video/video_editor_layer.h"
 #include "editor/editor_layer_widget.h"
 #include "editor/photo_editor.h"
 #include "editor/photo_editor_layer_widget.h"
+#include "editor/video_cover.h"
+#include "history/view/controls/history_view_compose_ai_button.h"
+#include "history/history.h"
 #include "history/history_drag_area.h"
 #include "history/history_item.h"
-#include "history/history.h"
-#include "history/view/controls/history_view_compose_ai_button.h"
+#include "history/history_item_components.h"
 #include "lang/lang_keys.h"
-#include "menu/menu_checked_action.h"
 #include "main/main_session.h"
 #include "main/main_session_settings.h"
 #include "mainwidget.h" // controller->content() -> QWidget*
+#include "menu/menu_checked_action.h"
 #include "menu/menu_send.h"
-#include "mtproto/mtproto_config.h"
-#include "platform/platform_specific.h"
 #include "storage/localimageloader.h" // SendMediaType
 #include "storage/storage_media_prepare.h"
-#include "ui/boxes/confirm_box.h"
 #include "ui/chat/attach/attach_item_single_file_preview.h"
 #include "ui/chat/attach/attach_item_single_media_preview.h"
 #include "ui/chat/attach/attach_single_file_preview.h"
@@ -56,16 +56,16 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "ui/controls/emoji_button.h"
 #include "ui/effects/scroll_content_shadow.h"
 #include "ui/image/image.h"
-#include "ui/toast/toast.h"
-#include "ui/painter.h"
-#include "ui/ui_utility.h"
-#include "ui/widgets/checkbox.h"
 #include "ui/widgets/fields/input_field.h"
+#include "ui/widgets/checkbox.h"
 #include "ui/widgets/popup_menu.h"
 #include "ui/widgets/scroll_area.h"
 #include "ui/wrap/slide_wrap.h"
 #include "ui/wrap/vertical_layout.h"
+#include "ui/painter.h"
+#include "ui/ui_utility.h"
 #include "window/window_session_controller.h"
+
 #include "styles/style_boxes.h"
 #include "styles/style_chat_helpers.h"
 #include "styles/style_layers.h"
@@ -295,6 +295,10 @@ void EditCaptionBox::StartMediaReplace(
 		return;
 	}
 	const auto show = [=](Ui::PreparedList &&list) mutable {
+		const auto item = session->data().message(itemId);
+		if (!item || !item->allowsEditMedia()) {
+			return;
+		}
 		controller->show(Box<EditCaptionBox>(
 			controller,
 			item,
@@ -360,7 +364,7 @@ void EditCaptionBox::StartMediaReplace(
 	}
 }
 
-void EditCaptionBox::StartPhotoEdit(
+void EditCaptionBox::StartMediaEdit(
 		not_null<Window::SessionController*> controller,
 		std::shared_ptr<Data::PhotoMedia> media,
 		FullMsgId itemId,
@@ -374,26 +378,34 @@ void EditCaptionBox::StartPhotoEdit(
 	if (!item) {
 		return;
 	}
-	EditPhotoImage(
+	const auto done = crl::guard(
 		controller,
-		media,
-		spoilered,
-		PhotoSideLimit(true),
 		[=](Ui::PreparedList &&list) mutable {
 			const auto item = session->data().message(itemId);
-			if (!item) {
+			if (!item || !item->allowsEditMedia()) {
 				return;
 			}
-			controller->show(Box<EditCaptionBox>(
-				controller,
-				item,
-				std::move(text),
-				suggest,
-				spoilered,
-				invertCaption,
-				std::move(list),
-				std::move(saved)));
+			controller->show(
+				Box<EditCaptionBox>(
+					controller,
+					item,
+					std::move(text),
+					suggest,
+					spoilered,
+					invertCaption,
+					std::move(list),
+					std::move(saved)));
 		});
+	if (media) {
+		EditPhotoImage(
+			controller,
+			std::move(media),
+			spoilered,
+			PhotoSideLimit(true),
+			done);
+	} else {
+		EditMessageVideo(controller, itemId, done);
+	}
 }
 
 void EditCaptionBox::showFinished() {
@@ -513,6 +525,7 @@ void EditCaptionBox::rebuildPreview() {
 		if (media && !_asFile) {
 			media->setSendWay(currentSendWay());
 			media->setCanShowHighQualityBadge(file.canUseHighQualityPhoto());
+			media->setCanShowAnimatedBadge(false);
 			_content.reset(media);
 		} else {
 			_content.reset(Ui::CreateChild<Ui::SingleFilePreview>(
@@ -690,8 +703,9 @@ void EditCaptionBox::setInitialText() {
 	_field->setTextCursor(cursor);
 
 	_checkChangedTimer.setCallback([=] {
-		if (_field->getTextWithAppliedMarkdown() == _initialText
-			&& _preparedList.files.empty()) {
+		if (_preparedList.files.empty()
+			&& _field->getTextWithAppliedMarkdown(_initialText.text)
+				== _initialText) {
 			setCloseByOutsideClick(true);
 		}
 	});
@@ -703,22 +717,21 @@ void EditCaptionBox::setInitialText() {
 }
 
 void EditCaptionBox::setupControls() {
-	auto hintLabelToggleOn = _previewRebuilds.events_starting_with(
-		{}
-	) | rpl::map([=] {
-		return _isPhoto
-			&& !_asFile
-			&& _controller->session().settings().photoEditorHintShown();
-	});
-
-	_controls->add(object_ptr<Ui::SlideWrap<Ui::FlatLabel>>(
-		this,
-		object_ptr<Ui::FlatLabel>(
+	const auto hint = _controls->add(
+		object_ptr<Ui::SlideWrap<Ui::FlatLabel>>(
 			this,
-			tr::lng_edit_photo_editor_hint(tr::now),
-			st::editMediaHintLabel),
-		st::editMediaLabelMargins)
-	)->toggleOn(std::move(hintLabelToggleOn), anim::type::instant);
+			object_ptr<Ui::FlatLabel>(this, st::editMediaHintLabel),
+			st::editMediaLabelMargins));
+	_previewRebuilds.events_starting_with({}) | rpl::on_next([=] {
+		const auto session = &_controller->session();
+		const auto text = _asFile
+			? QString()
+			: (_isPhoto && session->settings().photoEditorHintShown())
+			? tr::lng_edit_photo_editor_hint(tr::now)
+			: _videoEditorHint.text(session, _preparedList);
+		hint->entity()->setText(text);
+		hint->toggle(!text.isEmpty(), anim::type::instant);
+	}, hint->lifetime());
 
 	_controls->add(object_ptr<Ui::SlideWrap<Ui::Checkbox>>(
 		this,
@@ -779,8 +792,15 @@ void EditCaptionBox::showMenu(QPoint globalPos, bool forceTopRight) {
 	const auto canDraw = !_preparedList.files.empty()
 		? (_preparedList.files.front().type == Type::Photo)
 		: (_isPhoto && !_asFile);
+	const auto canEditVideo = !_asFile
+		&& !_preparedList.files.empty()
+		&& _preparedList.files.front().canEditVideo();
 	if (canDraw) {
 		_previewMenu->addAction(tr::lng_context_draw(tr::now), [=] {
+			_photoEditorOpens.fire({});
+		}, &st::menuIconDraw);
+	} else if (canEditVideo) {
+		_previewMenu->addAction(tr::lng_context_edit_video(tr::now), [=] {
 			_photoEditorOpens.fire({});
 		}, &st::menuIconDraw);
 	}
@@ -813,9 +833,16 @@ void EditCaptionBox::showMenu(QPoint globalPos, bool forceTopRight) {
 				spoilered);
 		}
 		if (_isVideo && !_preparedList.files.empty()) {
-			_previewMenu->addAction(tr::lng_context_edit_cover(tr::now), [=] {
-				setupEditCoverHandler();
-			}, &st::menuIconEdit);
+			const auto edit = [=](Editor::CoverSource source) {
+				Editor::EditPreparedVideoCover(
+					this,
+					_controller->uiShow(),
+					source,
+					&_preparedList,
+					0,
+					[=] { rebuildPreview(); });
+			};
+			SendMenu::AddEditCoverAction(_previewMenu.get(), edit);
 			if (_preparedList.files.front().videoCover != nullptr) {
 				_previewMenu->addAction(
 					tr::lng_context_clear_cover(tr::now),
@@ -837,16 +864,20 @@ void EditCaptionBox::renameCurrentFile() {
 	}
 	const auto &file = _preparedList.files.front();
 	const auto allowExtensionEdit = file.path.isEmpty();
-	_controller->show(Box(RenameFileBox, file.displayName, allowExtensionEdit, [=](
-			QString displayName) {
-		_preparedList.files.front().displayName = displayName;
-		if (const auto filePreview = dynamic_cast<Ui::AbstractSingleFilePreview*>(
-				_content.get())) {
-			filePreview->setDisplayName(displayName);
-		} else {
-			rebuildPreview();
-		}
-	}));
+	_controller->show(Box(
+		RenameFileBox,
+		file.displayName,
+		allowExtensionEdit,
+		crl::guard(this, [=](QString displayName) {
+			_preparedList.files.front().displayName = displayName;
+			if (const auto filePreview
+				= dynamic_cast<Ui::AbstractSingleFilePreview*>(
+					_content.get())) {
+				filePreview->setDisplayName(displayName);
+			} else {
+				rebuildPreview();
+			}
+		})));
 }
 
 void EditCaptionBox::setupPhotoEditorEventHandler() {
@@ -857,7 +888,25 @@ void EditCaptionBox::setupPhotoEditorEventHandler() {
 			&& (!_photoMedia
 				|| !_photoMedia->image(Data::PhotoSize::Large))) {
 			return;
-		} else if (!*openedOnce) {
+		}
+		if (!_preparedList.files.empty()
+			&& _preparedList.files.front().canEditVideo()) {
+			_videoEditorHint.opened(&controller->session());
+			Editor::OpenWithPreparedVideoFile(
+				this,
+				controller->uiShow(),
+				&_preparedList,
+				0,
+				st::sendMediaPreviewSize,
+				[=](bool ok) {
+					if (ok) {
+						rebuildPreview();
+					}
+				},
+				PhotoSideLimit(true));
+			return;
+		}
+		if (!*openedOnce) {
 			*openedOnce = true;
 			controller->session().settings().incrementPhotoEditorHintShown();
 			controller->session().saveSettings();
@@ -872,7 +921,11 @@ void EditCaptionBox::setupPhotoEditorEventHandler() {
 				controller->uiShow(),
 				&_preparedList.files.front(),
 				st::sendMediaPreviewSize,
-				[=](bool ok) { if (ok) rebuildPreview(); },
+				[=](bool ok) {
+					if (ok) {
+						rebuildPreview();
+					}
+				},
 				PhotoSideLimit(true));
 		} else {
 			EditPhotoImage(
@@ -885,81 +938,6 @@ void EditCaptionBox::setupPhotoEditorEventHandler() {
 				});
 		}
 	}, lifetime());
-}
-
-void EditCaptionBox::setupEditCoverHandler() {
-	if (_preparedList.files.empty()) {
-		return;
-	}
-	const auto &file = _preparedList.files.front();
-	if (!file.isVideoFile()) {
-		return;
-	}
-	const auto show = _controller->uiShow();
-	const auto replace = [=](Ui::PreparedList list) {
-		if (list.files.empty()) {
-			return;
-		}
-		auto &entry = _preparedList.files.front();
-		const auto video = entry.information
-			? std::get_if<Ui::PreparedFileInformation::Video>(
-				&entry.information->media)
-			: nullptr;
-		if (!video) {
-			return;
-		}
-		auto old = std::shared_ptr<Ui::PreparedFile>(
-			std::move(entry.videoCover));
-		entry.videoCover = std::make_unique<Ui::PreparedFile>(
-			std::move(list.files.front()));
-		Editor::OpenWithPreparedFile(
-			this,
-			show,
-			entry.videoCover.get(),
-			st::sendMediaPreviewSize,
-			crl::guard(this, [=](bool ok) {
-				if (!ok) {
-					_preparedList.files.front().videoCover = old
-						? std::make_unique<Ui::PreparedFile>(
-							std::move(*old))
-						: nullptr;
-				}
-				rebuildPreview();
-			}),
-			PhotoSideLimit(true),
-			video->thumbnail.size());
-	};
-	const auto checkResult = [=](const Ui::PreparedList &list) {
-		if (list.files.empty()) {
-			return true;
-		}
-		if (list.files.front().type != Ui::PreparedFile::Type::Photo) {
-			show->showToast(tr::lng_choose_cover_bad(tr::now));
-			return false;
-		}
-		return true;
-	};
-	const auto callback = [=](FileDialog::OpenResult &&result) {
-		const auto premium = show->session().premium();
-		const auto showError = [=](tr::phrase<> t) {
-			show->showToast(t(tr::now));
-		};
-		auto list = Storage::PreparedFileFromFilesDialog(
-			std::move(result),
-			checkResult,
-			showError,
-			st::sendMediaPreviewSize,
-			premium);
-		if (list) {
-			replace(std::move(*list));
-		}
-	};
-
-	FileDialog::GetOpenPath(
-		this,
-		tr::lng_choose_cover(tr::now),
-		FileDialog::ImagesFilter(),
-		crl::guard(this, callback));
 }
 
 void EditCaptionBox::setupClearCoverHandler() {
@@ -985,6 +963,9 @@ void EditCaptionBox::setupDragArea() {
 			|| state == DragState::Image
 			|| state == DragState::MediaFiles)
 			? (_asFile ? DragState::Files : DragState::Image)
+			: (state == DragState::Folder
+				|| state == DragState::FilesArchive)
+			? DragState::None
 			: state;
 	};
 	const auto areas = DragArea::SetupDragAreaToContainer(
@@ -1090,6 +1071,7 @@ bool EditCaptionBox::setPreparedList(Ui::PreparedList &&list) {
 		if (const auto video = std::get_if<Video>(
 				&file->information->media)) {
 			video->isGifv = false;
+			video->modifications.gif = false;
 		}
 	}
 	if (invalidForAlbum) {
@@ -1160,12 +1142,13 @@ int EditCaptionBox::errorTopSkip() const {
 void EditCaptionBox::paintEvent(QPaintEvent *e) {
 	BoxContent::paintEvent(e);
 
-	Painter p(this);
+	auto p = QPainter(this);
 
 	if (!_error.isEmpty()) {
 		p.setFont(st::normalFont);
 		p.setPen(st::boxTextFgError);
-		p.drawTextLeft(
+		Ui::DrawTextLeft(
+			p,
 			_field->x(),
 			_field->y() + _field->height() + errorTopSkip(),
 			width(),
@@ -1251,7 +1234,7 @@ void EditCaptionBox::applyChanges() {
 	}
 }
 
-void EditCaptionBox::save() {
+void EditCaptionBox::save(int starsApproved) {
 	if (_saveRequestId) {
 		return;
 	}
@@ -1264,7 +1247,8 @@ void EditCaptionBox::save() {
 		return;
 	}
 
-	const auto textWithTags = _field->getTextWithAppliedMarkdown();
+	auto textWithTags = _field->getTextWithAppliedMarkdown(
+		item->originalText().text);
 	if (!validateLength(textWithTags.text)) {
 		return;
 	}
@@ -1287,6 +1271,19 @@ void EditCaptionBox::save() {
 			update();
 			return;
 		}
+		options.starsApproved = starsApproved;
+		if (item->computeSuggestionActions()
+				== SuggestionActions::AcceptAndDecline) {
+			const auto checked = _sendPayment.check(
+				_controller,
+				item->history()->peer,
+				options,
+				1,
+				crl::guard(this, [=](int approved) { save(approved); }));
+			if (!checked) {
+				return;
+			}
+		}
 		auto action = Api::SendAction(item->history(), options);
 		action.replaceMediaOf = item->fullId().msg;
 
@@ -1303,7 +1300,7 @@ void EditCaptionBox::save() {
 		_controller->session().api().editMedia(
 			std::move(_preparedList),
 			(compressed ? SendMediaType::Photo : SendMediaType::File),
-			_field->getTextWithAppliedMarkdown(),
+			std::move(textWithTags),
 			action);
 		closeAfterSave();
 		return;

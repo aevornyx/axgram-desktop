@@ -58,6 +58,7 @@ void RemoveQuarantineFromBundle(NSString *path) {
 	RemoveQuarantineAttribute(path);
 	RemoveQuarantineAttribute([path stringByAppendingString:@"/Contents/MacOS/AxGram"]);
 	RemoveQuarantineAttribute([path stringByAppendingString:@"/Contents/Helpers/crashpad_handler"]);
+	RemoveQuarantineAttribute([path stringByAppendingString:@"/Contents/Helpers/TelegramWidgetHelper"]);
 	RemoveQuarantineAttribute([path stringByAppendingString:@"/Contents/Frameworks/Updater"]);
 }
 
@@ -127,12 +128,6 @@ int main(int argc, const char * argv[]) {
 		customWorkingDir = NO;
 	}
 	openLog();
-	NSMutableArray *argsArr = [[NSMutableArray alloc] initWithCapacity:argc];
-	for (int i = 0; i < argc; ++i) {
-		[argsArr addObject:[NSString stringWithUTF8String:argv[i]]];
-	}
-	writeLog([[NSArray arrayWithObjects:@"Arguments: '", [argsArr componentsJoinedByString:@"' '"], @"'..", nil] componentsJoinedByString:@""]);
-	if (key) writeLog([@"Key: " stringByAppendingString:key]);
 	if (toSettings) writeLog(@"To Settings!");
 
 	if (procId) {
@@ -253,7 +248,9 @@ int main(int argc, const char * argv[]) {
 	if (_debug) [args addObject:@"-debug"];
 	if (startInTray) [args addObject:@"-startintray"];
 	if (autoStart) [args addObject:@"-autostart"];
-	if (key) {
+	if ([key hasPrefix:@"-"]) {
+		[args addObject:[@"-key=" stringByAppendingString:key]];
+	} else if (key) {
 		[args addObject:@"-key"];
 		[args addObject:key];
 	}
@@ -261,7 +258,7 @@ int main(int argc, const char * argv[]) {
 		[args addObject:@"-workdir"];
 		[args addObject:workDir];
 	}
-	writeLog([[NSArray arrayWithObjects:@"Running application '", appPath, @"' with args '", [args componentsJoinedByString:@"' '"], @"'..", nil] componentsJoinedByString:@""]);
+	writeLog(@"Running application.");
 
 	for (int i = 0; i < 5; ++i) {
 		NSError *error = nil;

@@ -8,6 +8,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "export/view/export_view_settings.h"
 
 #include "export/output/export_output_abstract.h"
+#include "export/view/export_view_format_button.h"
 #include "export/view/export_view_panel_controller.h"
 #include "lang/lang_keys.h"
 #include "ui/widgets/checkbox.h"
@@ -20,10 +21,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "ui/wrap/slide_wrap.h"
 #include "ui/wrap/fade_wrap.h"
 #include "ui/layers/generic_box.h"
-#include "ui/text/text_utilities.h"
 #include "ui/boxes/calendar_box.h"
 #include "ui/boxes/choose_time.h"
-#include "platform/platform_specific.h"
 #include "core/application.h"
 #include "core/file_utilities.h"
 #include "base/unixtime.h"
@@ -37,9 +36,7 @@ namespace {
 
 constexpr auto kMegabyte = int64(1024) * 1024;
 
-[[nodiscard]] PeerId ReadPeerId(
-		not_null<Main::Session*> session,
-		const MTPInputPeer &data) {
+[[nodiscard]] PeerId ReadPeerId(PeerId self, const MTPInputPeer &data) {
 	return data.match([](const MTPDinputPeerUser &data) {
 		return peerFromUser(data.vuser_id().v);
 	}, [](const MTPDinputPeerUserFromMessage &data) {
@@ -51,7 +48,7 @@ constexpr auto kMegabyte = int64(1024) * 1024;
 	}, [](const MTPDinputPeerChannelFromMessage &data) {
 		return peerFromChannel(data.vchannel_id().v);
 	}, [&](const MTPDinputPeerSelf &data) {
-		return session->userPeerId();
+		return self;
 	}, [](const MTPDinputPeerEmpty &data) {
 		return PeerId(0);
 	});
@@ -67,33 +64,33 @@ constexpr auto kMegabyte = int64(1024) * 1024;
 	return (optionWidth + labelWidth <= available);
 }
 
-void ChooseFormatBox(
-		not_null<Ui::GenericBox*> box,
-		Output::Format format,
-		Fn<void(Output::Format)> done) {
-	using Format = Output::Format;
-	const auto group = std::make_shared<Ui::RadioenumGroup<Format>>(format);
-	const auto addFormatOption = [&](QString label, Format format) {
-		box->addRow(
-			object_ptr<Ui::Radioenum<Format>>(
-				box,
-				group,
-				format,
-				label,
-				st::defaultBoxCheckbox),
-			st::exportSettingPadding);
-	};
-	box->setTitle(tr::lng_export_option_choose_format());
-	addFormatOption(tr::lng_export_option_html(tr::now), Format::Html);
-	addFormatOption(tr::lng_export_option_json(tr::now), Format::Json);
-	addFormatOption(
-		tr::lng_export_option_html_and_json(tr::now),
-		Format::HtmlAndJson);
-	box->addButton(tr::lng_settings_save(), [=] { done(group->current()); });
-	box->addButton(tr::lng_cancel(), [=] { box->closeBox(); });
+} // namespace
+
+void SetExportTarget(
+		Settings &settings,
+		const PasswordCheckState &state,
+		PeerId self) {
+	const auto previous = ReadPeerId(self, settings.singlePeer);
+	if (previous != ReadPeerId(self, state.singlePeer)
+		|| settings.singleTopicRootId != state.singleTopicRootId) {
+		settings.singlePeerFrom = settings.singlePeerTill = 0;
+	}
+	settings.singlePeer = state.singlePeer;
+	settings.singleTopicRootId = state.singleTopicRootId;
+	settings.singleTopicTitle = state.singleTopicTitle;
 }
 
-} // namespace
+QDateTime WithExportTime(QDateTime date, TimeId seconds) {
+	Expects(seconds >= 0 && seconds < 86400);
+
+	const auto time = QTime(0, 0).addSecs(seconds);
+	const auto sameOffset = date.addSecs(date.time().secsTo(time));
+	if (sameOffset.date() == date.date() && sameOffset.time() == time) {
+		return sameOffset;
+	}
+	date.setTime(time);
+	return date;
+}
 
 int64 SizeLimitByIndex(int index) {
 	Expects(index >= 0 && index < kSizeValueCount);
@@ -127,7 +124,7 @@ SettingsWidget::SettingsWidget(
 	Settings data)
 : RpWidget(parent)
 , _session(session)
-, _singlePeerId(ReadPeerId(session, data.singlePeer))
+, _singlePeerId(ReadPeerId(session->userPeerId(), data.singlePeer))
 , _internal_data(std::move(data)) {
 	ResolveSettings(session, _internal_data);
 	setupContent();
@@ -222,6 +219,7 @@ void SettingsWidget::setupFullExportOptions(
 		container,
 		tr::lng_export_option_public_channels(tr::now),
 		Type::PublicChannels);
+	addLimitsLabel(container);
 }
 
 void SettingsWidget::setupMediaOptions(
@@ -275,7 +273,7 @@ void SettingsWidget::setupOtherOptions(
 void SettingsWidget::setupPathAndFormat(
 		not_null<Ui::VerticalLayout*> container) {
 	if (_singlePeerId != 0) {
-		addFormatAndLocationLabel(container);
+		addFormatAndLocation(container);
 		addLimitsLabel(container);
 		return;
 	}
@@ -334,27 +332,20 @@ void SettingsWidget::addLocationLabel(
 #endif // OS_MAC_STORE
 }
 
-void SettingsWidget::chooseFormat() {
-	const auto shared = std::make_shared<base::weak_qptr<Ui::GenericBox>>();
-	const auto callback = [=](Format format) {
-		changeData([&](Settings &data) {
-			data.format = format;
-		});
-		if (const auto strong = shared->get()) {
-			strong->closeBox();
-		}
-	};
-	auto box = Box(
-		ChooseFormatBox,
-		readData().format,
-		callback);
-	*shared = base::make_weak(box.data());
-	_showBoxCallback(std::move(box));
-}
-
-void SettingsWidget::addFormatAndLocationLabel(
+void SettingsWidget::addFormatAndLocation(
 		not_null<Ui::VerticalLayout*> container) {
-#ifndef OS_MAC_STORE
+#ifdef OS_MAC_STORE
+	container->add(
+		CreateFormatButton(
+			container,
+			value() | rpl::map([](const Settings &data) {
+				return data.format;
+			}) | rpl::distinct_until_changed(),
+			[=](Format format) {
+				changeData([&](Settings &data) { data.format = format; });
+			}),
+		st::exportLocationPadding);
+#else
 	auto pathLink = value() | rpl::map([](const Settings &data) {
 		return data.path;
 	}) | rpl::distinct_until_changed(
@@ -364,41 +355,27 @@ void SettingsWidget::addFormatAndLocationLabel(
 			? u"Downloads/"_q + File::DefaultDownloadPathFolder(_session)
 			: tr::lng_download_path_temp(tr::now)
 			: path;
-		return tr::link(
-			QDir::toNativeSeparators(text),
-			u"internal:edit_export_path"_q);
+		return tr::link(QDir::toNativeSeparators(text));
 	});
-	auto formatLink = value() | rpl::map([](const Settings &data) {
-		return data.format;
-	}) | rpl::distinct_until_changed(
-	) | rpl::map([](Format format) {
-		const auto text = (format == Format::Html)
-			? "HTML"
-			: (format == Format::Json)
-			? "JSON"
-			: tr::lng_export_option_html_and_json(tr::now);
-		return tr::link(text, u"internal:edit_format"_q);
-	});
-	const auto label = container->add(
-		object_ptr<Ui::FlatLabel>(
+	container->add(
+		CreateFormatAndLocation(
 			container,
+			value() | rpl::map([](const Settings &data) {
+				return data.format;
+			}) | rpl::distinct_until_changed(),
 			tr::lng_export_option_format_location(
 				lt_format,
-				std::move(formatLink),
+				rpl::single(tr::marked(QString(QChar(0xFFFC)))),
 				lt_path,
 				std::move(pathLink),
 				tr::marked),
-			st::exportLocationLabel),
+			[=](Format format) {
+				changeData([&](Settings &data) {
+					data.format = format;
+				});
+			},
+			[=] { chooseFolder(); }),
 		st::exportLocationPadding);
-	label->overrideLinkClickHandler([=](const QString &url) {
-		if (url == u"internal:edit_export_path"_q) {
-			chooseFolder();
-		} else if (url == u"internal:edit_format"_q) {
-			chooseFormat();
-		} else {
-			Unexpected("Click handler URL in export limits edit.");
-		}
-	});
 #endif // OS_MAC_STORE
 }
 
@@ -470,35 +447,22 @@ void SettingsWidget::addLimitsLabel(
 		std::move(fromLink),
 		lt_till,
 		std::move(tillLink),
-		tr::marked
-	) | rpl::after_next([=] {
-		container->resizeToWidth(container->width());
-	});
+		tr::marked);
 
 	const auto label = container->add(
 		object_ptr<Ui::FlatLabel>(
 			container,
 			std::move(datesText),
 			st::boxLabel),
-		st::exportLimitsPadding);
+		st::exportLimitsPadding,
+		style::al_justify);
 
-	const auto removeTime = [](TimeId dateTime) {
-		return base::unixtime::serialize(
-			QDateTime(
-				base::unixtime::parse(dateTime).date(),
-				QTime()));
-	};
-
-	const auto editTimeLimit = [=](Fn<TimeId()> now, Fn<void(TimeId)> done) {
+	const auto editTimeLimit = [=](TimeId current, Fn<void(TimeId)> done) {
+		const auto date = base::unixtime::parse(current);
 		_showBoxCallback(Box([=](not_null<Ui::GenericBox*> box) {
 			auto result = Ui::ChooseTimeWidget(
 				box->verticalLayout(),
-				[&] {
-					const auto time = base::unixtime::parse(now()).time();
-					return time.hour() * 3600
-						+ time.minute() * 60
-						+ time.second();
-				}(),
+				QTime(0, 0).secsTo(date.time()),
 				true);
 			const auto widget = box->addRow(std::move(result.widget));
 			const auto toSave = widget->lifetime().make_state<TimeId>(0);
@@ -508,7 +472,8 @@ void SettingsWidget::addLimitsLabel(
 				*toSave = t;
 			}, box->lifetime());
 			box->addButton(tr::lng_settings_save(), [=] {
-				done(*toSave);
+				const auto value = WithExportTime(date, *toSave);
+				done(base::unixtime::serialize(value));
 				box->closeBox();
 			});
 			box->addButton(tr::lng_cancel(), [=] {
@@ -520,81 +485,38 @@ void SettingsWidget::addLimitsLabel(
 
 	constexpr auto kOffset = 600;
 
+	const auto setFrom = [=](TimeId limit) {
+		changeData([&](Settings &settings) {
+			const auto till = settings.singlePeerTill;
+			settings.singlePeerFrom = (till && limit >= till)
+				? (till - kOffset)
+				: limit;
+		});
+	};
+	const auto setTill = [=](TimeId limit) {
+		changeData([&](Settings &settings) {
+			const auto from = settings.singlePeerFrom;
+			settings.singlePeerTill = (limit && limit <= from)
+				? (from + kOffset)
+				: limit;
+		});
+	};
 	label->overrideLinkClickHandler([=](const QString &url) {
+		const auto from = readData().singlePeerFrom;
+		const auto till = readData().singlePeerTill;
 		if (url == u"internal:edit_from"_q) {
-			const auto done = [=](TimeId limit) {
-				changeData([&](Settings &settings) {
-					settings.singlePeerFrom = limit;
-				});
-			};
 			editDateLimit(
-				readData().singlePeerFrom,
+				from,
 				0,
-				readData().singlePeerTill,
+				till,
 				tr::lng_export_from_beginning(),
-				done);
+				setFrom);
 		} else if (url == u"internal:edit_from_time"_q) {
-			const auto now = [=] {
-				auto result = TimeId(0);
-				changeData([&](Settings &settings) {
-					result = settings.singlePeerFrom;
-				});
-				return result;
-			};
-			const auto done = [=](TimeId time) {
-				changeData([&](Settings &settings) {
-					const auto result = time
-						+ removeTime(settings.singlePeerFrom);
-					if (result >= settings.singlePeerTill
-							&& settings.singlePeerTill) {
-						settings.singlePeerFrom = settings.singlePeerTill
-							- kOffset;
-					} else {
-						settings.singlePeerFrom = result;
-					}
-				});
-			};
-			editTimeLimit(now, done);
+			editTimeLimit(from, setFrom);
 		} else if (url == u"internal:edit_till"_q) {
-			const auto done = [=](TimeId limit) {
-				changeData([&](Settings &settings) {
-					if (limit <= settings.singlePeerFrom
-							&& settings.singlePeerFrom) {
-						settings.singlePeerTill = settings.singlePeerFrom
-							+ kOffset;
-					} else {
-						settings.singlePeerTill = limit;
-					}
-				});
-			};
-			editDateLimit(
-				readData().singlePeerTill,
-				readData().singlePeerFrom,
-				0,
-				tr::lng_export_till_end(),
-				done);
+			editDateLimit(till, from, 0, tr::lng_export_till_end(), setTill);
 		} else if (url == u"internal:edit_till_time"_q) {
-			const auto now = [=] {
-				auto result = TimeId(0);
-				changeData([&](Settings &settings) {
-					result = settings.singlePeerTill;
-				});
-				return result;
-			};
-			const auto done = [=](TimeId time) {
-				changeData([&](Settings &settings) {
-					const auto result = time
-						+ removeTime(settings.singlePeerTill);
-					if (result <= settings.singlePeerFrom
-							&& settings.singlePeerFrom) {
-						settings.singlePeerTill = settings.singlePeerFrom
-							+ kOffset;
-					} else {
-						settings.singlePeerTill = result;
-					}
-				});
-			};
-			editTimeLimit(now, done);
+			editTimeLimit(till, setTill);
 		} else {
 			Unexpected("Click handler URL in export limits edit.");
 		}
@@ -863,7 +785,9 @@ void SettingsWidget::addSizeSlider(
 		return data.media.sizeLimit;
 	}) | rpl::on_next([=](int64 sizeLimit) {
 		const auto limit = sizeLimit / kMegabyte;
-		const auto size = QString::number(limit) + " MB";
+		const auto size = QString::number(limit)
+			+ ' '
+			+ tr::lng_size_megabytes(tr::now);
 		const auto text = tr::lng_export_option_size_limit(
 			tr::now,
 			lt_size,

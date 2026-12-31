@@ -7,12 +7,16 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "ui/chat/chat_style.h"
 
+#include "ui/chat/chat_reaction_background.h"
 #include "ui/chat/chat_theme.h"
+#include "ui/chat/chat_theme_readability.h"
 #include "ui/image/image_prepare.h" // ImageRoundRadius
 #include "ui/text/text_custom_emoji.h"
 #include "ui/color_contrast.h"
 #include "ui/painter.h"
 #include "ui/ui_utility.h"
+#include "wallet/wallet_card_angle.h"
+
 #include "styles/style_chat.h"
 #include "styles/style_chat_style.h"
 #include "styles/style_dialogs.h"
@@ -189,7 +193,7 @@ int ColorPatternIndex(
 		return 0;
 	}
 	auto &data = (*indices.colors)[colorIndex];
-	auto &colors = dark ? data.dark : data.light;
+	const auto &colors = dark ? data.dark : data.light;
 	return colors[2] ? 2 : colors[1] ? 1 : 0;
 }
 
@@ -230,6 +234,9 @@ ChatStyle::ChatStyle(rpl::producer<ColorIndicesCompressed> colorIndices) {
 	make(_priceTagTextPalette, st::priceTagTextPalette);
 	make(_historyRepliesInvertedIcon, st::historyRepliesInvertedIcon);
 	make(_historyViewsInvertedIcon, st::historyViewsInvertedIcon);
+	make(
+		_historyForwardsInvertedIcon,
+		st::axHistoryForwardsInvertedIcon);
 	make(_historyViewsSendingIcon, st::historyViewsSendingIcon);
 	make(
 		_historyViewsSendingInvertedIcon,
@@ -399,6 +406,12 @@ ChatStyle::ChatStyle(rpl::producer<ColorIndicesCompressed> colorIndices) {
 		st::historyViewsInSelectedIcon,
 		st::historyViewsOutIcon,
 		st::historyViewsOutSelectedIcon);
+	make(
+		&MessageStyle::historyForwardsIcon,
+		st::axHistoryForwardsInIcon,
+		st::axHistoryForwardsInSelectedIcon,
+		st::axHistoryForwardsOutIcon,
+		st::axHistoryForwardsOutSelectedIcon);
 	make(
 		&MessageStyle::historyPinIcon,
 		st::historyPinInIcon,
@@ -658,7 +671,12 @@ ChatStyle::ChatStyle(not_null<const style::palette*> isolated)
 
 ChatStyle::~ChatStyle() = default;
 
-void ChatStyle::apply(not_null<ChatTheme*> theme) {
+void ChatStyle::apply(
+		not_null<ChatTheme*> theme,
+		ChatSurface surface,
+		Fn<bool()> isClassic) {
+	_surface = surface;
+	_isClassic = theme->key() ? nullptr : std::move(isClassic);
 	applyCustomPalette(theme->palette());
 }
 
@@ -675,9 +693,8 @@ void ChatStyle::updateDarkValue() {
 
 void ChatStyle::applyCustomPalette(const style::palette *palette) {
 	assignPalette(palette ? palette : style::main_palette::get().get());
-	if (palette) {
-		_defaultPaletteChangeLifetime.destroy();
-	} else {
+	_defaultPaletteChangeLifetime.destroy();
+	if (!palette) {
 		style::PaletteChanged(
 		) | rpl::on_next([=] {
 			assignPalette(style::main_palette::get());
@@ -719,11 +736,31 @@ void ChatStyle::clearColorIndexCaches() {
 	for (auto &cache : _coloredQuoteCaches) {
 		cache = nullptr;
 	}
+	for (auto &cache : _serviceQuoteCache) {
+		cache = nullptr;
+	}
+	for (auto &cache : _serviceReplyCache) {
+		cache = nullptr;
+	}
+	_collectibleCaches.clear();
 }
 
 void ChatStyle::assignPalette(not_null<const style::palette*> palette) {
 	*static_cast<style::palette*>(this) = *palette;
-	style::internal::ResetIcons();
+	_grayOutgoing = (_surface == ChatSurface::Page)
+		&& _isClassic
+		&& _isClassic();
+	if (_surface == ChatSurface::Page) {
+		AdjustPaletteForPage(*this, _grayOutgoing);
+	}
+
+	// Only our own icons. style::internal::ResetIcons() would instead reset
+	// every icon in the process - including the app's, which this palette has
+	// nothing to do with - while iterating a registry that the GUI thread may
+	// be mutating, and theme previews build a ChatStyle off the GUI thread.
+	for (const auto &icon : _ownedIcons) {
+		icon->reset();
+	}
 
 	clearColorIndexCaches();
 	for (auto &style : _messageStyles) {
@@ -744,6 +781,7 @@ void ChatStyle::assignPalette(not_null<const style::palette*> palette) {
 		style.msgShadowCornersSmall = {};
 		style.msgShadowCornersLarge = {};
 	}
+	_reactionBackground.reset();
 	_serviceBgCornersNormal = {};
 	_serviceBgCornersInverted = {};
 	_msgBotKbOverBgAddCornersSmall = {};
@@ -843,7 +881,7 @@ int ChatStyle::colorPatternIndex(uint8 colorIndex) const {
 		return 0;
 	}
 	auto &data = (*_colorIndices.colors)[colorIndex];
-	auto &colors = _dark ? data.dark : data.light;
+	const auto &colors = _dark ? data.dark : data.light;
 	return colors[2] ? 2 : colors[1] ? 1 : 0;
 }
 
@@ -894,7 +932,7 @@ ColorIndexValues ChatStyle::computeColorIndexValues(
 		return result;
 	}
 	auto &data = (*_colorIndices.colors)[colorIndex];
-	auto &colors = _dark ? data.dark : data.light;
+	const auto &colors = _dark ? data.dark : data.light;
 	if (!colors[0]) {
 		return computeColorIndexValues(
 			selected,
@@ -909,7 +947,12 @@ ColorIndexValues ChatStyle::computeColorIndexValues(
 	};
 	result.bg = result.outlines[0];
 	result.bg.setAlpha(kDefaultBgOpacity * 255);
-	result.name = result.outlines[0];
+	result.name = selected
+		? EnsurePeerNameReadable(
+			result.outlines[0],
+			msgInBgSelected()->c,
+			_dark)
+		: result.outlines[0];
 	return result;
 }
 
@@ -947,10 +990,22 @@ const ColorIndexValues &ChatStyle::coloredValues(
 }
 
 QColor ChatStyle::collectibleNameColor(
-		const std::shared_ptr<ColorCollectible> &collectible) const {
-	return (_dark && collectible->darkAccentColor.alpha() > 0)
+		const std::shared_ptr<ColorCollectible> &collectible,
+		bool selected) const {
+	const auto result = (_dark && collectible->darkAccentColor.alpha() > 0)
 		? collectible->darkAccentColor
 		: collectible->accentColor;
+	if (!selected) {
+		return result;
+	}
+	auto &entry = resolveCollectibleCaches(collectible);
+	if (!entry.nameSelected.isValid()) {
+		entry.nameSelected = EnsurePeerNameReadable(
+			result,
+			msgInBgSelected()->c,
+			_dark);
+	}
+	return entry.nameSelected;
 }
 
 const style::TextPalette &ChatStyle::coloredTextPalette(
@@ -979,7 +1034,7 @@ const style::TextPalette &ChatStyle::collectibleTextPalette(
 	auto &entry = resolveCollectibleCaches(collectible);
 	auto &result = selected ? entry.paletteSelected : entry.palette;
 	if (!result.linkFg) {
-		result.linkFg.emplace(collectibleNameColor(collectible));
+		result.linkFg.emplace(collectibleNameColor(collectible, selected));
 		make(
 			result.data,
 			(selected
@@ -996,6 +1051,13 @@ not_null<BackgroundEmojiData*> ChatStyle::backgroundEmojiData(
 		const std::shared_ptr<ColorCollectible> &collectible) const {
 	const auto id = collectible ? collectible->collectibleId : emojiId;
 	return &_backgroundEmojis[id];
+}
+
+not_null<Wallet::CardAngle*> ChatStyle::gramCardAngle() const {
+	if (!_gramCardAngle) {
+		_gramCardAngle = std::make_unique<Wallet::CardAngle>();
+	}
+	return _gramCardAngle.get();
 }
 
 not_null<Text::QuotePaintCache*> ChatStyle::coloredQuoteCache(
@@ -1016,7 +1078,8 @@ not_null<Text::QuotePaintCache*> ChatStyle::collectibleQuoteCache(
 	auto &entry = resolveCollectibleCaches(collectible);
 	return collectibleCache(
 		selected ? entry.quoteSelected : entry.quote,
-		collectible);
+		collectible,
+		selected);
 }
 
 not_null<Text::QuotePaintCache*> ChatStyle::collectibleReplyCache(
@@ -1025,7 +1088,8 @@ not_null<Text::QuotePaintCache*> ChatStyle::collectibleReplyCache(
 	auto &entry = resolveCollectibleCaches(collectible);
 	return collectibleCache(
 		selected ? entry.replySelected : entry.reply,
-		collectible);
+		collectible,
+		selected);
 }
 
 not_null<Text::QuotePaintCache*> ChatStyle::coloredCache(
@@ -1044,9 +1108,10 @@ not_null<Text::QuotePaintCache*> ChatStyle::coloredCache(
 
 not_null<Text::QuotePaintCache*> ChatStyle::collectibleCache(
 		std::unique_ptr<Text::QuotePaintCache> &cache,
-		const std::shared_ptr<ColorCollectible> &collectible) const {
+		const std::shared_ptr<ColorCollectible> &collectible,
+		bool selected) const {
 	EnsureBlockquoteCache(cache, [&] {
-		const auto name = collectibleNameColor(collectible);
+		const auto name = collectibleNameColor(collectible, selected);
 		auto bg = name;
 		bg.setAlpha(kDefaultBgOpacity * 255);
 
@@ -1148,6 +1213,18 @@ void ChatStyle::make(style::color &my, const style::color &original) const {
 
 void ChatStyle::make(style::icon &my, const style::icon &original) const {
 	my = original.withPalette(*this);
+	if (_collectOwnedIcons) {
+		_ownedIcons.push_back(&my);
+	}
+}
+
+void ChatStyle::forgetOwnedIcons(
+		const std::vector<not_null<style::icon*>> &icons) const {
+	_ownedIcons.erase(
+		ranges::remove_if(_ownedIcons, [&](not_null<style::icon*> icon) {
+			return ranges::contains(icons, icon);
+		}),
+		_ownedIcons.end());
 }
 
 void ChatStyle::make(
@@ -1258,6 +1335,31 @@ void ChatStyle::make(
 }
 
 void ChatStyle::make(
+		style::MarkdownEmbedPost &my,
+		const style::MarkdownEmbedPost &original) const {
+	my = original;
+	make(my.accentFg, original.accentFg);
+	make(my.authorStyle, original.authorStyle);
+	make(my.authorFg, original.authorFg);
+	make(my.dateStyle, original.dateStyle);
+	make(my.dateFg, original.dateFg);
+}
+
+void ChatStyle::make(
+		style::MarkdownPlaceholder &my,
+		const style::MarkdownPlaceholder &original) const {
+	my = original;
+	make(my.bg, original.bg);
+	make(my.bgActive, original.bgActive);
+	make(my.rippleBg, original.rippleBg);
+	make(my.borderFg, original.borderFg);
+	make(my.spinnerFg, original.spinnerFg);
+	make(my.labelStyle, original.labelStyle);
+	make(my.labelFg, original.labelFg);
+	make(my.labelFgActive, original.labelFgActive);
+}
+
+void ChatStyle::make(
 		style::MarkdownPhoto &my,
 		const style::MarkdownPhoto &original) const {
 	my = original;
@@ -1277,6 +1379,45 @@ void ChatStyle::make(
 	make(my.titleFg, original.titleFg);
 	make(my.subtitleStyle, original.subtitleStyle);
 	make(my.subtitleFg, original.subtitleFg);
+}
+
+void ChatStyle::make(
+		style::MarkdownChannelButton &my,
+		const style::MarkdownChannelButton &original) const {
+	my = original;
+	make(my.borderFg, original.borderFg);
+	make(my.bg, original.bg);
+	make(my.textStyle, original.textStyle);
+	make(my.textFg, original.textFg);
+}
+
+void ChatStyle::make(
+		style::MarkdownChannel &my,
+		const style::MarkdownChannel &original) const {
+	my = original;
+	make(my.borderFg, original.borderFg);
+	make(my.bg, original.bg);
+	make(my.titleStyle, original.titleStyle);
+	make(my.titleFg, original.titleFg);
+	make(my.subtitleStyle, original.subtitleStyle);
+	make(my.subtitleFg, original.subtitleFg);
+	make(my.button, original.button);
+}
+
+void ChatStyle::make(
+		style::MarkdownRelatedArticle &my,
+		const style::MarkdownRelatedArticle &original) const {
+	my = original;
+	make(my.borderFg, original.borderFg);
+	make(my.bg, original.bg);
+	make(my.headerBg, original.headerBg);
+	make(my.separatorFg, original.separatorFg);
+	make(my.titleStyle, original.titleStyle);
+	make(my.titleFg, original.titleFg);
+	make(my.subtitleStyle, original.subtitleStyle);
+	make(my.subtitleFg, original.subtitleFg);
+	make(my.footerStyle, original.footerStyle);
+	make(my.footerFg, original.footerFg);
 }
 
 void ChatStyle::make(
@@ -1301,6 +1442,32 @@ void ChatStyle::make(
 }
 
 void ChatStyle::make(
+		style::MarkdownButtonRow &my,
+		const style::MarkdownButtonRow &original) const {
+	my = original;
+	make(my.labelStyle, original.labelStyle);
+	make(my.defaultBg, original.defaultBg);
+	make(my.defaultRipple, original.defaultRipple);
+	make(my.defaultFg, original.defaultFg);
+	make(my.primaryBg, original.primaryBg);
+	make(my.primaryRipple, original.primaryRipple);
+	make(my.primaryFg, original.primaryFg);
+	make(my.successFg, original.successFg);
+	make(my.dangerFg, original.dangerFg);
+}
+
+void ChatStyle::make(
+		style::MarkdownInlineButton &my,
+		const style::MarkdownInlineButton &original) const {
+	my = original;
+	make(my.labelStyle, original.labelStyle);
+	make(my.defaultFg, original.defaultFg);
+	make(my.primaryBg, original.primaryBg);
+	make(my.successFg, original.successFg);
+	make(my.dangerFg, original.dangerFg);
+}
+
+void ChatStyle::make(
 		style::Markdown &my,
 		const style::Markdown &original) const {
 	my = original;
@@ -1318,14 +1485,21 @@ void ChatStyle::make(
 	make(my.code, original.code);
 	make(my.list, original.list);
 	make(my.quotePaintColors, original.quotePaintColors);
+	make(my.quoteAuthorStyle, original.quoteAuthorStyle);
 	make(my.rule, original.rule);
 	make(my.displayMath, original.displayMath);
 	make(my.table, original.table);
 	make(my.details, original.details);
+	make(my.embedPost, original.embedPost);
+	make(my.placeholder, original.placeholder);
 	make(my.photo, original.photo);
 	make(my.audio, original.audio);
+	make(my.channel, original.channel);
+	make(my.relatedArticle, original.relatedArticle);
 	make(my.groupedMedia, original.groupedMedia);
 	make(my.failure, original.failure);
+	make(my.buttonRow, original.buttonRow);
+	make(my.inlineButton, original.inlineButton);
 }
 
 void ChatStyle::make(
@@ -1390,9 +1564,7 @@ QColor FromNameFg(
 		const std::shared_ptr<Ui::ColorCollectible> &colorCollectible) {
 	return !colorCollectible
 		? st->coloredValues(selected, colorIndex).name
-		: (st->dark() && (colorCollectible->darkAccentColor.alpha() > 0))
-		? colorCollectible->darkAccentColor
-		: colorCollectible->accentColor;
+		: st->collectibleNameColor(colorCollectible, selected);
 }
 
 void FillComplexOverlayRect(
@@ -1503,7 +1675,7 @@ void FillComplexEllipse(
 		QPainter &p,
 		not_null<const ChatStyle*> st,
 		QRect rect) {
-	PainterHighQualityEnabler hq(p);
+	auto hq = PainterHighQualityEnabler(p);
 	p.setPen(Qt::NoPen);
 	p.setBrush(st->msgSelectOverlay());
 	p.drawEllipse(rect);

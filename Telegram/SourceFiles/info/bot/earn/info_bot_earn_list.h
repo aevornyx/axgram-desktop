@@ -23,10 +23,6 @@ namespace Info::BotEarn {
 
 class Memento;
 
-[[nodiscard]] QImage IconCurrency(
-	const style::FlatLabel &label,
-	const QColor &c);
-
 class InnerWidget final : public Ui::VerticalLayout {
 public:
 	struct ShowRequest final {
@@ -47,6 +43,8 @@ public:
 
 private:
 	void load();
+	void requestStats(Fn<void()> done);
+	void subscribeToUpdates();
 	void fill();
 	void fillHistory();
 
@@ -61,6 +59,8 @@ private:
 	rpl::event_stream<> _focusRequested;
 	rpl::event_stream<bool> _loaded;
 	rpl::event_stream<> _stateUpdated;
+
+	rpl::lifetime _apiLifetime;
 
 };
 

@@ -192,3 +192,18 @@ Windows DPAPI. AXGRAM_ENCRYPT_ARCHIVE_DATABASE defaults to OFF.
 Modified initialization preserves existing files on key/migration errors.
 This change covers the AxGram archive database, not Telegram's ordinary cache
 or, by itself, archived media files. Device-bound keys are not portable backups.
+
+
+## AxGram Desktop
+
+## AxGram Desktop 7.6.0 · Windows и Linux
+
+- Обновлена основа Telegram Desktop до 7.6.0.
+- Сохранённые версии изменённого сообщения можно открыть через контекстное меню.
+- Улучшен контраст выделения, исправлены иконки бокового меню и обработка Telegram-ссылок в Windows.
+
+**Windows x64** — скачайте и запустите установщик .exe. Установщик без цифровой подписи, поэтому Windows может показать предупреждение.
+
+**Linux x86-64** — скачайте .AppImage и разрешите выполнение в свойствах файла. Для обычного запуска нужны GTK 3 и FUSE 2.
+
+Контрольные суммы файлов находятся в SHA256SUMS.

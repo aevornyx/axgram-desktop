@@ -10,14 +10,15 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "base/debug_log.h"
 #include "info/channel_statistics/earn/earn_format.h"
 #include "lang/lang_keys.h"
+#include "statistics/view/stack_linear_chart_common.h"
 #include "statistics/statistics_common.h"
 #include "statistics/statistics_format_values.h"
 #include "statistics/statistics_graphics.h"
-#include "statistics/view/stack_linear_chart_common.h"
-#include "ui/cached_round_corners.h"
 #include "ui/effects/ripple_animation.h"
+#include "ui/cached_round_corners.h"
 #include "ui/painter.h"
 #include "ui/rect.h"
+
 #include "styles/style_layers.h"
 #include "styles/style_statistics.h"
 
@@ -136,6 +137,15 @@ PointDetailsWidget::PointDetailsWidget(
 , _chartData(chartData)
 , _textStyle(st::statisticsDetailsPopupStyle)
 , _headerStyle(st::statisticsDetailsPopupHeaderStyle) {
+	style::PaletteChanged(
+	) | rpl::on_next([=] {
+		_valueIcon = QImage();
+		if (_xIndex >= 0) {
+			setXIndex(std::exchange(_xIndex, -1));
+			update();
+		}
+	}, lifetime());
+
 	if (zoomEnabled) {
 		rpl::single(rpl::empty_value()) | rpl::then(
 			style::PaletteChanged()
@@ -300,8 +310,8 @@ int PointDetailsWidget::xIndex() const {
 }
 
 void PointDetailsWidget::setXIndex(int xIndex) {
-	_xIndex = xIndex;
 	if (xIndex < 0) {
+		_xIndex = -1;
 		return;
 	}
 	if (xIndex >= _chartData.x.size()) {
@@ -310,6 +320,10 @@ void PointDetailsWidget::setXIndex(int xIndex) {
 			.arg(_chartData.x.size() - 1));
 		xIndex = _chartData.x.size() - 1;
 	}
+	if (_xIndex == xIndex) {
+		return;
+	}
+	_xIndex = xIndex;
 	{
 		constexpr auto kOneDay = 3600 * 24 * 1000;
 		const auto timestamp = _chartData.x[xIndex];

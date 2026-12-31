@@ -8,20 +8,19 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "boxes/gift_premium_box.h"
 
 #include "api/api_premium.h"
-#include "api/api_premium_option.h"
 #include "apiwrap.h"
-#include "base/event_filter.h"
-#include "base/timer_rpl.h"
 #include "base/unixtime.h"
 #include "base/weak_ptr.h"
-#include "boxes/peer_list_controllers.h" // ContactsBoxController.
 #include "boxes/peers/prepare_short_info_box.h"
 #include "boxes/peers/replace_boost_box.h" // BoostsForGift.
+#include "boxes/peer_list_controllers.h" // ContactsBoxController.
 #include "boxes/premium_preview_box.h" // ShowPremiumPreviewBox.
 #include "boxes/star_gift_box.h" // ShowStarGiftBox.
 #include "boxes/star_gift_preview_box.h" // StarGiftPreviewBox.
+#include "core/application.h"
 #include "core/ui_integration.h"
 #include "data/components/gift_auctions.h"
+#include "data/stickers/data_custom_emoji.h"
 #include "data/data_boosts.h"
 #include "data/data_changes.h"
 #include "data/data_channel.h"
@@ -31,49 +30,45 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "data/data_media_types.h" // Data::GiveawayStart.
 #include "data/data_peer_values.h" // Data::PeerPremiumValue.
 #include "data/data_session.h"
-#include "data/data_premium_subscription_option.h"
 #include "data/data_user.h"
-#include "data/stickers/data_custom_emoji.h"
 //#include "info/channel_statistics/boosts/giveaway/boost_badge.h" // InfiniteRadialAnimationWidget.
 #include "info/channel_statistics/earn/earn_icons.h"
 //#include "info/profile/info_profile_badge.h"
 //#include "info/profile/info_profile_values.h"
 #include "lang/lang_keys.h"
-#include "main/main_app_config.h"
 #include "main/main_session.h"
 #include "mainwidget.h"
 #include "payments/payments_checkout_process.h"
 #include "payments/payments_form.h"
-#include "settings/settings_credits_graphics.h"
 #include "settings/sections/settings_premium.h"
-#include "ui/basic_click_handlers.h" // UrlClickHandler::Open.
+#include "settings/settings_credits_graphics.h"
 #include "ui/boxes/boost_box.h" // StartFireworks.
 #include "ui/boxes/confirm_box.h"
-#include "ui/controls/userpic_button.h"
 #include "ui/controls/table_rows.h"
+#include "ui/controls/userpic_button.h"
 #include "ui/effects/credits_graphics.h"
 #include "ui/effects/premium_graphics.h"
 #include "ui/effects/premium_stars_colored.h"
 #include "ui/effects/premium_top_bar.h"
 #include "ui/effects/spoiler_mess.h"
 #include "ui/layers/generic_box.h"
-#include "ui/painter.h"
-#include "ui/rect.h"
-#include "ui/ui_utility.h"
-#include "ui/vertical_list.h"
 #include "ui/text/custom_emoji_helper.h"
 #include "ui/text/format_values.h"
 #include "ui/text/text_utilities.h"
 #include "ui/toast/toast.h"
 #include "ui/widgets/buttons.h"
 #include "ui/widgets/checkbox.h"
-#include "ui/widgets/gradient_round_button.h"
 #include "ui/widgets/tooltip.h"
 #include "ui/wrap/padding_wrap.h"
-#include "ui/wrap/slide_wrap.h"
 #include "ui/wrap/table_layout.h"
+#include "ui/rect.h"
+#include "ui/ui_utility.h"
+#include "ui/vertical_list.h"
+#include "wallet/wallet_address.h"
+#include "wallet/wallet_content.h"
 #include "window/window_peer_menu.h" // ShowChooseRecipientBox.
 #include "window/window_session_controller.h"
+
 #include "styles/style_boxes.h"
 #include "styles/style_chat_helpers.h"
 #include "styles/style_credits.h"
@@ -88,6 +83,7 @@ namespace {
 
 constexpr auto kTooltipDuration = 3 * crl::time(1000);
 constexpr auto kHorizontalBar = QChar(0x2015);
+constexpr auto kMinus = QChar(0x2212);
 constexpr auto kSpinnerRows = 6;
 constexpr auto kSpinDuration = crl::time(120);
 
@@ -200,6 +196,25 @@ using SpinnerState = Data::GiftUpgradeSpinner::State;
 			: st.tableValueMultiline
 			? *st.tableValueMultiline
 			: st::giveawayGiftCodeValueMultiline));
+}
+
+[[nodiscard]] object_ptr<Ui::FlatLabel> MakeOwnerDomainValue(
+		not_null<Ui::TableLayout*> table,
+		std::shared_ptr<ChatHelpers::Show> show,
+		const QString &domain) {
+	auto result = object_ptr<Ui::FlatLabel>(
+		table,
+		rpl::single(tr::link(domain)),
+		table->st().defaultValue);
+	const auto copy = Wallet::CopyTextCallback(
+		std::move(show),
+		domain,
+		tr::lng_gift_unique_address_copied(tr::now));
+	result->setClickHandlerFilter([=](const auto &...) {
+		copy();
+		return false;
+	});
+	return result;
 }
 
 [[nodiscard]] object_ptr<Ui::RpWidget> MakePriceWithChangePercentValue(
@@ -464,12 +479,51 @@ using SpinnerState = Data::GiftUpgradeSpinner::State;
 	return result;
 }
 
+void AddAttributeFilterButton(
+		not_null<Ui::TableLayout*> table,
+		not_null<Ui::RpWidget*> value,
+		style::margins valueMargin,
+		const QString &name,
+		Fn<void()> filter) {
+	const auto label = table->labelAt(table->rowsCount() - 1);
+	const auto button = Ui::CreateChild<Ui::RoundButton>(
+		table.get(),
+		rpl::single(QString()),
+		st::giftMarketAttributeFilter);
+	button->setAccessibleName(tr::lng_gift_market_filter_by(
+		tr::now,
+		lt_name,
+		name));
+	button->setClickedCallback(std::move(filter));
+	rpl::combine(
+		label->geometryValue(),
+		value->geometryValue()
+	) | rpl::to_empty | rpl::on_next([=] {
+		const auto &labelMargin = st::giveawayGiftCodeLabelMargin;
+		const auto inner = value->geometry().marginsRemoved(
+			value->getMargins());
+		const auto labelHeight = labelMargin.top()
+			+ label->heightNoMargins()
+			+ labelMargin.bottom();
+		const auto valueHeight = valueMargin.top()
+			+ inner.height()
+			+ valueMargin.bottom();
+		const auto height = std::max(labelHeight, valueHeight);
+		button->move(
+			rect::right(inner) + st::giftMarketAttributeFilterSkip,
+			inner.y() - valueMargin.top() + (height - button->height()) / 2);
+	}, button->lifetime());
+}
+
+} // namespace
+
 void AddUniqueGiftPropertyRows(
 		not_null<Ui::RpWidget*> container,
 		std::shared_ptr<ChatHelpers::Show> show,
 		not_null<Ui::TableLayout*> table,
 		std::shared_ptr<Data::UniqueGift> unique,
-		std::shared_ptr<Data::GiftUpgradeSpinner> spinner) {
+		std::shared_ptr<Data::GiftUpgradeSpinner> spinner,
+		Fn<void(Data::GiftAttributeId, QString)> filterByAttribute) {
 	const auto tooltip = std::make_shared<TableRowTooltipData>(
 		TableRowTooltipData{ .parent = container });
 	const auto showTooltip = [=](
@@ -557,40 +611,57 @@ void AddUniqueGiftPropertyRows(
 	const auto margin = spinner
 		? style::margins()
 		: st::giveawayGiftCodeValueMargin;
-	AddTableRow(
-		table,
+	const auto addRow = [&](
+			rpl::producer<QString> label,
+			const Data::UniqueGiftAttribute &attribute,
+			Data::GiftAttributeId id,
+			const std::vector<Data::UniqueGiftAttribute> &spinning,
+			SpinnerState finishedState) {
+		auto value = MakeAttributeValue(
+			table,
+			attribute,
+			showRarity(id),
+			spinner,
+			spinning,
+			finishedState);
+		if (!filterByAttribute) {
+			AddTableRow(table, std::move(label), std::move(value), margin);
+			return;
+		}
+		const auto raw = value.data();
+		const auto valueMargin = margin + QMargins(
+			0,
+			0,
+			(st::giftMarketAttributeFilter.width
+				+ st::giftMarketAttributeFilterSkip),
+			0);
+		AddTableRow(table, std::move(label), std::move(value), valueMargin);
+		const auto name = attribute.name;
+		AddAttributeFilterButton(table, raw, valueMargin, name, [=] {
+			filterByAttribute(id, name);
+		});
+	};
+	addRow(
 		tr::lng_gift_unique_model(),
-		MakeAttributeValue(
-			table,
-			unique->model,
-			showRarity(IdFor(unique->model)),
-			spinner,
-			models,
-			SpinnerState::FinishedModel),
-		margin);
-	AddTableRow(
-		table,
+		unique->model,
+		IdFor(unique->model),
+		models,
+		SpinnerState::FinishedModel);
+	addRow(
 		tr::lng_gift_unique_symbol(),
-		MakeAttributeValue(
-			table,
-			unique->pattern,
-			showRarity(IdFor(unique->pattern)),
-			spinner,
-			patterns,
-			SpinnerState::FinishedPattern),
-		margin);
-	AddTableRow(
-		table,
+		unique->pattern,
+		IdFor(unique->pattern),
+		patterns,
+		SpinnerState::FinishedPattern);
+	addRow(
 		tr::lng_gift_unique_backdrop(),
-		MakeAttributeValue(
-			table,
-			unique->backdrop,
-			showRarity(IdFor(unique->backdrop)),
-			spinner,
-			backdrops,
-			SpinnerState::FinishedBackdrop),
-		margin);
+		unique->backdrop,
+		IdFor(unique->backdrop),
+		backdrops,
+		SpinnerState::FinishedBackdrop);
 }
+
+namespace {
 
 [[nodiscard]] object_ptr<Ui::RpWidget> MakeStarGiftStarsValue(
 		not_null<Ui::TableLayout*> table,
@@ -633,6 +704,36 @@ void AddUniqueGiftPropertyRows(
 		handler).widget;
 }
 
+[[nodiscard]] object_ptr<Ui::FlatLabel> MakeUniqueGiftValueLabel(
+		not_null<Ui::TableLayout*> table,
+		const Data::UniqueGiftValue &value) {
+	auto result = object_ptr<Ui::FlatLabel>(table, table->st().defaultValue);
+	const auto was = value.valueWeekAgoUsd;
+	if (was <= 0) {
+		result->setMarkedText(
+			FormatValuePrice(value.valuePrice, value.currency, true));
+		return result;
+	}
+	const auto change = base::SafeRound(
+		100. * (float64(value.valuePriceUsd) - was) / was);
+	const auto percent = QLocale().toString(std::abs(change), 'f', 0) + '%';
+	if (!change) {
+		result->setText(percent);
+		return result;
+	}
+	const auto growth = (change > 0);
+	result->setText((growth ? QChar('+') : kMinus) + percent);
+	const auto raw = result.data();
+	rpl::single(
+		rpl::empty_value()
+	) | rpl::then(style::PaletteChanged()) | rpl::on_next([=] {
+		raw->setTextColorOverride(growth
+			? st::settingsIconBg2->c
+			: st::attentionButtonFg->c);
+	}, raw->lifetime());
+	return result;
+}
+
 [[nodiscard]] object_ptr<Ui::RpWidget> MakeUniqueGiftValueValue(
 		not_null<Ui::TableLayout*> table,
 		std::shared_ptr<ChatHelpers::Show> show,
@@ -642,12 +743,7 @@ void AddUniqueGiftPropertyRows(
 	const auto value = unique ? unique->value : nullptr;
 	const auto loading = std::make_shared<bool>(false);
 
-	const auto label = Ui::CreateChild<Ui::FlatLabel>(
-		table,
-		rpl::single(
-			FormatValuePrice(value->valuePrice, value->currency, true)),
-		table->st().defaultValue,
-		st::defaultPopupMenu);
+	auto label = MakeUniqueGiftValueLabel(table, *value);
 	label->setAttribute(Qt::WA_TransparentForMouseEvents);
 
 	const auto handler = [=](not_null<Ui::RpWidget*> button) {
@@ -658,6 +754,7 @@ void AddUniqueGiftPropertyRows(
 			return;
 		}
 		*loading = true;
+		const auto opener = base::make_weak(button);
 		show->session().api().request(MTPpayments_GetUniqueStarGiftValueInfo(
 			MTP_string(unique->slug)
 		)).done([=](const MTPpayments_UniqueStarGiftValueInfo &result) {
@@ -681,12 +778,15 @@ void AddUniqueGiftPropertyRows(
 			value->fragmentUrl = qs(
 				data.vfragment_listed_url().value_or_empty());
 
+			if (!opener || Core::App().passcodeLocked()) {
+				return;
+			}
 			show->show(Box(Settings::UniqueGiftValueBox, show, entry, st));
 		}).send();
 	};
 	return MakeValueWithSmallButton(
 		table,
-		label,
+		label.release(),
 		tr::lng_gift_unique_value_learn_more(),
 		handler).widget;
 }
@@ -1129,7 +1229,7 @@ void GiveawayInfoBox(
 		: (rpl::producer<TextWithEntities>)(nullptr);
 
 	if (resultText) {
-		const auto &st = st::changePhoneDescription;
+		const auto &st = st::giveawayResultLabel;
 		const auto skip = st.style.font->height * 0.5;
 		auto label = object_ptr<Ui::FlatLabel>(
 			box.get(),
@@ -1142,7 +1242,7 @@ void GiveawayInfoBox(
 			object_ptr<Ui::PaddingWrap<Ui::FlatLabel>>(
 				box.get(),
 				std::move(label),
-				QMargins(0, skip, 0, skip)),
+				QMargins(skip, skip, skip, skip)),
 			style::al_justify);
 		result->paintRequest() | rpl::on_next([=] {
 			auto p = QPainter(result);
@@ -1281,9 +1381,7 @@ void GiveawayInfoBox(
 					tr::bold(channel->name()),
 					tr::rich));
 		} else if (info.tooEarlyDate) {
-			const auto channel = controller->session().data().channel(
-				info.adminChannelId);
-			text.append("\n\n").append((channel->isMegagroup()
+			text.append("\n\n").append((group
 				? tr::lng_prizes_how_no_joined_group
 				: tr::lng_prizes_how_no_joined)(
 					tr::now,
@@ -1375,15 +1473,6 @@ void ResolveGiveawayInfo(
 		peer,
 		messageId,
 		crl::guard(controller, show));
-}
-
-QString TonAddressUrl(
-		not_null<Main::Session*> session,
-		const QString &address) {
-	const auto prefix = session->appConfig().get<QString>(
-		u"ton_blockchain_explorer_url"_q,
-		u"https://tonviewer.com/"_q);
-	return prefix + address;
 }
 
 struct AddedUniqueDetails {
@@ -1488,7 +1577,8 @@ void AddStarGiftTable(
 		std::shared_ptr<Data::GiftUpgradeSpinner> spinner,
 		Fn<void()> convertToStars,
 		bool canStartUpgrade,
-		Fn<void(Fn<void()> removed)> removeDetails) {
+		Fn<void(Fn<void()> removed)> removeDetails,
+		Fn<void(Data::GiftAttributeId, QString)> filterByAttribute) {
 	const auto table = container->add(
 		object_ptr<Ui::TableLayout>(
 			container,
@@ -1520,7 +1610,7 @@ void AddStarGiftTable(
 				show,
 				PeerId(entry.bareGiftResaleRecipientId)),
 			st::giveawayGiftCodePeerMargin);
-	} else if (unique && entry.bareGiftOwnerId) {
+	} else if (unique && !unique->fixedSale && entry.bareGiftOwnerId) {
 		const auto ownerId = PeerId(entry.bareGiftOwnerId);
 		const auto was = std::make_shared<std::optional<CollectibleId>>();
 		const auto handleChange = [=](
@@ -1551,27 +1641,24 @@ void AddStarGiftTable(
 			MakePeerWithStatusValue(table, show, ownerId, handleChange),
 			st::giveawayGiftCodePeerMargin);
 	} else if (unique) {
-		if (!unique->ownerName.isEmpty()) {
+		if (!unique->fixedSale && !unique->ownerName.isEmpty()) {
 			AddTableRow(
 				table,
 				tr::lng_gift_unique_owner(),
 				rpl::single(TextWithEntities{ unique->ownerName }));
 		} else if (auto address = unique->ownerAddress; !address.isEmpty()) {
-			auto label = MakeMaybeMultilineTokenValue(table, address, st);
-			label->setClickHandlerFilter([=](const auto &...) {
-				TextUtilities::SetClipboardText(
-					TextForMimeData::Simple(FixupTransactionId(address)));
-				show->showToast({
-					.text = { tr::lng_gift_unique_address_copied(tr::now) },
-					.iconLottie = u"toast/copy"_q,
-					.iconLottieSize = st::toastLottieIconSize,
-				});
-				return false;
-			});
+			// WHY: the owner may come as a TON DNS name like "name.t.me",
+			// which must not be split into address groups.
 			AddTableRow(
 				table,
 				tr::lng_gift_unique_owner(),
-				std::move(label));
+				(Wallet::ParseAddress(address)
+					? Wallet::AddressValueLabel(
+						table,
+						show,
+						address,
+						st.tableValueAddress)
+					: MakeOwnerDomainValue(table, show, address)));
 		}
 
 		if (const auto hostId = PeerId(entry.bareGiftHostId)) {
@@ -1675,7 +1762,13 @@ void AddStarGiftTable(
 	}
 	if (unique) {
 		const auto shared = entry.uniqueGift;
-		AddUniqueGiftPropertyRows(container, show, table, shared, spinner);
+		AddUniqueGiftPropertyRows(
+			container,
+			show,
+			table,
+			shared,
+			spinner,
+			std::move(filterByAttribute));
 	} else {
 		AddTableRow(
 			table,
@@ -1827,8 +1920,7 @@ void AddTransferGiftTable(
 		AddTableRow(
 			table,
 			tr::lng_gift_unique_value(),
-			rpl::single(
-				FormatValuePrice(value->valuePrice, value->currency, true)));
+			MakeUniqueGiftValueLabel(table, *value));
 	}
 }
 

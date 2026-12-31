@@ -14,6 +14,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "ui/effects/radial_animation.h"
 #include "ui/text/text.h"
 
+class QPainter;
+
 namespace Lottie {
 class SinglePlayer;
 } // namespace Lottie
@@ -74,7 +76,10 @@ public:
 		return true;
 	}
 
-	void paint(Painter &p, const QRect &clip, const PaintContext *context) const override;
+	void paint(
+		QPainter &p,
+		const QRect &clip,
+		const PaintContext *context) const override;
 	TextState getState(
 		QPoint point,
 		StateRequest request) const override;
@@ -128,6 +133,7 @@ private:
 	ClickHandlerPtr _delete;
 	mutable QImage _thumb;
 	mutable bool _thumbGood = false;
+	bool _inlineOverCap = false;
 
 	mutable std::shared_ptr<Data::DocumentMedia> _dataMedia;
 
@@ -151,7 +157,10 @@ public:
 		return true;
 	}
 
-	void paint(Painter &p, const QRect &clip, const PaintContext *context) const override;
+	void paint(
+		QPainter &p,
+		const QRect &clip,
+		const PaintContext *context) const override;
 	TextState getState(
 		QPoint point,
 		StateRequest request) const override;
@@ -193,7 +202,10 @@ public:
 	}
 	void preload() const override;
 
-	void paint(Painter &p, const QRect &clip, const PaintContext *context) const override;
+	void paint(
+		QPainter &p,
+		const QRect &clip,
+		const PaintContext *context) const override;
 	TextState getState(
 		QPoint point,
 		StateRequest request) const override;
@@ -233,7 +245,10 @@ public:
 
 	void initDimensions() override;
 
-	void paint(Painter &p, const QRect &clip, const PaintContext *context) const override;
+	void paint(
+		QPainter &p,
+		const QRect &clip,
+		const PaintContext *context) const override;
 	TextState getState(
 		QPoint point,
 		StateRequest request) const override;
@@ -274,7 +289,10 @@ public:
 
 	void initDimensions() override;
 
-	void paint(Painter &p, const QRect &clip, const PaintContext *context) const override;
+	void paint(
+		QPainter &p,
+		const QRect &clip,
+		const PaintContext *context) const override;
 	TextState getState(
 		QPoint point,
 		StateRequest request) const override;
@@ -351,7 +369,10 @@ public:
 
 	void initDimensions() override;
 
-	void paint(Painter &p, const QRect &clip, const PaintContext *context) const override;
+	void paint(
+		QPainter &p,
+		const QRect &clip,
+		const PaintContext *context) const override;
 	TextState getState(
 		QPoint point,
 		StateRequest request) const override;
@@ -378,7 +399,7 @@ public:
 	}
 
 	void paint(
-		Painter &p,
+		QPainter &p,
 		const QRect &clip,
 		const PaintContext *context) const override;
 	TextState getState(
@@ -413,7 +434,10 @@ public:
 	void initDimensions() override;
 	int resizeGetHeight(int width) override;
 
-	void paint(Painter &p, const QRect &clip, const PaintContext *context) const override;
+	void paint(
+		QPainter &p,
+		const QRect &clip,
+		const PaintContext *context) const override;
 	TextState getState(
 		QPoint point,
 		StateRequest request) const override;
@@ -427,8 +451,10 @@ private:
 	mutable QPixmap _thumb;
 	Ui::Text::String _title, _description;
 	QString _thumbLetter, _urlText;
-	int32 _urlWidth;
+	int32 _urlWidth = 0;
 
+	[[nodiscard]] int textLeft() const;
+	[[nodiscard]] int countHeight(int textWidth) const;
 	void prepareThumbnail(int width, int height) const;
 	void prepareMediaThumbnail(int width, int height) const;
 
@@ -443,8 +469,12 @@ public:
 
 	void setPosition(int32 position) override;
 	void initDimensions() override;
+	int resizeGetHeight(int width) override;
 
-	void paint(Painter &p, const QRect &clip, const PaintContext *context) const override;
+	void paint(
+		QPainter &p,
+		const QRect &clip,
+		const PaintContext *context) const override;
 	TextState getState(
 		QPoint point,
 		StateRequest request) const override;
@@ -455,6 +485,7 @@ private:
 	void ensureDataMediaCreated(not_null<PhotoData*> photo) const;
 	void ensureDataMediaCreated(not_null<DocumentData*> document) const;
 	void countFrameSize();
+	[[nodiscard]] int countHeight(int textWidth) const;
 
 	void prepareThumbnail(QSize size) const;
 	void validateThumbnail(Image *image, QSize size, bool good) const;
@@ -469,6 +500,7 @@ private:
 	mutable std::shared_ptr<Data::DocumentMedia> _documentMedia;
 	mutable QImage _thumb;
 	mutable bool _thumbGood = false;
+	bool _inlineOverCap = false;
 	mutable std::unique_ptr<Ui::RadialAnimation> _radial;
 	Ui::Text::String _title, _description;
 

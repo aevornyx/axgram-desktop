@@ -11,6 +11,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "base/expected.h"
 #include "base/timer.h"
 #include "base/weak_ptr.h"
+#include "data/data_stories_profile.h"
 #include "data/data_story.h"
 
 namespace Data {
@@ -20,10 +21,6 @@ class GroupCall;
 namespace Main {
 class Session;
 } // namespace Main
-
-namespace Ui {
-class Show;
-} // namespace Ui
 
 namespace Data {
 
@@ -73,7 +70,9 @@ struct StoriesSource {
 	[[nodiscard]] int unreadCount() const;
 	[[nodiscard]] StoryIdDates toOpen() const;
 
-	friend inline bool operator==(StoriesSource, StoriesSource) = default;
+	friend inline bool operator==(
+		const StoriesSource&,
+		const StoriesSource&) = default;
 };
 
 enum class NoStory : uchar {
@@ -151,6 +150,9 @@ struct StoryAlbumIdsKey {
 		StoryAlbumIdsKey) = default;
 };
 
+class StoryDrafts;
+class StoryEditSources;
+
 class Stories final : public base::has_weak_ptr {
 public:
 	explicit Stories(not_null<Session*> owner);
@@ -162,6 +164,8 @@ public:
 
 	[[nodiscard]] Session &owner() const;
 	[[nodiscard]] Main::Session &session() const;
+	[[nodiscard]] StoryDrafts &drafts();
+	[[nodiscard]] StoryEditSources &editSources();
 
 	void updateDependentMessages(not_null<Data::Story*> story);
 	void registerDependentMessage(
@@ -182,9 +186,9 @@ public:
 	const StoriesSource *source(PeerId id) const;
 	[[nodiscard]] const std::vector<StoriesSourceInfo> &sources(
 		StorySourcesList list) const;
-	[[nodiscard]] bool sourcesLoaded(StorySourcesList list) const;
 	[[nodiscard]] rpl::producer<> sourcesChanged(
 		StorySourcesList list) const;
+	[[nodiscard]] bool sourcesKnown(StorySourcesList list) const;
 	[[nodiscard]] rpl::producer<PeerId> sourceChanged() const;
 	[[nodiscard]] rpl::producer<PeerId> itemsChanged() const;
 
@@ -198,10 +202,11 @@ public:
 	[[nodiscard]] bool isQuitPrevent();
 	void markAsRead(FullStoryId id, bool viewed);
 
-	void toggleHidden(
-		PeerId peerId,
-		bool hidden,
-		std::shared_ptr<Ui::Show> show);
+	[[nodiscard]] StoryId viewedSelfTill() const;
+	void setViewedSelfTill(StoryId tillId);
+	[[nodiscard]] rpl::producer<> viewedSelfTillChanged() const;
+
+	bool toggleHidden(PeerId peerId, bool hidden);
 
 	static constexpr auto kViewsPerPage = 50;
 	void loadViewsSlice(
@@ -223,7 +228,6 @@ public:
 	[[nodiscard]] rpl::producer<StoryAlbumIdsKey> albumIdsChanged() const;
 	[[nodiscard]] int albumIdsCount(PeerId peerId, int albumId) const;
 	[[nodiscard]] bool albumIdsCountKnown(PeerId peerId, int albumId) const;
-	[[nodiscard]] bool albumIdsLoaded(PeerId peerId, int albumId) const;
 	void albumIdsLoadMore(PeerId peerId, int albumId);
 	[[nodiscard]] const base::flat_set<StoryId> &albumKnownInArchive(
 		PeerId peerId,
@@ -252,11 +256,10 @@ public:
 		Fn<void()> done,
 		Fn<void()> fail);
 	void notifyAlbumUpdate(StoryAlbumUpdate &&update);
-	[[nodiscard]] rpl::producer<StoryAlbumUpdate> albumUpdates() const;
 
 	void deleteList(const std::vector<FullStoryId> &ids);
-	void toggleInProfileList(
-		const std::vector<FullStoryId> &ids,
+	[[nodiscard]] Fn<void(bool)> stageInProfileList(
+		std::vector<FullStoryId> ids,
 		bool inProfile);
 	[[nodiscard]] bool canTogglePinnedList(
 		const std::vector<FullStoryId> &ids,
@@ -266,8 +269,6 @@ public:
 
 	void incrementPreloadingMainSources();
 	void decrementPreloadingMainSources();
-	void incrementPreloadingHiddenSources();
-	void decrementPreloadingHiddenSources();
 	void setPreloadingInViewer(std::vector<FullStoryId> ids);
 
 	struct PeerSourceState {
@@ -293,6 +294,7 @@ public:
 		not_null<PeerData*> peer,
 		Fn<void()> done = nullptr);
 
+	[[nodiscard]] bool profileValue(FullStoryId id, bool serverValue) const;
 	void savedStateChanged(not_null<Story*> story);
 	[[nodiscard]] std::shared_ptr<HistoryItem> lookupItem(
 		not_null<Story*> story);
@@ -317,6 +319,12 @@ private:
 		base::flat_map<int, Set> sets;
 		uint64 hash = 0;
 		mtpRequestId requestId = 0;
+	};
+	struct ProfileSet : Set {
+		[[nodiscard]] bool covers(StoryId id) const;
+
+		std::vector<StoryId> pinOrder;
+		mtpRequestId toggleRequestId = 0;
 	};
 	struct RecentState {
 		StoryId maxId = 0;
@@ -360,6 +368,9 @@ private:
 	void applyExpired(FullStoryId id);
 	void applyRemovedFromActive(FullStoryId id);
 	void applyDeletedFromSources(PeerId id, StorySourcesList list);
+	void refreshSourceInfo(
+		StorySourcesList list,
+		const StoriesSourceInfo &info);
 	void removeDependencyStory(not_null<Story*> story);
 	void sort(StorySourcesList list);
 	bool bumpReadTill(PeerId peerId, StoryId maxReadTill);
@@ -383,8 +394,18 @@ private:
 	void preloadFinished(FullStoryId id, bool markAsPreloaded = false);
 	void preloadListsMore();
 
+	void moveSource(PeerId peerId, bool hidden);
 	void notifySourcesChanged(StorySourcesList list);
 	void pushHiddenCountsToFolder();
+	void applyInProfileList(
+		const std::vector<FullStoryId> &ids,
+		bool inProfile);
+	void finishProfileChange(
+		const std::vector<FullStoryId> &ids,
+		uint64 sequence,
+		bool inProfile,
+		const QVector<MTPint> &accepted);
+	void refreshProfilePins(PeerId peerId);
 	void setPinnedToTop(
 		PeerId peerId,
 		std::vector<StoryId> &&pinnedToTop);
@@ -403,6 +424,8 @@ private:
 	void loadAlbums(not_null<PeerData*> peer, Albums &albums);
 
 	const not_null<Session*> _owner;
+	std::unique_ptr<StoryDrafts> _drafts;
+	std::unique_ptr<StoryEditSources> _editSources;
 	std::unordered_map<
 		PeerId,
 		base::flat_map<StoryId, std::unique_ptr<Story>>> _stories;
@@ -433,19 +456,22 @@ private:
 	bool _sourcesLoaded[kStorySourcesListCount] = { false };
 	QString _sourcesStates[kStorySourcesListCount];
 	Folder *_folderForHidden = nullptr;
+	base::flat_map<PeerId, mtpRequestId> _toggleHiddenRequests;
 
 	mtpRequestId _loadMoreRequestId[kStorySourcesListCount] = { 0 };
 
 	rpl::event_stream<PeerId> _sourceChanged;
 	rpl::event_stream<PeerId> _itemsChanged;
+	rpl::event_stream<> _viewedSelfTillChanged;
 
 	std::unordered_map<PeerId, Set> _archive;
-	std::unordered_map<PeerId, Set> _saved;
+	std::unordered_map<PeerId, ProfileSet> _saved;
+	base::flat_map<FullStoryId, StoryProfileChanges> _profileChanges;
+	uint64 _profileSequence = 0;
 	std::unordered_map<PeerId, Albums> _albums;
-	rpl::event_stream<StoryAlbumUpdate> _albumUpdates;
 	rpl::event_stream<StoryAlbumIdsKey> _albumIdsChanged;
 
-	base::flat_set<PeerId> _markReadPending;
+	base::flat_map<PeerId, StoryId> _markReadPending;
 	base::Timer _markReadTimer;
 	base::flat_set<PeerId> _markReadRequests;
 	base::flat_map<
@@ -476,6 +502,7 @@ private:
 	int _preloadingMainSourcesCounter = 0;
 
 	base::flat_map<PeerId, StoryId> _readTill;
+	StoryId _viewedSelfTill = 0;
 	base::flat_set<FullStoryId> _pendingReadTillItems;
 	base::flat_map<not_null<PeerData*>, RecentState> _pendingPeerRecentState;
 	mtpRequestId _readTillsRequestId = 0;

@@ -7,9 +7,9 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #pragma once
 
+#include "base/timer.h"
 #include "data/data_chat_participant_status.h"
 #include "mtproto/sender.h"
-#include "base/timer.h"
 
 class ApiWrap;
 class ChannelData;
@@ -88,7 +88,7 @@ private:
 class ChatParticipants final {
 public:
 	struct Parsed {
-		const int availableCount;
+		const int availableCount = 0;
 		const std::vector<ChatParticipant> list;
 	};
 
@@ -107,13 +107,17 @@ public:
 	static Parsed ParseRecent(
 		not_null<ChannelData*> channel,
 		const TLMembers &data);
+	[[nodiscard]] static bool ListsAllMembers(
+		not_null<ChannelData*> channel,
+		int availableCount,
+		Members list);
 	static void Restrict(
 		not_null<ChannelData*> channel,
 		not_null<PeerData*> participant,
 		ChatRestrictionsInfo oldRights,
 		ChatRestrictionsInfo newRights,
 		Fn<void()> onDone,
-		Fn<void(const QString&)> onFail);
+		Fn<void(const MTP::Error&)> onFail);
 	void add(
 		std::shared_ptr<Ui::Show> show,
 		not_null<PeerData*> peer,
@@ -122,6 +126,10 @@ public:
 		Fn<void(bool)> done = nullptr);
 
 	void requestSelf(not_null<ChannelData*> channel);
+	bool resolveInNews(
+		not_null<ChannelData*> channel,
+		std::optional<bool> inNews);
+	void applyInNews(not_null<ChannelData*> channel, bool inNews);
 
 	void requestForAdd(
 		not_null<ChannelData*> channel,
@@ -133,8 +141,13 @@ public:
 	void kick(
 		not_null<ChannelData*> channel,
 		not_null<PeerData*> participant,
-		ChatRestrictionsInfo currentRights);
+		ChatRestrictionsInfo currentRights,
+		Fn<void()> done = nullptr);
 	void unblock(
+		not_null<ChannelData*> channel,
+		not_null<PeerData*> participant);
+
+	[[nodiscard]] rpl::producer<bool> kickedValue(
 		not_null<ChannelData*> channel,
 		not_null<PeerData*> participant);
 
@@ -161,6 +174,18 @@ private:
 		Peers peers;
 		mtpRequestId requestId = 0;
 	};
+	struct SelfRequest {
+		mtpRequestId requestId = 0;
+		bool news = false;
+	};
+
+	void sendSelfRequest(not_null<ChannelData*> channel, bool news);
+	[[nodiscard]] bool finishSelfRequest(
+		not_null<ChannelData*> channel,
+		mtpRequestId requestId);
+	void cancelSelfRequest(not_null<ChannelData*> channel, bool newsOnly);
+	void checkNewsDelayed(not_null<ChannelData*> channel);
+	void sendNewsChecks();
 
 	const not_null<Main::Session*> _session;
 
@@ -179,12 +204,28 @@ private:
 		Fn<void(const TLMembers&)> callback;
 	} _forAdd;
 
-	base::flat_set<not_null<ChannelData*>> _selfParticipantRequests;
+	base::flat_map<
+		not_null<ChannelData*>,
+		SelfRequest> _selfParticipantRequests;
+	base::flat_set<not_null<ChannelData*>> _newsChecks;
+	base::flat_map<not_null<ChannelData*>, bool> _newsConfirmed;
+	base::Timer _newsChecksTimer;
 
 	using KickRequest = std::pair<
 		not_null<ChannelData*>,
 		not_null<PeerData*>>;
 	base::flat_map<KickRequest, mtpRequestId> _kickRequests;
+
+	struct Kicked {
+		rpl::variable<bool> value = false;
+		mtpRequestId requestId = 0;
+	};
+	void applyKicked(
+		not_null<ChannelData*> channel,
+		not_null<PeerData*> participant,
+		bool kicked);
+
+	base::flat_map<KickRequest, std::unique_ptr<Kicked>> _kicked;
 
 	base::flat_map<not_null<PeerData*>, SimilarPeers> _similar;
 	rpl::event_stream<not_null<PeerData*>> _similarLoaded;

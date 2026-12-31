@@ -7,11 +7,18 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #pragma once
 
-#include "history/view/media/history_view_file.h"
 #include "base/runtime_composer.h"
+#include "history/view/media/history_view_file.h"
+
+class QPainter;
+
+namespace style {
+struct HistoryFileLayout;
+} // namespace style
 
 struct HistoryDocumentNamed;
 struct HistoryDocumentThumbed;
+class HistoryDocumentVoice;
 
 namespace Data {
 class DocumentMedia;
@@ -35,11 +42,15 @@ public:
 		not_null<DocumentData*> document);
 	~Document();
 
+	void hideCornerDownload() {
+		_hideCornerDownload = true;
+	}
+
 	bool hideMessageText() const override {
 		return false;
 	}
 
-	void draw(Painter &p, const PaintContext &context) const override;
+	void draw(QPainter &p, const PaintContext &context) const override;
 	TextState textState(QPoint point, StateRequest request) const override;
 	void updatePressed(QPoint point) override;
 
@@ -69,13 +80,15 @@ public:
 		return false;
 	}
 	QMargins bubbleMargins() const override;
+	int bubbleWidthLimit() const override;
 
+	QMargins paddingForGrouping() const override;
 	QSize sizeForGroupingOptimal(int maxWidth, bool last) const override;
 	QSize sizeForGrouping(int width) const override;
 	int widenGroupingMaxWidth(int current, bool last) override;
 	int contributedMaxMonospaceWidth() const override;
 	void drawGrouped(
-		Painter &p,
+		QPainter &p,
 		const PaintContext &context,
 		const QRect &geometry,
 		RectParts sides,
@@ -106,13 +119,22 @@ protected:
 	bool dataLoaded() const override;
 
 private:
+	struct TranscribeHighlight;
+
 	enum class LayoutMode {
 		Full,
 		Grouped,
 	};
 
+	[[nodiscard]] const style::HistoryFileLayout &fileLayout(
+		bool thumbed,
+		LayoutMode mode = LayoutMode::Full) const;
+	[[nodiscard]] int countTopMinus() const;
+	[[nodiscard]] int transcribeSkip() const;
+	[[nodiscard]] int controlsWidth(int width) const;
+
 	void draw(
-		Painter &p,
+		QPainter &p,
 		const PaintContext &context,
 		int width,
 		LayoutMode mode,
@@ -142,16 +164,37 @@ private:
 		Ui::BubbleRounding rounding) const;
 
 	void setStatusSize(int64 newSize, TimeId realDuration = 0) const;
-	bool updateStatusText() const; // returns showPause
+	bool updateStatusText(
+		std::optional<int> *voicePositionMs = nullptr) const; // returns showPause
+	void paintTranscribed(
+		QPainter &p,
+		const PaintContext &context,
+		QPoint position,
+		int availableWidth,
+		std::optional<int> positionMs,
+		TextSelection selection) const;
+	void validateTranscribeHighlight(
+		std::optional<int> positionMs,
+		int availableWidth,
+		float64 ratio) const;
+	void validateTranscribeLayout(
+		not_null<const HistoryDocumentVoice*> voice,
+		int captionw) const;
+	void validateTranscribeExcerpt(
+		not_null<const HistoryDocumentVoice*> voice,
+		int captionw) const;
+	[[nodiscard]] QRect transcribeShowMoreRect(
+		not_null<const HistoryDocumentVoice*> voice,
+		int top) const;
 	[[nodiscard]] int thumbedLinkMaxWidth() const;
 
 	[[nodiscard]] bool downloadInCorner() const;
 	void drawCornerDownload(
-		Painter &p,
+		QPainter &p,
 		const PaintContext &context,
 		LayoutMode mode) const;
 	void paintPlaybackBlobs(
-		Painter &p,
+		QPainter &p,
 		const PaintContext &context,
 		QRect inner) const;
 	[[nodiscard]] TextState cornerDownloadTextState(
@@ -182,19 +225,25 @@ private:
 	mutable TooltipFilename _tooltipFilename;
 
 	TtlPaintCallback _drawTtl;
+	mutable std::unique_ptr<TranscribeHighlight> _transcribeHighlight;
 
 	mutable float64 _voiceHoverProgress = -1;
 
+	bool _hideCornerDownload = false;
 	bool _transcribedRound = false;
 
 };
 
 bool DrawThumbnailAsSongCover(
-	Painter &p,
+	QPainter &p,
 	const style::color &colored,
 	const std::shared_ptr<Data::DocumentMedia> &dataMedia,
 	const QRect &rect,
-	bool selected = false);
+	const style::color *selectionOverlay = nullptr);
+
+[[nodiscard]] const style::HistoryFileLayout &DocumentFileLayout(
+	not_null<const Element*> view,
+	bool thumbed);
 
 rpl::producer<> TTLVoiceStops(FullMsgId fullId);
 

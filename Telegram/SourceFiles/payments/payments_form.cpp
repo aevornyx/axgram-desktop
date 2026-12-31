@@ -7,33 +7,33 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "payments/payments_form.h"
 
-#include "main/main_session.h"
+#include "api/api_text_entities.h"
+#include "apiwrap.h"
+#include "core/core_cloud_password.h"
+#include "countries/countries_instance.h"
 #include "data/data_channel.h"
-#include "data/data_session.h"
+#include "data/data_file_origin.h"
 #include "data/data_media_types.h"
-#include "data/data_user.h"
 #include "data/data_photo.h"
 #include "data/data_photo_media.h"
-#include "data/data_file_origin.h"
-#include "countries/countries_instance.h"
+#include "data/data_session.h"
+#include "data/data_user.h"
 #include "history/history_item.h"
 #include "history/history_item_components.h"
-#include "stripe/stripe_api_client.h"
-#include "stripe/stripe_error.h"
-#include "stripe/stripe_token.h"
-#include "stripe/stripe_card_validator.h"
+#include "main/main_session.h"
 #include "smartglocal/smartglocal_api_client.h"
 #include "smartglocal/smartglocal_error.h"
 #include "smartglocal/smartglocal_token.h"
 #include "storage/storage_account.h"
+#include "stripe/stripe_api_client.h"
+#include "stripe/stripe_card_validator.h"
+#include "stripe/stripe_error.h"
+#include "stripe/stripe_token.h"
 #include "ui/image/image.h"
 #include "ui/text/format_values.h"
 #include "ui/text/text_entity.h"
-#include "apiwrap.h"
-#include "api/api_text_entities.h"
-#include "core/core_cloud_password.h"
 #include "window/themes/window_theme.h"
-#include "webview/webview_interface.h"
+
 #include "styles/style_payments.h" // paymentsThumbnailSize.
 
 #include <QtCore/QJsonDocument>
@@ -96,6 +96,24 @@ constexpr auto kPasswordPeriod = 15 * TimeId(60);
 			MTP_string(information.shippingAddress.state),
 			MTP_string(information.shippingAddress.countryIso2),
 			MTP_string(information.shippingAddress.postcode)));
+}
+
+[[nodiscard]] Ui::RequestedInformation OnlyRequested(
+		Ui::RequestedInformation information,
+		const Ui::Invoice &invoice) {
+	if (!invoice.isNameRequested) {
+		information.name = QString();
+	}
+	if (!invoice.isPhoneRequested) {
+		information.phone = QString();
+	}
+	if (!invoice.isEmailRequested) {
+		information.email = QString();
+	}
+	if (!invoice.isShippingAddressRequested) {
+		information.shippingAddress = Ui::Address();
+	}
+	return information;
 }
 
 [[nodiscard]] QString CardTitle(const Stripe::Card &card) {
@@ -923,6 +941,9 @@ void Form::submit() {
 		|| (_paymentMethod.savedCredentialsIndex
 			< _paymentMethod.savedCredentials.size()));
 
+	if (_paymentSent) {
+		return;
+	}
 	const auto index = _paymentMethod.savedCredentialsIndex;
 	const auto &list = _paymentMethod.savedCredentials;
 
@@ -941,6 +962,7 @@ void Form::submit() {
 	}
 
 	using Flag = MTPpayments_SendPaymentForm::Flag;
+	_paymentSent = true;
 	showProgress();
 	_api.request(MTPpayments_SendPaymentForm(
 		MTP_flags((_requestedInformationId.isEmpty()
@@ -973,6 +995,7 @@ void Form::submit() {
 			_updates.fire(VerificationNeeded{ qs(data.vurl()) });
 		});
 	}).fail([=](const MTP::Error &error) {
+		_paymentSent = false;
 		hideProgress();
 		_updates.fire(Error{ Error::Type::Send, error.type() });
 	}).send();
@@ -1027,10 +1050,12 @@ void Form::validateInformation(const Ui::RequestedInformation &information) {
 
 	showProgress();
 	using Flag = MTPpayments_ValidateRequestedInfo::Flag;
+	const auto save = information.save
+		&& (information != _savedInformation);
 	_validateRequestId = _api.request(MTPpayments_ValidateRequestedInfo(
-		MTP_flags(information.save ? Flag::f_save : Flag(0)),
+		MTP_flags(save ? Flag::f_save : Flag(0)),
 		inputInvoice(),
-		Serialize(information)
+		Serialize(OnlyRequested(information, _invoice))
 	)).done([=](const MTPpayments_ValidatedRequestedInfo &result) {
 		hideProgress();
 		_validateRequestId = 0;

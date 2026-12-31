@@ -7,23 +7,23 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "history/view/media/history_view_call.h"
 
+#include "calls/calls_instance.h"
+#include "core/application.h"
+#include "core/click_handler_types.h"
+#include "data/data_media_types.h"
+#include "history/view/history_view_cursor_state.h"
+#include "history/view/history_view_element.h"
+#include "history/history.h"
+#include "history/history_item.h"
 #include "lang/lang_keys.h"
+#include "main/main_session.h"
 #include "ui/chat/chat_style.h"
 #include "ui/text/format_values.h"
 #include "ui/painter.h"
-#include "layout/layout_selection.h" // FullSelection
-#include "history/history.h"
-#include "history/history_item.h"
-#include "history/view/history_view_element.h"
-#include "history/view/history_view_cursor_state.h"
-#include "core/application.h"
-#include "core/click_handler_types.h"
-#include "calls/calls_instance.h"
-#include "data/data_media_types.h"
-#include "data/data_user.h"
-#include "main/main_session.h"
 #include "window/window_session_controller.h"
+
 #include "styles/style_chat.h"
+#include "styles/style_chat_style.h"
 
 namespace HistoryView {
 namespace {
@@ -79,16 +79,30 @@ QSize Call::countOptimalSize() {
 			Core::App().calls().startOutgoingCall(user, { video });
 		}
 	});
-	auto maxWidth = st::historyCallWidth;
-	auto minHeight = st::historyCallHeight;
-	if (!isBubbleTop()) {
-		minHeight -= st::msgFileTopMinus;
+	_textWidth = st::semiboldFont->width(_text);
+	const auto statusWidth = st::historyCallArrowIn.width()
+		+ st::historyCallStatusSkip
+		+ st::normalFont->width(_status);
+	const auto &icon = _video
+		? st::historyCallCameraInIcon
+		: _conference
+		? st::historyCallGroupInIcon
+		: st::historyCallInIcon;
+	const auto iconSkip = st::historyCallIconSkip
+		+ icon.width()
+		+ st::historyCallIconPosition.x();
+	auto maxWidth = std::max(
+		st::historyCallWidth,
+		contentLeft() + std::max(_textWidth, statusWidth) + iconSkip);
+	auto minHeight = st::historyCallHeight - countTopMinus();
+	if (_parent->bubbleless()) {
+		minHeight -= st::historyCallTop;
 	}
 	return { maxWidth, minHeight };
 }
 
-void Call::draw(Painter &p, const PaintContext &context) const {
-	if (width() < st::msgPadding.left() + st::msgPadding.right() + 1) return;
+void Call::draw(QPainter &p, const PaintContext &context) const {
+	if (tooNarrowToPaint()) return;
 	auto paintw = width();
 
 	const auto stm = context.messageStyle();
@@ -96,15 +110,32 @@ void Call::draw(Painter &p, const PaintContext &context) const {
 	accumulate_min(paintw, maxWidth());
 
 	auto nameleft = 0, nametop = 0, statustop = 0;
-	auto topMinus = isBubbleTop() ? 0 : st::msgFileTopMinus;
+	auto topMinus = countTopMinus();
 
-	nameleft = st::historyCallLeft;
+	nameleft = contentLeft();
 	nametop = st::historyCallTop - topMinus;
 	statustop = st::historyCallStatusTop - topMinus;
 
+	const auto &icon = _video
+		? stm->historyCallCameraIcon
+		: _conference
+		? stm->historyCallGroupIcon
+		: stm->historyCallIcon;
+	const auto textAvailable = paintw
+		- nameleft
+		- st::historyCallIconSkip
+		- icon.width()
+		- st::historyCallIconPosition.x();
 	p.setFont(st::semiboldFont);
 	p.setPen(stm->historyFileNameFg);
-	p.drawTextLeft(nameleft, nametop, paintw, _text);
+	Ui::DrawTextLeft(
+		p,
+		nameleft,
+		nametop,
+		paintw,
+		((_textWidth > textAvailable)
+			? st::semiboldFont->elided(_text, textAvailable)
+			: _text));
 
 	auto statusleft = nameleft;
 	auto missed = (_state == State::Missed) || (_state == State::Busy);
@@ -116,14 +147,23 @@ void Call::draw(Painter &p, const PaintContext &context) const {
 
 	p.setFont(st::normalFont);
 	p.setPen(stm->mediaFg);
-	p.drawTextLeft(statusleft, statustop, paintw, _status);
+	Ui::DrawTextLeft(p, statusleft, statustop, paintw, _status);
 
-	const auto &icon = _video
-		? stm->historyCallCameraIcon
-		: _conference
-		? stm->historyCallGroupIcon
-		: stm->historyCallIcon;
 	icon.paint(p, paintw - st::historyCallIconPosition.x() - icon.width(), st::historyCallIconPosition.y() - topMinus, paintw);
+}
+
+int Call::contentLeft() const {
+	return _parent->bubbleless()
+		? _parent->bubblePadding().left()
+		: st::historyCallLeft;
+}
+
+int Call::countTopMinus() const {
+	return _parent->bubbleless()
+		? st::historyCallTop
+		: isBubbleTop()
+		? 0
+		: st::msgFileTopMinus;
 }
 
 TextState Call::textState(QPoint point, StateRequest request) const {

@@ -67,7 +67,7 @@ protected:
 			Ui::SettingsButton::paintEvent(event);
 			return;
 		}
-		auto p = Painter(this);
+		auto p = QPainter(this);
 		p.fillRect(event->rect(), st().textBg);
 		const auto degree = MotionAllowed()
 			? _hover.value(_over ? 1. : 0.)
@@ -308,6 +308,10 @@ void SetupSettingsIcon(
 		}
 		if (state->icon) {
 			state->icon->paintInCenter(p, canvas->rect(), colors.accent);
+		} else if (source == &st::settingsIconAdd) {
+			// Glass omits the active background. Tint the single-layer plus
+			// on every paint, independently of other icons' cached palettes.
+			source->paint(p, QPoint(), canvas->width(), colors.accent);
 		} else if (source && attention) {
 			source->paint(p, QPoint(), canvas->width());
 		} else if (source) {
@@ -315,8 +319,7 @@ void SetupSettingsIcon(
 				|| state->fallbackPaletteVersion != style::PaletteVersion()
 				|| state->fallbackAccent != colors.accent) {
 				state->fallbackIcon = std::make_unique<style::icon>(
-					source->withPalette(IconPalette(
-						colors.accent, source == &st::settingsIconAdd)));
+					source->withPalette(IconPalette(colors.accent)));
 				state->fallbackPaletteVersion = style::PaletteVersion();
 				state->fallbackAccent = colors.accent;
 			}

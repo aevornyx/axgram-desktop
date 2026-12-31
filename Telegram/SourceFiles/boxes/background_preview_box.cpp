@@ -7,45 +7,44 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "boxes/background_preview_box.h"
 
+#include "apiwrap.h"
 #include "base/unixtime.h"
 #include "boxes/peers/edit_peer_color_box.h"
 #include "boxes/premium_preview_box.h"
-#include "lang/lang_keys.h"
-#include "mainwidget.h"
-#include "window/themes/window_theme.h"
-#include "ui/boxes/confirm_box.h"
-#include "ui/boxes/boost_box.h"
-#include "ui/controls/chat_service_checkbox.h"
-#include "ui/chat/chat_theme.h"
-#include "ui/chat/chat_style.h"
-#include "ui/toast/toast.h"
-#include "ui/image/image.h"
-#include "ui/widgets/checkbox.h"
-#include "ui/widgets/continuous_sliders.h"
-#include "ui/wrap/fade_wrap.h"
-#include "ui/wrap/slide_wrap.h"
-#include "ui/painter.h"
-#include "ui/vertical_list.h"
-#include "ui/ui_utility.h"
-#include "history/history.h"
-#include "history/history_item.h"
-#include "history/history_item_helpers.h"
-#include "history/view/history_view_message.h"
-#include "main/main_session.h"
-#include "apiwrap.h"
-#include "data/data_session.h"
-#include "data/data_user.h"
 #include "data/data_document.h"
 #include "data/data_document_media.h"
 #include "data/data_document_resolver.h"
 #include "data/data_file_origin.h"
 #include "data/data_peer_values.h"
 #include "data/data_premium_limits.h"
+#include "data/data_session.h"
+#include "history/history.h"
+#include "history/history_item.h"
+#include "history/history_item_helpers.h"
+#include "lang/lang_keys.h"
+#include "main/main_session.h"
+#include "mainwidget.h"
 #include "settings/sections/settings_premium.h"
 #include "storage/file_upload.h"
 #include "storage/localimageloader.h"
-#include "window/window_session_controller.h"
+#include "ui/boxes/boost_box.h"
+#include "ui/boxes/confirm_box.h"
+#include "ui/chat/chat_style.h"
+#include "ui/chat/chat_theme.h"
+#include "ui/controls/chat_service_checkbox.h"
+#include "ui/image/image.h"
+#include "ui/toast/toast.h"
+#include "ui/widgets/checkbox.h"
+#include "ui/widgets/continuous_sliders.h"
+#include "ui/wrap/fade_wrap.h"
+#include "ui/wrap/slide_wrap.h"
+#include "ui/painter.h"
+#include "ui/ui_utility.h"
+#include "ui/vertical_list.h"
+#include "window/themes/window_theme.h"
 #include "window/themes/window_themes_embedded.h"
+#include "window/window_session_controller.h"
+
 #include "styles/style_background_preview_box.h"
 #include "styles/style_chat.h"
 #include "styles/style_chat_helpers.h"
@@ -595,6 +594,7 @@ void BackgroundPreviewBox::uploadForPeer(bool both) {
 		session->mainDcId(),
 		_paper.localThumbnail()->original());
 	const auto documentId = ready->id;
+	const auto media = session->data().document(documentId)->createMediaView();
 	_uploadId = FullMsgId(
 		session->userPeerId(),
 		session->data().nextLocalMessageId());
@@ -632,7 +632,7 @@ void BackgroundPreviewBox::uploadForPeer(bool both) {
 			data.info.file,
 			MTP_string("image/jpeg"),
 			_paper.mtpSettings()
-		)).done([=](const MTPWallPaper &result) {
+		)).done(crl::guard(this, [=](const MTPWallPaper &result) {
 			result.match([&](const MTPDwallPaper &data) {
 				session->data().documentConvert(
 					session->data().document(documentId),
@@ -643,8 +643,9 @@ void BackgroundPreviewBox::uploadForPeer(bool both) {
 			});
 			if (const auto paper = Data::WallPaper::Create(session, result)) {
 				setExistingForPeer(*paper, both);
+				session->data().keepAlive(media); // Till the chat takes it.
 			}
-		}).send();
+		})).send();
 	}, _uploadLifetime);
 
 	_uploadProgress = 0.;
@@ -685,7 +686,6 @@ void BackgroundPreviewBox::checkLevelForChannel() {
 	Expects(forChannel());
 
 	const auto show = _controller->uiShow();
-	_forPeerLevelCheck = true;
 	const auto weak = base::make_weak(this);
 	CheckBoostLevel(show, _forPeer, [=](int level) {
 		if (!weak) {
@@ -702,7 +702,7 @@ void BackgroundPreviewBox::checkLevelForChannel() {
 		return std::make_optional(Ui::AskBoostReason{
 			Ui::AskBoostWallpaper{ required, _forPeer->isMegagroup()}
 		});
-	}, [=] { _forPeerLevelCheck = false; });
+	}, [] {});
 }
 
 void BackgroundPreviewBox::applyForPeer() {
@@ -847,7 +847,7 @@ void BackgroundPreviewBox::share() {
 }
 
 void BackgroundPreviewBox::paintEvent(QPaintEvent *e) {
-	Painter p(this);
+	auto p = QPainter(this);
 
 	const auto ms = crl::now();
 	if (_scaled.isNull()) {
@@ -887,7 +887,7 @@ void BackgroundPreviewBox::paintEvent(QPaintEvent *e) {
 	}
 }
 
-void BackgroundPreviewBox::paintImage(Painter &p) {
+void BackgroundPreviewBox::paintImage(QPainter &p) {
 	Expects(!_scaled.isNull());
 
 	const auto factor = style::DevicePixelRatio();
@@ -911,7 +911,7 @@ void BackgroundPreviewBox::paintImage(Painter &p) {
 	checkBlurAnimationStart();
 }
 
-void BackgroundPreviewBox::paintRadial(Painter &p) {
+void BackgroundPreviewBox::paintRadial(QPainter &p) {
 	const auto radial = _radial.animating();
 	const auto radialOpacity = radial ? _radial.opacity() : 0.;
 	if (!radial) {
@@ -924,7 +924,7 @@ void BackgroundPreviewBox::paintRadial(Painter &p) {
 	p.setBrush(st::radialBg);
 
 	{
-		PainterHighQualityEnabler hq(p);
+		auto hq = PainterHighQualityEnabler(p);
 		p.drawEllipse(inner);
 	}
 
@@ -953,7 +953,7 @@ QRect BackgroundPreviewBox::radialRect() const {
 		st::radialSize);
 }
 
-void BackgroundPreviewBox::paintTexts(Painter &p, crl::time ms) {
+void BackgroundPreviewBox::paintTexts(QPainter &p, crl::time ms) {
 	const auto heights = _service ? _service->height() : 0;
 	const auto height1 = _text1->height();
 	const auto height2 = _text2->height();

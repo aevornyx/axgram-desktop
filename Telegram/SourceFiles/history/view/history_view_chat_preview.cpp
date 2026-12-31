@@ -8,16 +8,21 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "history/view/history_view_chat_preview.h"
 
 #include "apiwrap.h"
+#include "base/binary_guard.h"
 #include "base/unixtime.h"
+#include "core/application.h"
+#include "core/core_settings.h"
 #include "data/data_changes.h"
 #include "data/data_channel.h"
 #include "data/data_chat.h"
+#include "data/data_cloud_themes.h"
 #include "data/data_forum_topic.h"
 #include "data/data_history_messages.h"
 #include "data/data_peer.h"
 #include "data/data_peer_values.h"
 #include "data/data_replies_list.h"
 #include "data/data_saved_sublist.h"
+#include "data/data_send_action.h"
 #include "data/data_session.h"
 #include "data/data_thread.h"
 #include "data/data_user.h"
@@ -25,6 +30,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "history/view/history_view_about_view.h"
 #include "history/view/history_view_corner_buttons.h"
 #include "history/view/history_view_list_widget.h"
+#include "history/view/history_view_send_action.h"
 #include "history/history.h"
 #include "history/history_item.h"
 #include "history/history_item_components.h"
@@ -35,6 +41,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "main/main_session.h"
 #include "ui/chat/chat_style.h"
 #include "ui/chat/chat_theme.h"
+#include "ui/chat/chat_theme_readability.h"
 #include "ui/controls/userpic_button.h"
 #include "ui/widgets/menu/menu_item_base.h"
 #include "ui/widgets/buttons.h"
@@ -43,13 +50,16 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "ui/widgets/popup_menu.h"
 #include "ui/widgets/shadow.h"
 #include "ui/ui_utility.h"
-#include "ui/unread_badge.h"
 #include "window/themes/window_theme.h"
+#include "window/themes/window_themes_chat.h"
 #include "window/section_widget.h"
 #include "window/window_session_controller.h"
+
 #include "styles/style_chat.h"
 #include "styles/style_chat_helpers.h"
 #include "styles/style_settings.h"
+
+#include <QtGui/QPainter>
 
 #ifdef Q_OS_WIN
 #include "ui/platform/win/ui_windows_direct_manipulation.h"
@@ -65,7 +75,6 @@ class Item final
 public:
 	Item(not_null<Ui::Menu::Menu*> parent, not_null<Data::Thread*> thread);
 
-	[[nodiscard]] not_null<QAction*> action() const override;
 	[[nodiscard]] bool isEnabled() const override;
 
 	[[nodiscard]] rpl::producer<ChatPreviewAction> actions() {
@@ -79,6 +88,8 @@ private:
 	void setupTop();
 	void setupMarkRead();
 	void setupBackground();
+	void setupPlainTheme();
+	void preparePlainColors(bool dark);
 	void setupHistory();
 	void setupAboutView();
 	void updateInnerVisibleArea();
@@ -141,7 +152,7 @@ private:
 		FullMsgId context,
 		bool showInMediaView) override;
 	void listPaintEmpty(
-		Painter &p,
+		QPainter &p,
 		const Ui::ChatPaintContext &context) override;
 	QString listElementAuthorRank(not_null<const Element*> view) override;
 	bool listElementHideTopicButton(not_null<const Element*> view) override;
@@ -149,9 +160,11 @@ private:
 	void listAddTranslatedItems(
 		not_null<TranslateTracker*> tracker) override;
 	not_null<Window::SessionController*> listWindow() override;
+	Window::SessionController *listWindowOrNull() override;
 	not_null<QWidget*> listEmojiInteractionsParent() override;
 	not_null<const Ui::ChatStyle*> listChatStyle() override;
 	rpl::producer<bool> listChatWideValue() override;
+	rpl::producer<bool> listBubblelessIncomingValue() override;
 	std::unique_ptr<Reactions::Manager> listMakeReactionsManager(
 		QWidget *wheelEventsTarget,
 		Fn<void(QRect)> update) override;
@@ -189,14 +202,14 @@ private:
 	bool cornerButtonsUnreadMayBeShown() override;
 	bool cornerButtonsHas(CornerButtonType type) override;
 
-	const not_null<QAction*> _dummyAction;
 	const not_null<Main::Session*> _session;
 	const not_null<Data::Thread*> _thread;
 	const std::shared_ptr<Data::RepliesList> _replies;
 	Data::SavedSublist * const _sublist = nullptr;
 	const not_null<History*> _history;
 	const not_null<PeerData*> _peer;
-	const std::shared_ptr<Ui::ChatTheme> _theme;
+	const bool _plain = false;
+	std::shared_ptr<Ui::ChatTheme> _theme;
 	const std::unique_ptr<Ui::ChatStyle> _chatStyle;
 	const std::unique_ptr<Ui::AbstractButton> _top;
 	const std::unique_ptr<Ui::ElasticScroll> _scroll;
@@ -210,6 +223,8 @@ private:
 	rpl::event_stream<ChatPreviewAction> _actions;
 
 	QImage _bg;
+	rpl::variable<std::shared_ptr<Ui::ChatTheme>> _plainColors;
+	base::binary_guard _plainColorsGuard;
 
 };
 
@@ -283,13 +298,13 @@ struct StatusFields {
 
 Item::Item(not_null<Ui::Menu::Menu*> parent, not_null<Data::Thread*> thread)
 : Ui::Menu::ItemBase(parent, st::previewMenu.menu)
-, _dummyAction(new QAction(parent))
 , _session(&thread->session())
 , _thread(thread)
 , _replies(thread->asTopic() ? thread->asTopic()->replies() : nullptr)
 , _sublist(thread->asSublist())
 , _history(thread->owningHistory())
 , _peer(thread->peer())
+, _plain(Core::App().settings().plainMode())
 , _theme(Window::Theme::DefaultChatThemeOn(lifetime()))
 , _chatStyle(std::make_unique<Ui::ChatStyle>(_session->colorIndicesValue()))
 , _top(std::make_unique<Ui::AbstractButton>(this))
@@ -307,7 +322,10 @@ Item::Item(not_null<Ui::Menu::Menu*> parent, not_null<Data::Thread*> thread)
 		nullptr,
 		nullptr,
 		1) {
-	_chatStyle->apply(_theme.get());
+	_chatStyle->apply(
+		_theme.get(),
+		_plain ? Ui::ChatSurface::Page : Ui::ChatSurface::Wallpaper,
+		&Window::Theme::IsClassicTheme);
 	setPointerCursor(false);
 	setMinWidth(st::previewMenu.menu.widthMin);
 	resize(minWidth(), contentHeight());
@@ -315,10 +333,6 @@ Item::Item(not_null<Ui::Menu::Menu*> parent, not_null<Data::Thread*> thread)
 	setupMarkRead();
 	setupBackground();
 	setupHistory();
-}
-
-not_null<QAction*> Item::action() const {
-	return _dummyAction;
 }
 
 bool Item::isEnabled() const {
@@ -334,9 +348,26 @@ void Item::setupTop() {
 	_top->setClickedCallback([=] {
 		_actions.fire({ .openInfo = true });
 	});
+	const auto weakThread = base::make_weak(_thread);
+	const auto currentSendAction = [=] {
+		const auto thread = weakThread.get();
+		return thread ? thread->sendActionPainter() : nullptr;
+	};
 	_top->paintRequest() | rpl::on_next([=](QRect clip) {
 		auto p = QPainter(_top.get());
 		p.fillRect(clip, st::topBarBg);
+		const auto sendAction = currentSendAction();
+		if (sendAction && !sendAction->actionText().isEmpty()) {
+			const auto &st = st::previewTop;
+			sendAction->paint(
+				p,
+				st.statusPosition.x(),
+				st.statusPosition.y(),
+				_top->width() - st.statusPosition.x() - st.photoPosition.x(),
+				_top->width(),
+				st::historyStatusFgTyping,
+				crl::now());
+		}
 	}, _top->lifetime());
 
 	const auto topic = _thread->asTopic();
@@ -376,6 +407,28 @@ void Item::setupTop() {
 				: std::optional<QColor>());
 		}, status->lifetime());
 		status->setAttribute(Qt::WA_TransparentForMouseEvents);
+		if (currentSendAction()) {
+			const auto refreshStatus = [=] {
+				const auto sendAction = currentSendAction();
+				status->setVisible(!sendAction
+					|| sendAction->actionText().isEmpty());
+				_top->update();
+			};
+			refreshStatus();
+			using AnimationUpdate = Data::SendActionManager::AnimationUpdate;
+			_session->data().sendActionManager().animationUpdated(
+			) | rpl::filter([=](const AnimationUpdate &update) {
+				return update.thread == weakThread.get();
+			}) | rpl::on_next([=](const AnimationUpdate &update) {
+				if (update.textUpdated) {
+					refreshStatus();
+				} else {
+					_top->update(
+						update.rect.translated(
+							st::previewTop.statusPosition));
+				}
+			}, status->lifetime());
+		}
 	}
 	const auto userpic = topic
 		? nullptr
@@ -486,6 +539,10 @@ void Item::setupMarkRead() {
 }
 
 void Item::setupBackground() {
+	if (_plain) {
+		setupPlainTheme();
+		return;
+	}
 	const auto ratio = style::DevicePixelRatio();
 	_bg = QImage(
 		size() * ratio,
@@ -504,6 +561,77 @@ void Item::setupBackground() {
 		paint();
 		update();
 	}, lifetime());
+}
+
+void Item::setupPlainTheme() {
+	_chatStyle->paletteChanged() | rpl::on_next([=] {
+		update();
+	}, lifetime());
+
+	const auto window = _session->tryResolveWindow();
+	if (!window) {
+		return;
+	}
+	rpl::combine(
+		rpl::merge(
+			_session->changes().peerFlagsValue(
+				_peer,
+				Data::PeerUpdate::Flag::ChatThemeToken
+			) | rpl::to_empty,
+			_session->data().cloudThemes().chatThemesUpdated()),
+		Window::Theme::IsThemeDarkValue() | rpl::distinct_until_changed()
+	) | rpl::on_next([=](auto, bool dark) {
+		preparePlainColors(dark);
+	}, lifetime());
+
+	rpl::combine(
+		_plainColors.value(),
+		window->peerThemeOverrideValue()
+	) | rpl::on_next([=,
+		fallback = _theme,
+		defaultTheme = window->defaultChatTheme()
+	](
+			const std::shared_ptr<Ui::ChatTheme> &colors,
+			const Window::PeerThemeOverride &overriden) {
+		const auto &theme = (overriden.peer == _peer.get()
+			&& _peer->themeToken() != overriden.token)
+			? overriden.theme
+			: colors;
+		_theme = (!theme || theme == defaultTheme) ? fallback : theme;
+		_chatStyle->apply(
+			_theme.get(),
+			Ui::ChatSurface::Page,
+			&Window::Theme::IsClassicTheme);
+	}, lifetime());
+}
+
+void Item::preparePlainColors(bool dark) {
+	const auto theme = _session->data().cloudThemes().themeForToken(
+		_peer->themeToken());
+	const auto type = dark
+		? Data::CloudThemeType::Dark
+		: Data::CloudThemeType::Light;
+	_plainColorsGuard = nullptr;
+	_plainColors = nullptr;
+	if (!theme || !theme->settings.contains(type)) {
+		return;
+	}
+	crl::async([
+		this,
+		descriptor = Window::Theme::ChatThemeColorsDescriptor(
+			*theme,
+			type,
+			dark),
+		guard = _plainColorsGuard.make_guard()
+	]() mutable {
+		crl::on_main(std::move(guard), [
+			this,
+			result = std::make_shared<Ui::ChatTheme>(std::move(descriptor))
+		]() mutable {
+			result->finishCreateOnMain();
+			_plainColors = std::move(result);
+		});
+	});
 }
 
 void Item::setupHistory() {
@@ -531,8 +659,15 @@ void Item::setupHistory() {
 	using Type = Ui::ElasticScroll::OverscrollType;
 	_scroll->setOverscrollTypes(Type::Real, Type::Real);
 
+	const auto inner = _inner.data();
+	Tgw::ListScroll::WatchInput(
+		_scroll.get(),
+		crl::guard(inner, [=] { Tgw::ListScroll::Input(inner); }),
+		nullptr,
+		false);
 	_inner->scrollKeyEvents(
 	) | rpl::on_next([=](not_null<QKeyEvent*> e) {
+		Tgw::ListScroll::Input(_inner.data());
 		_scroll->keyPressEvent(e);
 	}, lifetime());
 
@@ -600,7 +735,11 @@ void Item::setupAboutView() {
 
 void Item::paintEvent(QPaintEvent *e) {
 	auto p = QPainter(this);
-	p.drawImage(0, 0, _bg);
+	if (_plain) {
+		p.fillRect(e->rect(), Ui::PageSurfaceColor(*_chatStyle));
+	} else {
+		p.drawImage(0, 0, _bg);
+	}
 }
 
 void Item::updateInnerVisibleArea() {
@@ -833,7 +972,7 @@ void Item::listOpenDocument(
 }
 
 void Item::listPaintEmpty(
-	Painter &p,
+	QPainter &p,
 	const Ui::ChatPaintContext &context) {
 	// #TODO
 }
@@ -858,6 +997,10 @@ not_null<Window::SessionController*> Item::listWindow() {
 	Unexpected("Item::listWindow.");
 }
 
+Window::SessionController *Item::listWindowOrNull() {
+	return nullptr;
+}
+
 not_null<QWidget*> Item::listEmojiInteractionsParent() {
 	return this;
 }
@@ -868,6 +1011,10 @@ not_null<const Ui::ChatStyle*> Item::listChatStyle() {
 
 rpl::producer<bool> Item::listChatWideValue() {
 	return rpl::single(false);
+}
+
+rpl::producer<bool> Item::listBubblelessIncomingValue() {
+	return rpl::single(_plain);
 }
 
 std::unique_ptr<Reactions::Manager> Item::listMakeReactionsManager(
@@ -1018,6 +1165,13 @@ ChatPreview MakeChatPreview(
 		topic->destroyed() | rpl::on_next([weak] {
 			if (const auto strong = weak.get()) {
 				LOG(("Preview hidden for a destroyed topic."));
+				strong->hideMenu(true);
+			}
+		}, menu->lifetime());
+	} else if (const auto sublist = thread->asSublist()) {
+		const auto weak = base::make_weak(menu);
+		sublist->destroyed() | rpl::on_next([weak] {
+			if (const auto strong = weak.get()) {
 				strong->hideMenu(true);
 			}
 		}, menu->lifetime());

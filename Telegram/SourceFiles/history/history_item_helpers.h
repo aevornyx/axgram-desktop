@@ -32,6 +32,10 @@ struct SendError;
 struct SendErrorWithThread;
 } // namespace Data
 
+namespace HistoryView::Controls {
+struct VoiceToSend;
+} // namespace HistoryView::Controls
+
 namespace Main {
 class Session;
 class SessionShow;
@@ -39,13 +43,12 @@ class SessionShow;
 
 namespace Ui {
 class BoxContent;
+struct PreparedBundle;
 } // namespace Ui
 
 namespace Window {
 class SessionNavigation;
 } // namespace Window
-
-struct HistoryMessageMarkupData;
 
 struct PreparedServiceText {
 	TextWithEntities text;
@@ -68,7 +71,6 @@ enum class MediaCheckResult {
 	Unsupported,
 	Empty,
 	HasExpiredMediaTimeToLive,
-	HasUnsupportedTimeToLive,
 	HasStoryMention,
 };
 [[nodiscard]] MediaCheckResult CheckMessageMedia(
@@ -86,9 +88,23 @@ using OnStackUsers = std::array<UserData*, kMaxUnreadReactions>;
 void CheckReactionNotificationSchedule(
 	not_null<HistoryItem*> item,
 	const OnStackUsers &wasUsers);
+[[nodiscard]] PollData *LookupNotificationPoll(
+	not_null<const HistoryItem*> item);
 void CheckPollVoteNotificationSchedule(
 	not_null<HistoryItem*> item,
 	const std::vector<not_null<PeerData*>> &wasRecentVoters);
+
+// History::destroyMessage clears the notification manager for a destroyed
+// item only when this accepts it, so it has to stay a superset of every
+// scheduler guard that can accept a !isHistoryEntry() item - today only
+// CheckPollVoteNotificationSchedule, whose own creator() check is
+// deliberately not repeated here. An item some scheduler accepts but this
+// rejects stays behind in Manager::_queuedNotifications and in
+// Notification::_item, raw pointers that only Manager::doClearFromItem
+// unlinks.
+[[nodiscard]] bool CanHoldItemNotification(
+	not_null<const HistoryItem*> item);
+
 [[nodiscard]] MessageFlags NewForwardedFlags(
 	not_null<PeerData*> peer,
 	PeerId from,
@@ -100,7 +116,12 @@ void CheckPollVoteNotificationSchedule(
 [[nodiscard]] TextWithEntities EnsureNonEmpty(
 	const TextWithEntities &text = TextWithEntities());
 [[nodiscard]] TextWithEntities UnsupportedMessageText();
-[[nodiscard]] HistoryMessageMarkupData UnsupportedMessageMarkup();
+
+[[nodiscard]] QString PrepareGramAmountText(int64 nanos);
+[[nodiscard]] TextWithEntities PrepareGramAmountWithFiat(
+	not_null<Main::Session*> session,
+	int64 nanos,
+	TextWithEntities amount);
 
 void RequestDependentMessageItem(
 	not_null<HistoryItem*> item,
@@ -128,13 +149,35 @@ void RequestDependentMessageStory(
 	not_null<History*> history,
 	FullReplyTo replyTo);
 [[nodiscard]] bool LookupReplyIsTopicPost(HistoryItem *replyTo);
+[[nodiscard]] bool CanReplyToEphemeral(not_null<const HistoryItem*> item);
+[[nodiscard]] bool IsAnchoredEphemeral(not_null<const HistoryItem*> item);
+[[nodiscard]] bool CanReplyToItem(not_null<const HistoryItem*> item);
+
+struct ForwardRange {
+	std::vector<not_null<HistoryItem*>> items;
+	bool fromEphemeral = false;
+};
+[[nodiscard]] std::vector<ForwardRange> CollectForwardRanges(
+	const std::vector<not_null<HistoryItem*>> &items);
+[[nodiscard]] QVector<MTPint> ForwardRangeIds(
+	not_null<Main::Session*> session,
+	const ForwardRange &range);
 [[nodiscard]] bool ShowEphemeralReplyTextOnlyError(
 	std::shared_ptr<ChatHelpers::Show> show,
 	not_null<Main::Session*> session,
 	FullMsgId replyToId);
-void StripEphemeralReply(
+void StripEphemeralReply(Api::SendAction &action);
+[[nodiscard]] bool CanRetryPaidMedia(
 	not_null<Main::Session*> session,
-	FullReplyTo &replyTo);
+	const FullReplyTo &original,
+	const FullReplyTo &current);
+[[nodiscard]] bool IsEphemeralCommandFileCaption(
+	not_null<History*> history,
+	const TextWithTags &caption);
+[[nodiscard]] bool IsEphemeralCommandFile(
+	not_null<History*> history,
+	const Ui::PreparedBundle &bundle,
+	const Api::SendOptions &options);
 void ConfirmDeleteSelectedEphemeral(
 	std::shared_ptr<ChatHelpers::Show> show,
 	std::vector<not_null<HistoryItem*>> items,
@@ -153,6 +196,9 @@ struct SendingErrorRequest {
 [[nodiscard]] int ComputeSendingMessagesCount(
 	not_null<History*> history,
 	const SendingErrorRequest &request);
+[[nodiscard]] int CountSharedTextParts(
+	not_null<Main::Session*> session,
+	const TextWithTags &text);
 [[nodiscard]] Data::SendError GetErrorForSending(
 	not_null<PeerData*> peer,
 	SendingErrorRequest request);
@@ -206,22 +252,40 @@ public:
 		Api::SendOptions options,
 		int messagesCount,
 		Fn<void(int)> resend,
-		PaidConfirmStyles styles = {});
+		PaidConfirmStyles styles = {},
+		Fn<void(int)> resendDisplaced = nullptr);
 	[[nodiscard]] bool check(
 		std::shared_ptr<Main::SessionShow> show,
 		not_null<PeerData*> peer,
 		Api::SendOptions options,
 		int messagesCount,
 		Fn<void(int)> resend,
-		PaidConfirmStyles styles = {});
+		PaidConfirmStyles styles = {},
+		Fn<void(int)> resendDisplaced = nullptr);
 
 	void clear();
+	void clearRetry();
 
 private:
+	void resendWaiting();
+	[[nodiscard]] rpl::lifetime &displacedLifetime();
+
 	Fn<void()> _resend;
+	Fn<void()> _resendDisplaced;
 	rpl::lifetime _lifetime;
+	std::vector<Fn<void()>> _displaced;
+	std::shared_ptr<rpl::lifetime> _displacedLifetime;
 
 };
+
+[[nodiscard]] bool CanSendVoiceTo(const Api::SendAction &action, bool video);
+[[nodiscard]] Fn<void(int)> PrepareDisplacedVoiceSend(
+	not_null<SendPaymentHelper*> payment,
+	std::shared_ptr<Main::SessionShow> show,
+	const HistoryView::Controls::VoiceToSend &data,
+	const Api::SendAction &action,
+	int messagesCount,
+	PaidConfirmStyles styles = {});
 
 [[nodiscard]] Data::SendErrorWithThread GetErrorForSending(
 	const std::vector<not_null<Data::Thread*>> &threads,
@@ -236,6 +300,9 @@ private:
 
 [[nodiscard]] Main::Session *SessionByUniqueId(uint64 sessionUniqueId);
 [[nodiscard]] HistoryItem *MessageByGlobalId(GlobalMsgId globalId);
+
+[[nodiscard]] std::vector<not_null<DocumentData*>> ItemRichPageAudio(
+	not_null<const HistoryItem*> item);
 
 [[nodiscard]] QDateTime ItemDateTime(not_null<const HistoryItem*> item);
 [[nodiscard]] QString ItemDateText(

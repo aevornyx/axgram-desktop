@@ -7,25 +7,41 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "core/launcher.h"
 
-#include "platform/platform_launcher.h"
-#include "platform/platform_specific.h"
-#include "base/options.h"
-#include "base/platform/base_platform_info.h"
 #include "base/platform/base_platform_file_utilities.h"
-#include "ui/main_queue_processor.h"
-#include "core/crash_reports.h"
-#include "core/update_checker.h"
-#include "core/sandbox.h"
-#include "core/version.h"
+#include "base/platform/base_platform_info.h"
 #include "base/concurrent_timer.h"
 #include "base/options.h"
+#include "core/cli/cli_activation.h"
+#include "core/cli/cli_folders.h"
+#include "core/cli/cli_notifications.h"
+#include "core/cli/cli_output.h"
+#include "core/cli/cli_proxy.h"
+#include "core/cli/cli_theme.h"
+#include "core/cli/cli_update.h"
+#include "core/crash_reports.h"
+#include "core/sandbox.h"
+#include "core/update_checker.h"
+#include "core/version.h"
+#include "platform/platform_cli.h"
+#include "platform/platform_launcher.h"
+#include "platform/platform_specific.h"
+#include "ui/main_queue_processor.h"
 
+#include <QtCore/QFileInfo>
+#include <QtCore/QLibraryInfo>
 #include <QtCore/QLoggingCategory>
 #include <QtCore/QStandardPaths>
-#include <QtCore/QLibraryInfo>
+#include <QtCore/QTemporaryFile>
+
+extern "C" {
+#include <libavutil/log.h>
+#include <libavutil/mem.h>
+} // extern "C"
 
 namespace Core {
 namespace {
+
+constexpr auto kFFmpegMaxAllocation = size_t(320) * 1024 * 1024;
 
 uint64 InstallationTag = 0;
 
@@ -57,8 +73,6 @@ public:
 	char **values();
 
 private:
-	static constexpr auto kForwardArgumentCount = 1;
-
 	int _count = 0;
 	std::vector<QByteArray> _owned;
 	std::vector<char*> _arguments;
@@ -68,14 +82,12 @@ private:
 };
 
 FilteredCommandLineArguments::FilteredCommandLineArguments(
-	int argc,
-	char **argv) {
+		int argc,
+		char **argv) {
 	// For now just pass only the first argument, the executable path.
-	for (auto i = 0; i != kForwardArgumentCount; ++i) {
-		pushArgument(argv[i]);
-	}
+	pushArgument(argc ? argv[0] : "");
 
-#if defined Q_OS_WIN || defined Q_OS_MAC
+#if defined Q_OS_WIN || defined Q_OS_MACOS
 	if (OptionFreeType.value() || OptionHighDpiDownscale.value()) {
 		pushArgument("-platform");
 #ifdef Q_OS_WIN
@@ -84,9 +96,9 @@ FilteredCommandLineArguments::FilteredCommandLineArguments(
 		pushArgument("cocoa:fontengine=freetype");
 #endif // !Q_OS_WIN
 	}
-#endif // Q_OS_WIN || Q_OS_MAC
+#endif // Q_OS_WIN || Q_OS_MACOS
 
-	pushArgument(nullptr);
+	_arguments.push_back(nullptr);
 }
 
 int &FilteredCommandLineArguments::count() {
@@ -114,18 +126,18 @@ void WriteDebugModeSetting() {
 	}
 }
 
-void ComputeDebugMode() {
+void ComputeDebugMode(bool debug) {
 	Logs::SetDebugEnabled(cAlphaVersion() != 0);
 	const auto debugModeSettingPath = DebugModeSettingPath();
 	auto file = QFile(debugModeSettingPath);
 	if (file.exists() && file.open(QIODevice::ReadOnly)) {
 		Logs::SetDebugEnabled(file.read(1) != "0");
-#if defined _DEBUG && !defined Q_OS_MAC
+#if defined _DEBUG && !defined Q_OS_MACOS
 	} else {
 		Logs::SetDebugEnabled(true);
 #endif
 	}
-	if (cDebugMode()) {
+	if (debug) {
 		Logs::SetDebugEnabled(true);
 	}
 	if (Logs::DebugEnabled()) {
@@ -311,6 +323,15 @@ const char kOptionFractionalScalingEnabled[] = "fractional-scaling-enabled";
 const char kOptionHighDpiDownscale[] = "high-dpi-downscale";
 const char kOptionFreeType[] = "freetype";
 
+bool CanWriteToExecutableDir() {
+#ifdef Q_OS_WIN
+	auto probe = QTemporaryFile(cExeDir() + u"tdata_XXXXXX"_q);
+	return probe.open();
+#else
+	return QFileInfo(cExeDir()).isWritable();
+#endif
+}
+
 Launcher *Launcher::InstanceSetter::Instance = nullptr;
 
 std::unique_ptr<Launcher> Launcher::Create(int argc, char *argv[]) {
@@ -320,15 +341,15 @@ std::unique_ptr<Launcher> Launcher::Create(int argc, char *argv[]) {
 Launcher::Launcher(int argc, char *argv[])
 : _argc(argc)
 , _argv(argv)
-, _arguments(readArguments(_argc, _argv))
-, _baseIntegration(_argc, _argv)
+, _baseIntegration(new BaseIntegration(_argc, _argv))
 , _initialWorkingDir(QDir::currentPath() + '/') {
 	crl::toggle_fp_exceptions(true);
 
-	base::Integration::Set(&_baseIntegration);
+	base::Integration::Set(_baseIntegration);
 }
 
 Launcher::~Launcher() {
+	base::Integration::Set(nullptr);
 	InstanceSetter::Instance = nullptr;
 }
 
@@ -377,10 +398,68 @@ void Launcher::initHighDpi() {
 }
 
 int Launcher::exec() {
+	_arguments = readArguments();
+	auto request = Cli::ParseArguments(_arguments.mid(1));
+	if (const auto error = std::get_if<Cli::ParseError>(&request)) {
+		return Cli::PrintError(*error);
+	} else if (const auto help = std::get_if<Cli::Help>(&request)) {
+		return Cli::PrintHelp(*help);
+	} else if (std::holds_alternative<Cli::Version>(request)) {
+		return Cli::PrintVersion();
+	}
+	const auto launch = std::get_if<Cli::Launch>(&request);
+	if (!launch) {
+		if (const auto result = Platform::RunCliCommand(request)) {
+			return *result;
+		}
+		return Cli::PrintError({ Cli::Error::UnknownOption, 1 });
+	}
+	_launch = std::move(*launch);
+	auto resolved = Cli::ResolveActivation(
+		_launch.action,
+		_initialWorkingDir);
+	if (const auto error = std::get_if<Cli::ParseError>(&resolved)) {
+		return Cli::PrintError(*error);
+	}
+	auto &activation = std::get<Cli::Activation>(resolved);
 	init();
 
-	if (cLaunchMode() == LaunchModeFixPrevious) {
+	if (std::holds_alternative<Cli::FixPrevious>(_launch.action)) {
 		return psFixPrevious();
+	}
+
+	const auto proxy = std::get_if<Cli::Proxy>(&_launch.action);
+	const auto folders = std::get_if<Cli::Folders>(&_launch.action);
+	const auto update = std::get_if<Cli::CheckForUpdates>(&_launch.action);
+	const auto theme = std::get_if<Cli::Theme>(&_launch.action);
+	const auto notifications = std::get_if<Cli::Notifications>(
+		&_launch.action);
+	if (proxy || folders || update || theme || notifications) {
+		auto argc = 1;
+		char empty[] = "";
+		char *argv[] = { _argc ? _argv[0] : empty, nullptr };
+		auto app = QCoreApplication(argc, argv);
+		const auto &directory = _launch.options.workingDirectory;
+		if (update) {
+			return Cli::RunUpdateCheck(*update, directory);
+		} else if (notifications) {
+			return Cli::RunNotifications(*notifications, directory);
+		} else if (theme) {
+			return Cli::RunTheme(*theme, directory, _initialWorkingDir);
+		}
+		return folders
+			? Cli::RunFolders(*folders, directory)
+			: Cli::RunProxy(*proxy, directory);
+	}
+
+	// Before Logs::start(), which is where the working directory gets
+	// chosen: a translocated bundle never sees its TelegramForcePortable.
+	if (!Platform::CheckAppTranslocation(activation)) {
+		return 0;
+	} else if (std::holds_alternative<Cli::Quit>(_launch.action)
+		&& customWorkingDir()
+		&& !QDir().mkpath(_launch.options.workingDirectory)) {
+		return Cli::PrintFailure(u"Could not create working directory."_q);
 	}
 
 	// Must be started before Platform is started.
@@ -389,6 +468,8 @@ int Launcher::exec() {
 
 	// Must be called after options are inited.
 	initHighDpi();
+	initFFmpegMessageLogging();
+	av_max_alloc(kFFmpegMaxAllocation);
 
 	if (Logs::DebugEnabled()) {
 		const auto openalLogPath = QDir::toNativeSeparators(
@@ -410,7 +491,7 @@ int Launcher::exec() {
 	// Must be started before Sandbox is created.
 	Platform::start();
 	ThirdParty::start();
-	auto result = executeApplication();
+	const auto result = executeApplication(std::move(activation));
 
 	DEBUG_LOG(("Telegram finished, result: %1").arg(result));
 
@@ -432,22 +513,33 @@ int Launcher::exec() {
 	return result;
 }
 
+QStringList Launcher::restartArguments(
+		Cli::RestartTarget target,
+		bool noUpdate) const {
+	const auto restart = Cli::Restart{
+		.target = target,
+		.workingDirectory = customWorkingDir() ? cWorkingDir() : QString(),
+		.debug = Logs::DebugEnabled(),
+		.noUpdate = noUpdate,
+		.settings = cRestartingToSettings(),
+	};
+	return Cli::RestartArguments(_launch.options, restart);
+}
+
 bool Launcher::validateCustomWorkingDir() {
-	if (customWorkingDir()) {
-		if (_customWorkingDir == cWorkingDir()) {
-			_customWorkingDir = QString();
-			return false;
-		}
-		cForceWorkingDir(_customWorkingDir);
-		return true;
+	auto &directory = _launch.options.workingDirectory;
+	if (directory.isEmpty() || directory == cWorkingDir()) {
+		directory.clear();
+		return false;
 	}
-	return false;
+	cForceWorkingDir(directory);
+	return true;
 }
 
 void Launcher::workingFolderReady() {
 	srand((unsigned int)time(nullptr));
 
-	ComputeDebugMode();
+	ComputeDebugMode(_launch.options.debug);
 	ComputeExternalUpdater();
 	ComputeInstallBetaVersions();
 	ComputeInstallationTag();
@@ -465,19 +557,26 @@ bool Launcher::checkPortableVersionFolder() {
 	return CheckPortableVersionFolder();
 }
 
-QStringList Launcher::readArguments(int argc, char *argv[]) const {
-	Expects(argc >= 0);
-
-	if (const auto native = readArgumentsHook(argc, argv)) {
+QStringList Launcher::readArguments() const {
+	if (const auto native = readArgumentsHook()) {
 		return *native;
 	}
 
 	auto result = QStringList();
-	result.reserve(argc);
-	for (auto i = 0; i != argc; ++i) {
-		result.push_back(base::FromUtf8Safe(argv[i]));
+	result.reserve(_argc);
+	for (auto i = 0; i != _argc; ++i) {
+		result.push_back(base::FromUtf8Safe(_argv[i]));
 	}
 	return result;
+}
+
+const Cli::Launch &Launcher::launchRequest() const {
+	return _launch;
+}
+
+QString Launcher::dataFile() const {
+	const auto &key = _launch.options.dataKey;
+	return key.isEmpty() ? u"data"_q : key;
 }
 
 const QStringList &Launcher::arguments() const {
@@ -489,7 +588,7 @@ QString Launcher::initialWorkingDir() const {
 }
 
 bool Launcher::customWorkingDir() const {
-	return !_customWorkingDir.isEmpty();
+	return !_launch.options.workingDirectory.isEmpty();
 }
 
 void Launcher::prepareSettings() {
@@ -499,7 +598,10 @@ void Launcher::prepareSettings() {
 		LOG(("WARNING: Could not compute executable path, some features will be disabled."));
 	}
 
-	processArguments();
+	auto &directory = _launch.options.workingDirectory;
+	if (!directory.isEmpty()) {
+		directory = QDir(directory).absolutePath() + '/';
+	}
 }
 
 void Launcher::initQtMessageLogging() {
@@ -511,11 +613,45 @@ void Launcher::initQtMessageLogging() {
 		if (OriginalMessageHandler) {
 			OriginalMessageHandler(type, context, msg);
 		}
-		if (Logs::DebugEnabled() || !Logs::started()) {
+		// Warnings carry RHI and DirectComposition diagnostics of user reports.
+		if (Logs::DebugEnabled()
+			|| !Logs::started()
+			|| type == QtWarningMsg
+			|| type == QtCriticalMsg) {
 			if (!Logs::WritingEntry()) {
 				// Sometimes Qt logs something inside our own logging.
 				LOG((msg));
 			}
+		}
+	});
+}
+
+void Launcher::initFFmpegMessageLogging() {
+	av_log_set_level(AV_LOG_WARNING);
+	av_log_set_callback([](void *ptr, int level, const char *fmt, va_list vl) {
+		va_list copy;
+		va_copy(copy, vl);
+		av_log_default_callback(ptr, level, fmt, copy);
+		va_end(copy);
+
+		// The callback is called for all the levels, we filter ourselves,
+		// the color tint is in the high byte of the level.
+		if (!Logs::DebugEnabled() || (level & 0xff) > av_log_get_level()) {
+			return;
+		}
+
+		// One message can be logged in several calls and it can be cut
+		// together with the trailing newline, so check the full length.
+		thread_local auto prefix = 1;
+		thread_local auto accumulated = QByteArray();
+		char line[1024] = { 0 };
+		const auto length = av_log_format_line2(
+			ptr, level, fmt, vl, line, sizeof(line), &prefix);
+		accumulated.append(line);
+		if (accumulated.endsWith('\n') || length >= int(sizeof(line))) {
+			const auto msg = accumulated.trimmed();
+			accumulated.clear();
+			LOG((QString::fromUtf8(msg)));
 		}
 	});
 }
@@ -540,100 +676,12 @@ QByteArray Launcher::instanceHash() const {
 	return Result;
 }
 
-void Launcher::processArguments() {
-	enum class KeyFormat {
-		NoValues,
-		OneValue,
-		AllLeftValues,
-	};
-	auto parseMap = std::map<QByteArray, KeyFormat> {
-		{ "-debug"          , KeyFormat::NoValues },
-		{ "-testagent"      , KeyFormat::NoValues },
-		{ "-key"            , KeyFormat::OneValue },
-		{ "-autostart"      , KeyFormat::NoValues },
-		{ "-fixprevious"    , KeyFormat::NoValues },
-		{ "-cleanup"        , KeyFormat::NoValues },
-		{ "-noupdate"       , KeyFormat::NoValues },
-		{ "-tosettings"     , KeyFormat::NoValues },
-		{ "-startintray"    , KeyFormat::NoValues },
-		{ "-quit"           , KeyFormat::NoValues },
-		{ "-ghost"          , KeyFormat::NoValues },
-		{ "-workdir"        , KeyFormat::OneValue },
-		{ "--"              , KeyFormat::AllLeftValues },
-		{ "-scale"          , KeyFormat::OneValue },
-	};
-	auto parseResult = QMap<QByteArray, QStringList>();
-	auto parsingKey = QByteArray();
-	auto parsingFormat = KeyFormat::NoValues;
-	for (auto i = _arguments.cbegin(); i != _arguments.cend(); ++i) {
-		if (i == _arguments.cbegin()) {
-			continue;
-		}
-		const auto &argument = *i;
-		switch (parsingFormat) {
-		case KeyFormat::OneValue: {
-			parseResult[parsingKey] = QStringList(argument.mid(0, 8192));
-			parsingFormat = KeyFormat::NoValues;
-		} break;
-		case KeyFormat::AllLeftValues: {
-			parseResult[parsingKey].push_back(argument.mid(0, 8192));
-		} break;
-		case KeyFormat::NoValues: {
-			parsingKey = argument.toLatin1();
-			auto it = parseMap.find(parsingKey);
-			if (it != parseMap.end()) {
-				parsingFormat = it->second;
-				parseResult[parsingKey] = QStringList();
-				continue;
-			}
-			parseResult["--"].push_back(argument.mid(0, 8192));
-		} break;
-		}
-	}
-
-	static const auto RegExp = QRegularExpression("[^a-z0-9\\-_]");
-	gTestAgent = parseResult.contains("-testagent");
-	gDebugMode = parseResult.contains("-debug") || gTestAgent;
-	gKeyFile = parseResult
-		.value("-key", {})
-		.join(QString())
-		.toLower()
-		.replace(RegExp, {});
-	gLaunchMode = parseResult.contains("-autostart") ? LaunchModeAutoStart
-		: parseResult.contains("-fixprevious") ? LaunchModeFixPrevious
-		: parseResult.contains("-cleanup") ? LaunchModeCleanup
-		: LaunchModeNormal;
-	gNoStartUpdate = parseResult.contains("-noupdate");
-	gStartToSettings = parseResult.contains("-tosettings");
-	gStartInTray = parseResult.contains("-startintray");
-	gQuit = parseResult.contains("-quit");
-	gGhost = parseResult.contains("-ghost");
-	_customWorkingDir = parseResult.value("-workdir", {}).join(QString());
-	if (!_customWorkingDir.isEmpty()) {
-		_customWorkingDir = QDir(_customWorkingDir).absolutePath() + '/';
-	}
-
-	const auto startUrls = parseResult.value("--", {});
-	gStartUrls = startUrls | ranges::views::transform([&](const QString &url) {
-		return QUrl::fromUserInput(url, _initialWorkingDir);
-	}) | ranges::views::filter(&QUrl::isValid) | ranges::to<QList<QUrl>>;
-
-	const auto scaleKey = parseResult.value("-scale", {});
-	if (scaleKey.size() > 0) {
-		using namespace style;
-		const auto value = scaleKey[0].toInt();
-		gConfigScale = ((value < kScaleMin) || (value > kScaleMax))
-			? kScaleAuto
-			: value;
-	}
-}
-
-int Launcher::executeApplication() {
+int Launcher::executeApplication(Cli::Activation activation) {
 	FilteredCommandLineArguments arguments(_argc, _argv);
 	Sandbox sandbox(arguments.count(), arguments.values());
 	Ui::MainQueueProcessor processor;
 	base::ConcurrentTimerEnvironment environment;
-	return sandbox.start();
+	return sandbox.start(std::move(activation));
 }
 
 } // namespace Core

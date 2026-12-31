@@ -5,23 +5,24 @@ the official desktop application for the Telegram messaging service.
 For license and copyright information please follow this link:
 https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
-#include "base/options.h"
 #include "mtproto/session_private.h"
 
+#include "base/platform/base_platform_info.h"
+#include "base/openssl_help.h"
+#include "base/options.h"
+#include "base/qthelp_url.h"
+#include "base/random.h"
+#include "base/unixtime.h"
 #include "core/version.h"
 #include "mtproto/details/mtproto_bound_key_creator.h"
 #include "mtproto/details/mtproto_dcenter.h"
 #include "mtproto/details/mtproto_dump_to_text.h"
 #include "mtproto/details/mtproto_rsa_public_key.h"
-#include "mtproto/session.h"
-#include "mtproto/mtproto_response.h"
-#include "mtproto/mtproto_dc_options.h"
 #include "mtproto/connection_abstract.h"
-#include "base/random.h"
-#include "base/qthelp_url.h"
-#include "base/openssl_help.h"
-#include "base/unixtime.h"
-#include "base/platform/base_platform_info.h"
+#include "mtproto/mtproto_dc_options.h"
+#include "mtproto/mtproto_response.h"
+#include "mtproto/session.h"
+#include "test/test_l10n_seams.h"
 
 #include <ksandbox.h>
 #include <zlib.h>
@@ -34,6 +35,8 @@ constexpr auto kIntSize = static_cast<int>(sizeof(mtpPrime));
 constexpr auto kWaitForBetterTimeout = crl::time(2000);
 constexpr auto kMinConnectedTimeout = crl::time(1000);
 constexpr auto kMaxConnectedTimeout = crl::time(8000);
+constexpr auto kOutageRetryInterval = crl::time(4000);
+constexpr auto kCheckConnectionTimeout = crl::time(1000);
 constexpr auto kMinReceiveTimeout = crl::time(4000);
 constexpr auto kMaxReceiveTimeout = crl::time(64000);
 constexpr auto kMarkConnectionOldTimeout = crl::time(192000);
@@ -45,12 +48,16 @@ constexpr auto kBindKeyAdditionalExpiresTimeout = TimeId(30);
 constexpr auto kKeyOldEnoughForDestroy = 60 * crl::time(1000);
 constexpr auto kSentContainerLives = 600 * crl::time(1000);
 constexpr auto kFastRequestDuration = crl::time(500);
+constexpr auto kMaxServerTimeLag = TimeId(300);
 
 // If we can't connect for this time we will ask _instance to update config.
 constexpr auto kRequestConfigTimeout = 8 * crl::time(1000);
 
 // Don't try to handle messages larger than this size.
 constexpr auto kMaxMessageLength = 16 * 1024 * 1024;
+constexpr auto kMaxUnpackedMessageLength = 32 * 1024 * 1024;
+constexpr auto kUnpackedChunkSize = 1024 * 1024;
+constexpr auto kMaxGzipNesting = 64;
 
 // How much time passed from send till we resend request or check its state.
 constexpr auto kCheckSentRequestTimeout = 10 * crl::time(1000);
@@ -64,7 +71,7 @@ constexpr auto kAckSendWaiting = 10 * crl::time(1000);
 
 constexpr auto kCutContainerOnSize = 16 * 1024;
 
-auto SyncTimeRequestDuration = kFastRequestDuration;
+std::atomic<crl::time> SyncTimeRequestDuration = kFastRequestDuration;
 
 using namespace details;
 
@@ -75,6 +82,12 @@ using namespace details;
 		idsStr += QString(", %2").arg(id.v);
 	}
 	return idsStr + "]";
+}
+
+[[nodiscard]] bool IsDestroyAuthKeyRequest(const SerializedRequest &request) {
+	const auto body = request->constData()
+		+ SerializedRequest::kMessageBodyPosition;
+	return (mtpTypeId(*body) == mtpc_destroy_auth_key);
 }
 
 [[nodiscard]] QString ComputeAppVersion() {
@@ -140,6 +153,31 @@ void WrapInvokeAfter(
 	return different;
 }
 
+[[nodiscard]] bool IsDelayedAnswer(
+		mtpMsgId requestMsgId,
+		TimeId serverTime) {
+	const auto lag = int64(base::unixtime::now()) - serverTime;
+	if (lag <= kMaxServerTimeLag) {
+		return false;
+	}
+	// Message ids count the sleep, unlike crl::now().
+	const auto idTime = int64(base::unixtime::mtproto_msg_id() >> 32);
+	const auto waitStart = std::max(
+		int64(requestMsgId >> 32),
+		int64(serverTime));
+	return (lag <= idTime - waitStart + kMaxServerTimeLag);
+}
+
+void WakeKeyWaiters(not_null<Instance*> instance, ShiftedDcId shiftedDcId) {
+	const auto bareDcId = BareDcId(shiftedDcId);
+	const auto dcId = isTemporaryDcId(bareDcId)
+		? getRealIdFromTemporaryDcId(bareDcId)
+		: bareDcId;
+	InvokeQueued(instance, [instance, dcId] {
+		instance->dcTemporaryKeyChanged(dcId);
+	});
+}
+
 base::options::toggle OptionPreferIPv6({
 	.id = kOptionPreferIPv6,
 	.name = "Prefer IPv6",
@@ -163,7 +201,7 @@ SessionPrivate::SessionPrivate(
 , _state(DisconnectedState)
 , _retryTimer(thread, [=] { retryByTimer(); })
 , _oldConnectionTimer(thread, [=] { markConnectionOld(); })
-, _waitForConnectedTimer(thread, [=] { waitConnectedFailed(); })
+, _waitForConnectedTimer(thread, [=] { confirmBestConnection(); })
 , _waitForReceivedTimer(thread, [=] { waitReceivedFailed(); })
 , _waitForBetterTimer(thread, [=] { waitBetterFailed(); })
 , _waitForReceived(kMinReceiveTimeout)
@@ -171,7 +209,8 @@ SessionPrivate::SessionPrivate(
 , _pingSender(thread, [=] { sendPingByTimer(); })
 , _checkSentRequestsTimer(thread, [=] { checkSentRequests(); })
 , _clearOldContainersTimer(thread, [=] { clearOldContainers(); })
-, _sessionData(std::move(data)) {
+, _sessionData(std::move(data))
+, _reInitGeneration(_sessionData->reInitGeneration()) {
 	Expects(_shiftedDcId != 0);
 
 	moveToThread(thread);
@@ -183,11 +222,16 @@ SessionPrivate::SessionPrivate(
 }
 
 SessionPrivate::~SessionPrivate() {
+	const auto hadKeyCreator = (_keyCreator != nullptr);
 	releaseKeyCreationOnFail();
 	doDisconnect();
 
 	Expects(!_connection);
 	Expects(_testConnections.empty());
+
+	if (hadKeyCreator) {
+		WakeKeyWaiters(_instance, _shiftedDcId);
+	}
 }
 
 void SessionPrivate::appendTestConnection(
@@ -210,8 +254,12 @@ void SessionPrivate::appendTestConnection(
 		priority
 	});
 	const auto weak = _testConnections.back().data.get();
+	weak->setCheckForKeyCreation(_keyCreator && !_keyCreator->readyToBind());
 	connect(weak, &AbstractConnection::error, [=](int errorCode) {
 		onError(weak, errorCode);
+	});
+	connect(weak, &AbstractConnection::floodReceived, [=] {
+		_transportFlood = true;
 	});
 	connect(weak, &AbstractConnection::receivedSome, [=] {
 		onReceivedSome();
@@ -234,17 +282,9 @@ void SessionPrivate::appendTestConnection(
 		});
 	});
 
-	const auto protocolForFiles = isMediaClusterDcId(_shiftedDcId)
-		//|| isUploadDcId(_shiftedDcId)
-		|| (_realDcType == DcType::Cdn);
 	const auto protocolDcId = getProtocolDcId();
 	InvokeQueued(_testConnections.back().data, [=] {
-		weak->connectToServer(
-			ip,
-			port,
-			protocolSecret,
-			protocolDcId,
-			protocolForFiles);
+		weak->connectToServer(ip, port, protocolSecret, protocolDcId);
 	});
 }
 
@@ -272,26 +312,34 @@ void SessionPrivate::checkSentRequests() {
 		return;
 	}
 	auto requesting = false;
+	auto waitingForResponses = false;
 	auto nextTimeout = kCheckSentRequestTimeout;
 	{
 		QReadLocker locker(_sessionData->haveSentMutex());
-		auto &haveSent = _sessionData->haveSentMap();
+		const auto &haveSent = _sessionData->haveSentMap();
+		waitingForResponses = !haveSent.empty();
 		for (const auto &[msgId, request] : haveSent) {
-			if (request->lastSentTime <= checkTime) {
+			const auto checkedAt = std::max(
+				request->lastSentTime,
+				request->lastStateCheckTime);
+			if (checkedAt <= checkTime) {
 				// Need to check state.
-				request->lastSentTime = now;
+				request->lastStateCheckTime = now;
 				if (_stateRequestData.emplace(msgId).second) {
 					requesting = true;
 				}
 			} else {
-				nextTimeout = std::min(request->lastSentTime - checkTime, nextTimeout);
+				nextTimeout = std::min(
+					checkedAt - checkTime,
+					nextTimeout);
 			}
 		}
 	}
 	if (requesting) {
 		_sessionData->queueSendAnything(kSendStateRequestWaiting);
 	}
-	if (nextTimeout < kCheckSentRequestTimeout) {
+	if (waitingForResponses) {
+		// A state request (no requestId) won't re-arm this timer.
 		_checkSentRequestsTimer.callOnce(nextTimeout);
 	}
 }
@@ -322,6 +370,16 @@ void SessionPrivate::clearOldContainers() {
 			++i;
 		}
 	}
+	auto &stateAndResend = _stateAndResendRequests;
+	for (auto i = begin(stateAndResend); i != end(stateAndResend);) {
+		const auto sent = i->second->lastSentTime;
+		if (sent <= checkTime) {
+			i = stateAndResend.erase(i);
+		} else {
+			nextTimeout = std::min(sent - checkTime, nextTimeout);
+			++i;
+		}
+	}
 	if (resent) {
 		_sessionData->queueNeedToResumeAndSend();
 	}
@@ -338,6 +396,8 @@ void SessionPrivate::destroyAllConnections() {
 	_waitForReceivedTimer.cancel();
 	_waitForConnectedTimer.cancel();
 	_testConnections.clear();
+
+	QWriteLocker lock(&_stateMutex);
 	_connection = nullptr;
 }
 
@@ -345,12 +405,8 @@ void SessionPrivate::cdnConfigChanged() {
 	connectToServer(true);
 }
 
-int32 SessionPrivate::getShiftedDcId() const {
-	return _shiftedDcId;
-}
-
 void SessionPrivate::dcOptionsChanged() {
-	_retryTimeout = 1;
+	resetRetryTimeout();
 	connectToServer(true);
 }
 
@@ -358,7 +414,7 @@ int32 SessionPrivate::getState() const {
 	QReadLocker lock(&_stateMutex);
 	int32 result = _state;
 	if (_state < 0) {
-		if (_retryTimer.isActive()) {
+		if (_retryWillFinish) {
 			result = int32(crl::now() - _retryWillFinish);
 			if (result >= 0) {
 				result = -1;
@@ -392,9 +448,8 @@ bool SessionPrivate::setState(int state, int ifState) {
 	}
 	_state = state;
 	if (state < 0) {
-		_retryTimeout = -state;
-		_retryTimer.callOnce(_retryTimeout);
-		_retryWillFinish = crl::now() + _retryTimeout;
+		_retryTimer.callOnce(-state);
+		_retryWillFinish = crl::now() - state;
 	}
 	lock.unlock();
 
@@ -426,6 +481,7 @@ void SessionPrivate::changeSessionId() {
 	_ackRequestData.clear();
 	_resendRequestData.clear();
 	_stateRequestData.clear();
+	_stateAndResendRequests.clear();
 	_receivedMessageIds.clear();
 }
 
@@ -571,6 +627,10 @@ MTPVector<MTPJSONObjectValue> SessionPrivate::prepareInitParams() {
 }
 
 void SessionPrivate::tryToSend() {
+	const auto sending = Test::SendingScope(_instance);
+	if (sending.held()) {
+		return;
+	}
 	DEBUG_LOG(("MTP Info: tryToSend for dc %1.").arg(_shiftedDcId));
 	if (!_connection) {
 		DEBUG_LOG(("MTP Info: not yet connected in dc %1.").arg(_shiftedDcId));
@@ -646,11 +706,19 @@ void SessionPrivate::tryToSend() {
 		if (!_stateRequestData.empty()) {
 			auto ids = QVector<MTPlong>();
 			ids.reserve(_stateRequestData.size());
+			QReadLocker locker(_sessionData->haveSentMutex());
+			const auto &haveSent = _sessionData->haveSentMap();
 			for (const auto id : base::take(_stateRequestData)) {
-				ids.push_back(MTP_long(id));
+				if (haveSent.contains(id)) {
+					ids.push_back(MTP_long(id));
+				}
 			}
-			stateRequest = SerializedRequest::Serialize(MTPMsgsStateReq(
-				MTP_msgs_state_req(MTP_vector<MTPlong>(ids))));
+			locker.unlock();
+			if (!ids.isEmpty()) {
+				stateRequest = SerializedRequest::Serialize(
+					MTPMsgsStateReq(MTP_msgs_state_req(
+						MTP_vector<MTPlong>(ids))));
+			}
 		}
 		if (_connection->usingHttpWait()) {
 			httpWaitRequest = SerializedRequest::Serialize(MTPHttpWait(
@@ -684,7 +752,8 @@ void SessionPrivate::tryToSend() {
 			: _instance->systemVersion();
 		const auto appVersion = ComputeAppVersion();
 		const auto proxyType = _options->proxy.type;
-		const auto mtprotoProxy = (proxyType == ProxyData::Type::Mtproto);
+		const auto mtprotoProxy = (proxyType == ProxyData::Type::Mtproto)
+			|| (proxyType == ProxyData::Type::Web);
 		const auto clientProxyFields = mtprotoProxy
 			? MTP_inputClientProxy(
 				MTP_string(_options->proxy.host),
@@ -795,6 +864,7 @@ void SessionPrivate::tryToSend() {
 			if (toSendRequest->requestId) {
 				if (toSendRequest.needAck()) {
 					toSendRequest->lastSentTime = crl::now();
+					toSendRequest->delivered = false;
 
 					QWriteLocker locker2(_sessionData->haveSentMutex());
 					auto &haveSent = _sessionData->haveSentMap();
@@ -904,6 +974,7 @@ void SessionPrivate::tryToSend() {
 				if (request->requestId) {
 					if (request.needAck()) {
 						request->lastSentTime = crl::now();
+						request->delivered = false;
 						int32 reqNeedsLayer = (needsLayer && request->needsLayer) ? toSendRequest->size() : 0;
 						if (request->after) {
 							WrapInvokeAfter(toSendRequest, request, haveSent, reqNeedsLayer ? initSizeInInts : 0);
@@ -977,13 +1048,14 @@ void SessionPrivate::tryToSend() {
 				bigMsgId,
 				forceNewMsgId);
 			_sentContainers.emplace(containerMsgId, std::move(sentIdsWrap));
-
-			if (scheduleCheckSentRequests && !_checkSentRequestsTimer.isActive()) {
-				_checkSentRequestsTimer.callOnce(kCheckSentRequestTimeout);
-			}
+		}
+		if (scheduleCheckSentRequests
+			&& !_checkSentRequestsTimer.isActive()) {
+			_checkSentRequestsTimer.callOnce(
+				kCheckSentRequestTimeout);
 		}
 	}
-	sendSecureRequest(std::move(toSendRequest), needAnyResponse);
+	sendSecureRequest(std::move(toSendRequest), needAnyResponse, sendAll);
 	if (someSkipped) {
 		InvokeQueued(this, [=] {
 			tryToSend();
@@ -992,6 +1064,7 @@ void SessionPrivate::tryToSend() {
 }
 
 void SessionPrivate::retryByTimer() {
+	cancelRetryTimer();
 	if (_retryTimeout < 3) {
 		++_retryTimeout;
 	} else if (_retryTimeout == 3) {
@@ -1002,10 +1075,22 @@ void SessionPrivate::retryByTimer() {
 	connectToServer();
 }
 
-void SessionPrivate::restartNow() {
-	_retryTimeout = 1;
+void SessionPrivate::resetRetryTimeout() {
+	_retryTimeout = 1; // reset restart() timer
+	_transportFlood = false;
+}
+
+void SessionPrivate::cancelRetryTimer() {
+	QWriteLocker lock(&_stateMutex);
 	_retryTimer.cancel();
+	_retryWillFinish = 0;
+}
+
+void SessionPrivate::restartNow(uint64 reInitGeneration) {
+	resetRetryTimeout();
+	cancelRetryTimer();
 	restart();
+	_reInitGeneration = reInitGeneration;
 }
 
 void SessionPrivate::connectToServer(bool afterConfig) {
@@ -1013,6 +1098,7 @@ void SessionPrivate::connectToServer(bool afterConfig) {
 		return;
 	}
 
+	_attemptStartedAt = 0;
 	destroyAllConnections();
 
 	if (realDcTypeChanged() && _keyCreator) {
@@ -1031,7 +1117,8 @@ void SessionPrivate::connectToServer(bool afterConfig) {
 			return;
 		}
 	}
-	if (_options->proxy.type == ProxyData::Type::Mtproto) {
+	if (_options->proxy.type == ProxyData::Type::Mtproto
+		|| _options->proxy.type == ProxyData::Type::Web) {
 		// host, port, secret for mtproto proxy are taken from proxy.
 		appendTestConnection(DcOptions::Variants::Tcp, {}, 0, {});
 	} else {
@@ -1076,7 +1163,7 @@ void SessionPrivate::connectToServer(bool afterConfig) {
 	if (_testConnections.empty()) {
 		if (_instance->isKeysDestroyer()) {
 			LOG(("MTP Error: DC %1 options for not found for auth key destruction!").arg(_shiftedDcId));
-			_instance->keyWasPossiblyDestroyed(_shiftedDcId);
+			keyWasPossiblyDestroyed();
 			return;
 		} else if (afterConfig) {
 			LOG(("MTP Error: DC %1 options for not found right after config load!").arg(_shiftedDcId));
@@ -1100,7 +1187,7 @@ void SessionPrivate::connectToServer(bool afterConfig) {
 		});
 	}
 
-	_retryTimer.cancel();
+	cancelRetryTimer();
 	_waitForConnectedTimer.cancel();
 
 	setState(ConnectingState);
@@ -1109,12 +1196,15 @@ void SessionPrivate::connectToServer(bool afterConfig) {
 	_pingId = _pingMsgId = _pingIdToSend = _pingSendAt = 0;
 	_pingSender.cancel();
 
+	accumulate_max(_waitForConnected, _instance->connectTimeoutHint(bareDc));
+	_attemptStartedAt = crl::now();
 	_waitForConnectedTimer.callOnce(_waitForConnected);
 }
 
 void SessionPrivate::restart() {
 	DEBUG_LOG(("MTP Info: restarting Connection"));
 
+	const auto started = base::take(_attemptStartedAt);
 	_waitForReceivedTimer.cancel();
 	_waitForConnectedTimer.cancel();
 
@@ -1127,16 +1217,25 @@ void SessionPrivate::restart() {
 		return;
 	}
 
-	DEBUG_LOG(("MTP Info: restart timeout: %1ms").arg(_retryTimeout));
+	const auto elapsed = started ? (crl::now() - started) : crl::time(0);
+	const auto wait = (_transportFlood || _retryTimeout <= kOutageRetryInterval)
+		? crl::time(_retryTimeout)
+		: std::max(kOutageRetryInterval - elapsed, crl::time(1));
+	DEBUG_LOG(("MTP Info: restart timeout: %1ms").arg(wait));
 
-	setState(-_retryTimeout);
+	setState(-int(wait));
 }
 
-void SessionPrivate::onSentSome(uint64 size) {
+void SessionPrivate::onSentSome(uint64 size, bool behindUnanswered) {
 	if (!_waitForReceivedTimer.isActive()) {
 		auto remain = static_cast<uint64>(_waitForReceived);
 		if (!_oldConnection) {
 			Assert(remain <= kMaxReceiveTimeout);
+
+			// A reply may wait behind undelivered requests.
+			if (behindUnanswered) {
+				size = std::max(size, haveSentBytes());
+			}
 
 			// 8kb / sec, so 512 kb give 64 sec
 			auto remainBySize = size * _waitForReceived / 8192;
@@ -1169,7 +1268,7 @@ void SessionPrivate::onReceivedSome() {
 			).arg(_waitForReceived));
 
 		if (ms > 0 && ms * 2 < _waitForReceived) {
-			_waitForReceived = qMax(ms * 2, kMinReceiveTimeout);
+			_waitForReceived = std::max(ms * 2, kMinReceiveTimeout);
 		}
 		_firstSentAt = -1;
 	}
@@ -1210,6 +1309,31 @@ void SessionPrivate::sendPingForce() {
 	}
 }
 
+void SessionPrivate::checkConnection() {
+	if (!_connection
+		|| !_keyId
+		|| _keyCreator
+		|| getState() != ConnectedState) {
+		return;
+	}
+	const auto budget = std::max(
+		kCheckConnectionTimeout,
+		2 * _connection->pingTime());
+	if (!_pingId || !_waitForReceivedTimer.isActive()) {
+		if (!_pingIdToSend) {
+			_pingIdToSend = base::RandomValue<mtpPingId>();
+		}
+		tryToSend();
+	}
+	if (_pingId
+		&& _waitForReceivedTimer.remainingTime() > budget
+		&& _firstSentAt < 0
+		&& _allowFastCheckAt <= crl::now()
+		&& !haveSentBytes()) {
+		_waitForReceivedTimer.callOnce(budget);
+	}
+}
+
 void SessionPrivate::waitReceivedFailed() {
 	Expects(_options != nullptr);
 
@@ -1219,6 +1343,7 @@ void SessionPrivate::waitReceivedFailed() {
 			_waitForReceived * 2,
 			kMaxReceiveTimeout);
 	}
+	_allowFastCheckAt = crl::now() + kPingSendAfter;
 	doDisconnect();
 	if (_retryTimer.isActive()) {
 		return;
@@ -1333,7 +1458,8 @@ void SessionPrivate::handleReceived() {
 			return restart();
 		}
 
-		if ((messageLength > kMaxMessageLength)
+		if ((messageLength < kIntSize)
+			|| (messageLength > kMaxMessageLength)
 			|| (messageLength & 0x03)
 			|| (paddingSize < kMinPaddingSize)
 			|| (paddingSize > kMaxPaddingSize)) {
@@ -1363,10 +1489,12 @@ void SessionPrivate::handleReceived() {
 		}
 
 		const auto clientTime = base::unixtime::now();
-		const auto badTime = (serverTime > clientTime + 60)
-			|| (serverTime + 300 < clientTime);
+		const auto lag = int64(clientTime) - serverTime;
+		const auto badTime = (lag < -60) || (lag > kMaxServerTimeLag);
 		if (badTime) {
 			DEBUG_LOG(("MTP Info: bad server time from msg_id: %1, my time: %2").arg(serverTime).arg(clientTime));
+		} else if (serverTime > clientTime) {
+			base::unixtime::update(serverTime);
 		}
 
 		bool wasConnected = (getState() == ConnectedState);
@@ -1402,12 +1530,13 @@ void SessionPrivate::handleReceived() {
 			msgId,
 			needAck);
 		if (registered == ReceivedIdsManager::Result::Success) {
+			auto unpackedBudget = kMaxUnpackedMessageLength;
 			res = handleOneReceived(from, end, msgId, {
 				.outerMsgId = msgId,
 				.serverSalt = serverSalt,
 				.serverTime = serverTime,
 				.badTime = badTime,
-			});
+			}, unpackedBudget, 0);
 		} else if (registered == ReceivedIdsManager::Result::TooOld) {
 			res = HandleResult::ResetSession;
 		}
@@ -1420,11 +1549,11 @@ void SessionPrivate::handleReceived() {
 		}
 
 		auto lock = QReadLocker(_sessionData->haveReceivedMutex());
-		const auto tryToReceive = !_sessionData->haveReceivedMessages().empty();
+		const auto receivedCount = _sessionData->haveReceivedMessages().size();
 		lock.unlock();
 
-		if (tryToReceive) {
-			DEBUG_LOG(("MTP Info: queueTryToReceive() - need to parse in another thread, %1 messages.").arg(_sessionData->haveReceivedMessages().size()));
+		if (receivedCount) {
+			DEBUG_LOG(("MTP Info: queueTryToReceive() - need to parse in another thread, %1 messages.").arg(receivedCount));
 			_sessionData->queueTryToReceive();
 		}
 
@@ -1436,7 +1565,7 @@ void SessionPrivate::handleReceived() {
 			}
 			return restart();
 		}
-		_retryTimeout = 1; // reset restart() timer
+		resetRetryTimeout();
 
 		_startedConnectingAt = crl::time(0);
 
@@ -1455,18 +1584,35 @@ SessionPrivate::HandleResult SessionPrivate::handleOneReceived(
 		const mtpPrime *from,
 		const mtpPrime *end,
 		uint64 msgId,
-		OuterInfo info) {
+		OuterInfo info,
+		int &unpackedBudget,
+		int gzipDepth) {
 	Expects(from < end);
 
 	switch (mtpTypeId(*from)) {
 
 	case mtpc_gzip_packed: {
 		DEBUG_LOG(("Message Info: gzip container"));
-		mtpBuffer response = ungzip(++from, end);
+		if (gzipDepth >= kMaxGzipNesting) {
+			LOG(("RPC Error: gzip nesting exceeds %1."
+				).arg(kMaxGzipNesting));
+			return HandleResult::RestartConnection;
+		}
+		auto response = ungzip(
+			++from,
+			end,
+			unpackedBudget);
 		if (response.empty()) {
 			return HandleResult::RestartConnection;
 		}
-		return handleOneReceived(response.data(), response.data() + response.size(), msgId, info);
+		unpackedBudget -= int(response.size() * sizeof(mtpPrime));
+		return handleOneReceived(
+			response.data(),
+			response.data() + response.size(),
+			msgId,
+			info,
+			unpackedBudget,
+			gzipDepth + 1);
 	}
 
 	case mtpc_msg_container: {
@@ -1521,7 +1667,13 @@ SessionPrivate::HandleResult SessionPrivate::handleOneReceived(
 				inMsgId.v,
 				needAck);
 			if (registered == ReceivedIdsManager::Result::Success) {
-				res = handleOneReceived(from, otherEnd, inMsgId.v, info);
+				res = handleOneReceived(
+					from,
+					otherEnd,
+					inMsgId.v,
+					info,
+					unpackedBudget,
+					gzipDepth);
 				info.badTime = false;
 			} else if (registered == ReceivedIdsManager::Result::TooOld) {
 				res = HandleResult::ResetSession;
@@ -1550,7 +1702,9 @@ SessionPrivate::HandleResult SessionPrivate::handleOneReceived(
 			if (!requestsFixTimeSalt(ids, info)) {
 				return HandleResult::Ignored;
 			}
-		} else {
+		} else if (msgId == info.outerMsgId
+			|| (int64(base::unixtime::now()) - info.serverTime
+				<= kMaxServerTimeLag)) {
 			correctUnixtimeByFastRequest(ids, info.serverTime);
 		}
 		requestsAcked(ids);
@@ -1678,8 +1832,10 @@ SessionPrivate::HandleResult SessionPrivate::handleOneReceived(
 
 		_sessionSalt = data.vnew_server_salt().v;
 
-		// Don't force time update here.
-		base::unixtime::update(info.serverTime);
+		if (!IsDelayedAnswer(resendId, info.serverTime)) {
+			// Don't force time update here.
+			base::unixtime::update(info.serverTime);
+		}
 
 		if (_bindMsgId) {
 			LOG(("Message Info: bad_server_salt received while binding temp key, restarting."));
@@ -1692,7 +1848,7 @@ SessionPrivate::HandleResult SessionPrivate::handleOneReceived(
 
 		info.badTime = false;
 
-		DEBUG_LOG(("Message Info: unixtime updated, now %1, server_salt updated, now %2, resending...").arg(info.serverTime).arg(info.serverSalt));
+		DEBUG_LOG(("Message Info: server time %1, server_salt updated, now %2, resending...").arg(info.serverTime).arg(info.serverSalt));
 		resend(resendId);
 	} return HandleResult::Success;
 
@@ -1718,9 +1874,11 @@ SessionPrivate::HandleResult SessionPrivate::handleOneReceived(
 			if (info.serverSalt) {
 				_sessionSalt = info.serverSalt; // requestsFixTimeSalt with no lookup
 			}
-			correctUnixtimeWithBadLocal(info.serverTime);
+			if (!IsDelayedAnswer(reqMsgId, info.serverTime)) {
+				correctUnixtimeWithBadLocal(info.serverTime);
 
-			DEBUG_LOG(("Message Info: unixtime updated from mtpc_msgs_state_info, now %1").arg(info.serverTime));
+				DEBUG_LOG(("Message Info: unixtime updated from mtpc_msgs_state_info, now %1").arg(info.serverTime));
+			}
 
 			info.badTime = false;
 		}
@@ -1822,7 +1980,7 @@ SessionPrivate::HandleResult SessionPrivate::handleOneReceived(
 	} return HandleResult::Success;
 
 	case mtpc_rpc_result: {
-		if (from + 3 > end) {
+		if (end - from < 4) {
 			return HandleResult::ParseError;
 		}
 		auto response = mtpBuffer();
@@ -1848,10 +2006,19 @@ SessionPrivate::HandleResult SessionPrivate::handleOneReceived(
 		mtpTypeId typeId = from[0];
 		if (typeId == mtpc_gzip_packed) {
 			DEBUG_LOG(("RPC Info: gzip container"));
-			response = ungzip(++from, end);
+			if (gzipDepth >= kMaxGzipNesting) {
+				LOG(("RPC Error: gzip nesting exceeds %1."
+					).arg(kMaxGzipNesting));
+				return HandleResult::RestartConnection;
+			}
+			response = ungzip(
+				++from,
+				end,
+				unpackedBudget);
 			if (response.empty()) {
 				return HandleResult::RestartConnection;
 			}
+			unpackedBudget -= int(response.size() * sizeof(mtpPrime));
 			typeId = response[0];
 		} else {
 			response.resize(end - from);
@@ -1865,7 +2032,9 @@ SessionPrivate::HandleResult SessionPrivate::handleOneReceived(
 			// the initConnection, so we're not sure yet that it was inited.
 			// Wait till a good response is received.
 		} else {
-			_sessionData->notifyConnectionInited(*_options);
+			_sessionData->notifyConnectionInited(
+				*_options,
+				_reInitGeneration);
 		}
 		requestsAcked(ids, true);
 
@@ -1876,12 +2045,7 @@ SessionPrivate::HandleResult SessionPrivate::handleOneReceived(
 		const auto requestId = wasSent(requestMsgId);
 		if (requestId && requestId != mtpRequestId(0xFFFFFFFF)) {
 			// Save rpc_result for processing in the main thread.
-			QWriteLocker locker(_sessionData->haveReceivedMutex());
-			_sessionData->haveReceivedMessages().push_back({
-				.reply = std::move(response),
-				.outerMsgId = info.outerMsgId,
-				.requestId = requestId,
-			});
+			queueResponse(std::move(response), info.outerMsgId, requestId);
 		} else {
 			DEBUG_LOG(("RPC Info: requestId not found for msgId %1").arg(requestMsgId));
 		}
@@ -1965,6 +2129,46 @@ SessionPrivate::HandleResult SessionPrivate::handleOneReceived(
 		requestsAcked(ids, true);
 	} return HandleResult::Success;
 
+	case mtpc_destroy_auth_key_ok:
+	case mtpc_destroy_auth_key_none:
+	case mtpc_destroy_auth_key_fail: {
+		if (!_instance->isKeysDestroyer()
+			|| info.badTime
+			|| (end - from) != 1) {
+			break;
+		}
+		auto sentMsgId = mtpMsgId();
+		auto requestId = mtpRequestId();
+		{
+			QReadLocker locker(_sessionData->haveSentMutex());
+			for (const auto &[id, request] : _sessionData->haveSentMap()) {
+				if (IsDestroyAuthKeyRequest(request)) {
+					sentMsgId = id;
+					requestId = request->requestId;
+					break;
+				}
+			}
+		}
+		if (!requestId) {
+			QReadLocker locker(_sessionData->toSendMutex());
+			const auto &toSend = _sessionData->toSendMap();
+			for (const auto &[id, resendingId] : _resendingIds) {
+				const auto i = toSend.find(resendingId);
+				if (i != toSend.cend() && IsDestroyAuthKeyRequest(i->second)) {
+					sentMsgId = id;
+					requestId = resendingId;
+					break;
+				}
+			}
+		}
+		if (!requestId) {
+			break;
+		}
+		requestsAcked(QVector<MTPlong>(1, MTP_long(sentMsgId)), true);
+		queueResponse(mtpBuffer(1, *from), info.outerMsgId, requestId);
+		_destroyAnswerQueued = true;
+	} return HandleResult::Success;
+
 	}
 
 	if (info.badTime) {
@@ -1992,6 +2196,18 @@ SessionPrivate::HandleResult SessionPrivate::handleOneReceived(
 	return HandleResult::Success;
 }
 
+void SessionPrivate::queueResponse(
+		mtpBuffer &&reply,
+		mtpMsgId outerMsgId,
+		mtpRequestId requestId) {
+	QWriteLocker locker(_sessionData->haveReceivedMutex());
+	_sessionData->haveReceivedMessages().push_back({
+		.reply = std::move(reply),
+		.outerMsgId = outerMsgId,
+		.requestId = requestId,
+	});
+}
+
 SessionPrivate::HandleResult SessionPrivate::handleBindResponse(
 		mtpMsgId requestMsgId,
 		const mtpBuffer &response) {
@@ -2010,6 +2226,10 @@ SessionPrivate::HandleResult SessionPrivate::handleBindResponse(
 		}
 		_sessionData->queueNeedToResumeAndSend();
 		return HandleResult::Success;
+	case DcKeyBindState::BadTemporaryKey:
+		LOG(("MTP Info: Temporary key %1 expiration rejected, recreating."
+			).arg(_encryptionKey->keyId()));
+		return HandleResult::DestroyTemporaryKey;
 	case DcKeyBindState::DefinitelyDestroyed:
 		if (destroyOldEnoughPersistentKey()) {
 			return HandleResult::DestroyTemporaryKey;
@@ -2022,52 +2242,74 @@ SessionPrivate::HandleResult SessionPrivate::handleBindResponse(
 	Unexpected("Result of BoundKeyCreator::handleBindResponse.");
 }
 
-mtpBuffer SessionPrivate::ungzip(const mtpPrime *from, const mtpPrime *end) const {
-	mtpBuffer result; // * 4 because of mtpPrime type
-	result.resize(0);
-
+mtpBuffer SessionPrivate::ungzip(
+		const mtpPrime *from,
+		const mtpPrime *end,
+		int sizeLimit) const {
+	if (sizeLimit <= 0) {
+		LOG(("RPC Error: unpacked gzip data exceeds %1 bytes."
+			).arg(kMaxUnpackedMessageLength));
+		return {};
+	}
 	MTPstring packed;
 	if (!packed.read(from, end)) { // read packed string as serialized mtp string type
 		LOG(("RPC Error: could not read gziped bytes."));
-		return result;
+		return {};
 	}
-	uint32 packedLen = packed.v.size(), unpackedChunk = packedLen;
+	const auto packedLen = uint32(packed.v.size());
 
-	z_stream stream;
-	stream.zalloc = 0;
-	stream.zfree = 0;
-	stream.opaque = 0;
-	stream.avail_in = 0;
-	stream.next_in = 0;
-	int res = inflateInit2(&stream, 16 + MAX_WBITS);
+	auto stream = z_stream{};
+	const auto res = inflateInit2(&stream, 16 + MAX_WBITS);
 	if (res != Z_OK) {
 		LOG(("RPC Error: could not init zlib stream, code: %1").arg(res));
-		return result;
+		return {};
 	}
+	const auto guard = gsl::finally([&] { inflateEnd(&stream); });
 	stream.avail_in = packedLen;
 	stream.next_in = reinterpret_cast<Bytef*>(packed.v.data());
 
-	stream.avail_out = 0;
-	while (!stream.avail_out) {
-		result.resize(result.size() + unpackedChunk);
-		stream.avail_out = unpackedChunk * sizeof(mtpPrime);
-		stream.next_out = (Bytef*)&result[result.size() - unpackedChunk];
-		int res = inflate(&stream, Z_NO_FLUSH);
+	auto result = mtpBuffer();
+	while (true) {
+		const auto unpackedLength = int(
+			result.size() * sizeof(mtpPrime));
+		if (unpackedLength >= sizeLimit) {
+			auto extra = Bytef();
+			stream.avail_out = 1;
+			stream.next_out = &extra;
+			const auto res = inflate(&stream, Z_NO_FLUSH);
+			if (res == Z_STREAM_END && stream.avail_out == 1) {
+				stream.avail_out = 0;
+				break;
+			}
+			LOG(("RPC Error: unpacked gzip data exceeds %1 bytes."
+				).arg(kMaxUnpackedMessageLength));
+			return {};
+		}
+		const auto chunkSize = std::min(
+			kUnpackedChunkSize,
+			sizeLimit - unpackedLength);
+		const auto oldSize = result.size();
+		result.resize(oldSize + chunkSize / sizeof(mtpPrime));
+		stream.avail_out = static_cast<uInt>(chunkSize);
+		stream.next_out = reinterpret_cast<Bytef*>(result.data() + oldSize);
+		const auto res = inflate(&stream, Z_NO_FLUSH);
 		if (res != Z_OK && res != Z_STREAM_END) {
-			inflateEnd(&stream);
 			LOG(("RPC Error: could not unpack gziped data, code: %1").arg(res));
-			DEBUG_LOG(("RPC Error: bad gzip: %1").arg(Logs::mb(packed.v.constData(), packedLen).str()));
-			return mtpBuffer();
+			return {};
+		} else if (res == Z_STREAM_END) {
+			break;
+		} else if (stream.avail_out) {
+			LOG(("RPC Error: incomplete gzip data."));
+			return {};
 		}
 	}
 	if (stream.avail_out & 0x03) {
-		uint32 badSize = result.size() * sizeof(mtpPrime) - stream.avail_out;
+		const auto badSize = result.size() * sizeof(mtpPrime)
+			- stream.avail_out;
 		LOG(("RPC Error: bad length of unpacked data %1").arg(badSize));
-		DEBUG_LOG(("RPC Error: bad unpacked data %1").arg(Logs::mb(result.data(), badSize).str()));
-		return mtpBuffer();
+		return {};
 	}
 	result.resize(result.size() - (stream.avail_out >> 2));
-	inflateEnd(&stream);
 	if (!result.size()) {
 		LOG(("RPC Error: bad length of unpacked data 0"));
 	}
@@ -2081,7 +2323,9 @@ bool SessionPrivate::requestsFixTimeSalt(const QVector<MTPlong> &ids, const Oute
 			if (info.serverSalt) {
 				_sessionSalt = info.serverSalt;
 			}
-			correctUnixtimeWithBadLocal(info.serverTime);
+			if (!IsDelayedAnswer(id.v, info.serverTime)) {
+				correctUnixtimeWithBadLocal(info.serverTime);
+			}
 			return true;
 		}
 	}
@@ -2146,6 +2390,7 @@ void SessionPrivate::requestsAcked(const QVector<MTPlong> &ids, bool byResponse)
 
 				if (!byResponse && _instance->hasCallback(requestId)) {
 					DEBUG_LOG(("Message Info: ignoring ACK for msgId %1 because request %2 requires a response").arg(msgId).arg(requestId));
+					i->second->delivered = true;
 					continue;
 				}
 				haveSent.erase(i);
@@ -2318,8 +2563,19 @@ void SessionPrivate::onConnected(
 		return restart();
 	}
 
-	_waitForConnected = kMinConnectedTimeout;
-	_waitForConnectedTimer.cancel();
+	auto learned = crl::time(0);
+	if (const auto started = base::take(_attemptStartedAt)) {
+		const auto ms = crl::now() - started;
+		const auto enough = ms + ms / 4;
+		learned = kMinConnectedTimeout;
+		while (learned < enough && learned < kMaxConnectedTimeout) {
+			learned *= 2;
+		}
+		_instance->setConnectTimeoutHint(BareDcId(_shiftedDcId), learned);
+		DEBUG_LOG(("MTP Info: connected in %1ms, timeout hint: %2ms"
+			).arg(ms
+			).arg(learned));
+	}
 
 	const auto i = ranges::find(
 		_testConnections,
@@ -2337,10 +2593,7 @@ void SessionPrivate::onConnected(
 		_waitForBetterTimer.callOnce(kWaitForBetterTimeout);
 	} else {
 		DEBUG_LOG(("MTP Info: connection through IPv4 succeed."));
-		_waitForBetterTimer.cancel();
-		_connection = std::move(i->data);
-		_testConnections.clear();
-		checkAuthKey();
+		useTestConnection(*i, learned);
 	}
 }
 
@@ -2357,9 +2610,6 @@ void SessionPrivate::onDisconnected(
 }
 
 void SessionPrivate::confirmBestConnection() {
-	if (_waitForBetterTimer.isActive()) {
-		return;
-	}
 	const auto i = ranges::max_element(
 		_testConnections,
 		std::less<>(),
@@ -2368,16 +2618,18 @@ void SessionPrivate::confirmBestConnection() {
 		});
 	Assert(i != end(_testConnections));
 	if (!i->data->isConnected()) {
+		if (!_waitForConnectedTimer.isActive()) {
+			waitConnectedFailed();
+		}
+		return;
+	} else if (_waitForBetterTimer.isActive()) {
 		return;
 	}
 
 	DEBUG_LOG(("MTP Info: can't connect through better, using %1."
 		).arg(i->data->tag()));
 
-	_connection = std::move(i->data);
-	_testConnections.clear();
-
-	checkAuthKey();
+	useTestConnection(*i, 0);
 }
 
 void SessionPrivate::removeTestConnection(
@@ -2390,7 +2642,19 @@ void SessionPrivate::removeTestConnection(
 		end(_testConnections));
 }
 
-void SessionPrivate::checkAuthKey() {
+void SessionPrivate::useTestConnection(
+		TestConnection &test,
+		crl::time learned) {
+	_waitForBetterTimer.cancel();
+	_waitForConnectedTimer.cancel();
+	_waitForConnected = learned
+		? learned
+		: _instance->connectTimeoutHint(BareDcId(_shiftedDcId));
+	QWriteLocker lock(&_stateMutex);
+	_connection = std::move(test.data);
+	lock.unlock();
+	_testConnections.clear();
+
 	if (_keyId) {
 		authKeyChecked();
 	} else if (_instance->isKeysDestroyer()) {
@@ -2455,14 +2719,13 @@ void SessionPrivate::applyAuthKey(AuthKeyPtr &&encryptionKey) {
 		// We are here to destroy an old key, so we're done.
 		LOG(("MTP Error: No key %1 in updateAuthKey() for destroying."
 			).arg(_shiftedDcId));
-		_instance->keyWasPossiblyDestroyed(_shiftedDcId);
-	} else if (noMediaKeyWithExistingRegularKey()) {
-		DEBUG_LOG(("AuthKey Info: No key in updateAuthKey() for media, "
-			"but someone has created regular, trying to acquire."));
+		keyWasPossiblyDestroyed();
+	} else if (!_keyCreator) {
 		const auto dcType = tryAcquireKeyCreation();
 		if (_keyCreator && dcType != _currentDcType) {
 			DEBUG_LOG(("AuthKey Info: "
 				"Dc type changed for creation, restarting."));
+			_currentDcType = dcType;
 			restart();
 			return;
 		}
@@ -2478,12 +2741,6 @@ void SessionPrivate::applyAuthKey(AuthKeyPtr &&encryptionKey) {
 		DEBUG_LOG(("AuthKey Info: No key in updateAuthKey(), "
 			"but someone is creating already, waiting."));
 	}
-}
-
-bool SessionPrivate::noMediaKeyWithExistingRegularKey() const {
-	return (TemporaryKeyTypeByDcType(_currentDcType)
-			== TemporaryKeyType::MediaCluster)
-		&& _sessionData->getTemporaryKey(TemporaryKeyType::Regular);
 }
 
 bool SessionPrivate::destroyOldEnoughPersistentKey() {
@@ -2506,7 +2763,10 @@ bool SessionPrivate::destroyOldEnoughPersistentKey() {
 }
 
 DcType SessionPrivate::tryAcquireKeyCreation() {
-	if (_keyCreator) {
+	if (_keyCreator
+		|| (_keyId
+			&& _realDcType == DcType::MediaCluster
+			&& _currentDcType == DcType::Regular)) {
 		return _currentDcType;
 	} else if (_instance->isKeysDestroyer()) {
 		return _realDcType;
@@ -2531,6 +2791,7 @@ DcType SessionPrivate::tryAcquireKeyCreation() {
 				}
 				LOG(("AuthKey Error: could not choose public RSA key"));
 			}
+			WakeKeyWaiters(_instance, _shiftedDcId);
 			restart();
 			return;
 		}
@@ -2555,6 +2816,7 @@ DcType SessionPrivate::tryAcquireKeyCreation() {
 				: _sessionData->getPersistentKey();
 			if (!key) {
 				releaseKeyCreationOnFail();
+				WakeKeyWaiters(_instance, _shiftedDcId);
 				restart();
 				return;
 			}
@@ -2570,9 +2832,7 @@ DcType SessionPrivate::tryAcquireKeyCreation() {
 			}
 		}
 	};
-	delegate.sentSome = [=](uint64 size) {
-		onSentSome(size);
-	};
+	delegate.sentSome = [=](uint64 size) { onSentSome(size, false); };
 	delegate.receivedSome = [=] {
 		onReceivedSome();
 	};
@@ -2606,11 +2866,16 @@ void SessionPrivate::onError(
 		qint32 errorCode) {
 	if (errorCode == -429) {
 		LOG(("Protocol Error: -429 flood code returned!"));
+		_transportFlood = true;
 	} else if (errorCode == -444) {
 		LOG(("Protocol Error: -444 bad dc_id code returned!"));
-		InvokeQueued(_instance, [instance = _instance] {
-			instance->badConfigurationError();
-		});
+		const auto &proxy = _options->proxy;
+		if (proxy.type == ProxyData::Type::Mtproto
+			|| proxy.type == ProxyData::Type::Web) {
+			InvokeQueued(_instance, [instance = _instance, proxy] {
+				instance->badConfigurationError(proxy);
+			});
+		}
 	}
 	removeTestConnection(connection);
 
@@ -2636,21 +2901,32 @@ void SessionPrivate::handleError(int errorCode) {
 void SessionPrivate::destroyTemporaryKey() {
 	if (_instance->isKeysDestroyer()) {
 		LOG(("MTP Info: -404 error received in destroyer %1, assuming key was destroyed.").arg(_shiftedDcId));
-		_instance->keyWasPossiblyDestroyed(_shiftedDcId);
+		keyWasPossiblyDestroyed();
 		return;
 	}
 	LOG(("MTP Info: -404 error received in %1 with temporary key, assuming it was destroyed.").arg(_shiftedDcId));
+	const auto hadKeyCreator = (_keyCreator != nullptr);
 	releaseKeyCreationOnFail();
 	if (_encryptionKey) {
 		_sessionData->destroyTemporaryKey(_encryptionKey->keyId());
 	}
 	applyAuthKey(nullptr);
+	if (hadKeyCreator) {
+		WakeKeyWaiters(_instance, _shiftedDcId);
+	}
 	restart();
+}
+
+void SessionPrivate::keyWasPossiblyDestroyed() {
+	if (!_destroyAnswerQueued) {
+		_instance->keyWasPossiblyDestroyed(_shiftedDcId);
+	}
 }
 
 bool SessionPrivate::sendSecureRequest(
 		SerializedRequest &&request,
-		bool needAnyResponse) {
+		bool needAnyResponse,
+		bool behindUnanswered) {
 	request.addPadding(false);
 
 	uint32 fullSize = request->size();
@@ -2700,10 +2976,23 @@ bool SessionPrivate::sendSecureRequest(
 	_connection->sendData(std::move(packet));
 
 	if (needAnyResponse) {
-		onSentSome((prefix + fullSize) * sizeof(mtpPrime));
+		onSentSome(
+			(prefix + fullSize) * sizeof(mtpPrime),
+			behindUnanswered);
 	}
 
 	return true;
+}
+
+uint64 SessionPrivate::haveSentBytes() const {
+	QReadLocker locker(_sessionData->haveSentMutex());
+	auto result = uint64();
+	for (const auto &[msgId, request] : _sessionData->haveSentMap()) {
+		if (!request->delivered) {
+			result += request.messageSize() * sizeof(mtpPrime);
+		}
+	}
+	return result;
 }
 
 mtpRequestId SessionPrivate::wasSent(mtpMsgId msgId) const {

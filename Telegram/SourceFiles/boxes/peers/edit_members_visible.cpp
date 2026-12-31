@@ -7,18 +7,18 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "boxes/peers/edit_members_visible.h"
 
+#include "apiwrap.h"
 #include "boxes/peers/edit_peer_info_box.h"
 #include "data/data_channel.h"
-#include "ui/rp_widget.h"
-#include "ui/wrap/vertical_layout.h"
-#include "ui/wrap/slide_wrap.h"
-#include "ui/widgets/buttons.h"
-#include "ui/vertical_list.h"
-#include "settings/settings_common.h" // IconDescriptor.
+#include "lang/lang_keys.h"
 #include "main/main_app_config.h"
 #include "main/main_session.h"
-#include "apiwrap.h"
-#include "lang/lang_keys.h"
+#include "settings/settings_common.h" // IconDescriptor.
+#include "ui/widgets/buttons.h"
+#include "ui/wrap/vertical_layout.h"
+#include "ui/rp_widget.h"
+#include "ui/vertical_list.h"
+
 #include "styles/style_info.h"
 
 namespace {
@@ -65,8 +65,21 @@ namespace {
 			container,
 			tr::lng_profile_hide_participants_about());
 
-		button->toggledValue(
-		) | rpl::on_next([=](bool toggled) {
+		button->addClickHandler([=] {
+			const auto toggled = button->toggled();
+			const auto saved = [=] {
+				if (toggled) {
+					megagroup->addFlags(ChannelDataFlag::ParticipantsHidden);
+				} else {
+					megagroup->removeFlags(
+						ChannelDataFlag::ParticipantsHidden);
+				}
+			};
+			const auto refused = crl::guard(button, [=] {
+				state->toggled.fire(
+					(megagroup->flags()
+						& ChannelDataFlag::ParticipantsHidden) != 0);
+			});
 			megagroup->session().api().request(
 				MTPchannels_ToggleParticipantsHidden(
 					megagroup->inputChannel(),
@@ -74,8 +87,15 @@ namespace {
 				)
 			).done([=](const MTPUpdates &result) {
 				megagroup->session().api().applyUpdates(result);
+				saved();
+			}).fail([=](const MTP::Error &error) {
+				if (error.type() == u"CHAT_NOT_MODIFIED"_q) {
+					saved();
+				} else {
+					refused();
+				}
 			}).send();
-		}, button->lifetime());
+		});
 	}
 
 	return result;

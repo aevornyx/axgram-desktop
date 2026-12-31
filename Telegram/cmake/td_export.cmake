@@ -20,6 +20,8 @@ PRIVATE
     export/export_settings.h
     export/data/export_data_types.cpp
     export/data/export_data_types.h
+    export/data/export_message_counts.cpp
+    export/data/export_message_counts.h
     export/output/export_output_abstract.cpp
     export/output/export_output_abstract.h
     export/output/export_output_file.cpp
@@ -28,6 +30,7 @@ PRIVATE
     export/output/export_output_html.h
     export/output/export_output_html_and_json.cpp
     export/output/export_output_html_and_json.h
+    export/output/export_output_html_gift_offer.cpp
     export/output/export_output_json.cpp
     export/output/export_output_json.h
     export/output/export_output_result.h

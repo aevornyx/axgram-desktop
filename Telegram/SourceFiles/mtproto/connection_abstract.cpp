@@ -14,6 +14,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "base/unixtime.h"
 #include "base/random.h"
 
+#include <QtCore/QtEndian>
+
 namespace MTP {
 namespace details {
 namespace {
@@ -54,6 +56,7 @@ void ConnectionPointer::reset(AbstractConnection *value) {
 		disconnect(&AbstractConnection::receivedData);
 		disconnect(&AbstractConnection::receivedSome);
 		disconnect(&AbstractConnection::error);
+		disconnect(&AbstractConnection::floodReceived);
 		disconnect(&AbstractConnection::connected);
 		disconnect(&AbstractConnection::disconnected);
 		old->disconnectFromServer();
@@ -99,8 +102,8 @@ mtpBuffer AbstractConnection::prepareSecurePacket(
 	constexpr auto kTcpPostfixInts = 4;
 	result.reserve(kPrefixInts + size + kTcpPostfixInts);
 	result.resize(kPrefixInts);
-	*reinterpret_cast<uint64*>(&result[kAuthKeyIdPosition]) = keyId;
-	*reinterpret_cast<MTPint128*>(&result[kMessageKeyPosition]) = msgKey;
+	qToUnaligned(keyId, &result[kAuthKeyIdPosition]);
+	qToUnaligned(msgKey, &result[kMessageKeyPosition]);
 	return result;
 }
 
@@ -144,9 +147,10 @@ gsl::span<const mtpPrime> AbstractConnection::parseNotSecureResponse(
 }
 
 mtpBuffer AbstractConnection::preparePQFake(const MTPint128 &nonce) const {
-	return prepareNotSecurePacket(
-		MTPReq_pq(nonce),
-		base::unixtime::mtproto_msg_id());
+	const auto msgId = base::unixtime::mtproto_msg_id();
+	return _checkForKeyCreation
+		? prepareNotSecurePacket(MTPReq_pq_multi(nonce), msgId)
+		: prepareNotSecurePacket(MTPReq_pq(nonce), msgId);
 }
 
 std::optional<MTPResPQ> AbstractConnection::readPQFakeReply(

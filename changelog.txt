@@ -1,6 +1,270 @@
-7.0.13 (05.11.26)
+7.6 (29.12.26)
 
-- AxGram Glass accent color selection and consistent action icon colors.
+- Undo deleting chats and messages, archiving, unpinning, bans and more.
+- Show chats without bubbles using the Plain style in Chat Settings.
+- Record video messages in different shapes with Telegram Premium.
+- Link collectible usernames to your profile, channels, bots or wallet.
+- Connect your own AI provider key to AI agent bots and pick the model.
+- Craft with gifts stored in your wallet.
+- Choose a date range for chats when exporting all your data.
+- Add quotes with Markdown and replace media with a GIF when editing.
+- Mute the microphone or toggle the camera in calls by shortcuts.
+- Manage proxies, themes and notifications from the command line.
+- Many crash fixes and other bug fixes.
+
+7.5.4 (22.12.26)
+
+- Select several chats in the list to archive, mute or delete together.
+- Export chat history of a whole forum or a topic from its menu.
+- Pause animated profile pictures in chats in Power Usage settings.
+- Ask for confirmation before making a public channel private.
+- Reconnect faster after sleep or a network change.
+- Fix missing messages that arrive while the chats list is loading.
+- Many crash fixes and other bug fixes.
+
+7.5.3 (10.12.26)
+
+- Craft a gift bought on-chain straight from the craft list.
+- Record voice messages without a muted start and fades.
+- Many crash fixes and other bug fixes.
+
+7.5.2 (08.12.26)
+
+- Choose News channels by folders and hide channels from For You.
+- Translate For You posts automatically, set up in News Settings.
+- Open News in a separate window from the main menu.
+- Many crash fixes and other bug fixes.
+
+7.5.1 (04.12.26)
+
+- Add a volume slider to the call audio menu.
+- Fix launching on Windows 7.
+- Fix Replies and forum topic icons in the macOS window title.
+- Many crash fixes and other bug fixes.
+
+7.5 (03.12.26)
+
+- Read posts from your channels and recommended posts in News.
+- Speak a voice message and send it as text with Dictation.
+- Stake Grams from your Money section.
+- HTML profile pages of bots.
+- Share app sound in one-to-one screen shares.
+- Many crash fixes and other bug fixes.
+
+7.4.7 (26.11.26)
+
+- Add music to stories.
+- Cancel story uploads from the stories list.
+- Improve text rendering on Windows.
+- Several crash fixes.
+- Bug fixes and other minor improvements.
+
+7.4.6 (23.11.26)
+
+- On-chain gifts offers and sales from your Money section.
+- Memory safe and process isolated html widgets.
+- Stories drafting and posting.
+- Bot preview stories.
+
+7.4.5 beta (19.11.26)
+
+- Post stories.
+- Bug fixes and other minor improvements.
+- Update Qt to 6.12 and other dependencies.
+
+7.4.4 (13.11.26)
+
+- Bug fixes and other minor improvements.
+
+7.4.3 (12.11.26)
+
+- Bug fixes and other minor improvements.
+
+7.4.2 (10.11.26)
+
+- Bug fixes and other minor improvements.
+
+7.4.1 (06.11.26)
+
+- Fix crash on launch on some Windows systems.
+- Bug fixes and other minor improvements.
+
+7.4 (05.11.26)
+
+- HTML widgets in bots.
+
+7.3.5 (03.11.26)
+
+- Ask for camera and microphone access in mini apps on Windows and macOS.
+- Fix custom download folder and other settings getting reset.
+- Fix maximized window jitter on Windows.
+- Fix notifications moving off screen on Windows.
+- Fix missing notifications in bots with topics.
+- Fix exports of migrated groups missing the old group history.
+- Fix code blocks losing the indentation of their first line.
+- Fix many crashes and other bugs.
+
+7.3.4 beta (29.10.26)
+
+- Search apps, channels, posts and media in the search tabs.
+- Animate sent text messages flying into their bubbles.
+- Fix code blocks losing the indentation of their first line.
+- Fix save hotkeys doing nothing in media viewer.
+- Fix several crashes when forum topics are deleted.
+- Fix several other crashes and bugs.
+
+7.3.3 (21.10.26)
+
+- Show TON DNS gift owners as links, not address groups.
+- Fix green video tint when using D3D9 backend with ANGLE on Windows.
+- Fix transparent unusable media viewer with ANGLE on Windows.
+- Fix inability to type '?' showing Shortcuts legend instead.
+- Fix text rendering ignoring system settings on Windows.
+- Fix Chinese characters not showing on older Windows.
+- Fix possible crash in context loss on Windows.
+- Fix respecting Focus Mode on Windows.
+- Fix menu translation on macOS.
+- Fix several other crashes.
+- Add DESKTOP_APP_DISABLE_PRIVATE_QT_API build option. (allows to build tdesktop without the need to rebuild on Qt updates at the price of feature degradation and KWindowSystem dependency)
+
+7.3.2 (20.10.26)
+
+- Reply with quotes to rich messages.
+- Move your unique gifts to your Money card on the TON blockchain.
+- Decorate your Money card with your unique gifts.
+- QR code design for public usernames.
+- Migrate to Qt 6 on Windows.
+
+7.3.1 (09.10.26)
+
+- Fix wallet encryption with Windows Hello sometimes failing.
+- Fix same passcode saving in wallet encryption.
+- Fix copy-restricted media reaching Downloads.
+- Fix bad date colors in some custom themes.
+- Remove attaching Link in photo editor.
+
+7.3 (08.10.26)
+
+- Money.
+
+7.2.10 beta (25.09.26)
+
+- Update emoji to Unicode 17.
+- Submit the rich messages editor with Ctrl+Enter.
+- Play audio tracks in a rich message as a playlist.
+- Improve screen reader support for message selection and the unread bar.
+- Fix empty lines lost when converting an article to plain text.
+- Fix shared media and pinned messages in topics and Saved Messages.
+- Fix animated emoji effects autoplaying on already read messages.
+- Fix many crashes.
+
+7.2.9 (16.09.26)
+
+- Fix some tlottie incorrect renderings.
+
+7.2.8 (09.09.26)
+
+- Fix some more crashes with bad lottie files.
+
+7.2.7 (07.09.26)
+
+- Fix crashes with invalid lottie files.
+
+7.2.6 beta (04.09.26)
+
+- Add text tool with fonts, alignment and styles to the image editor.
+- Drop folders and file sets into a chat to send them as one archive.
+- Edit GIFs before sending them with a caption.
+- Rate a finished call with stars right in the call panel.
+- Make custom emoji out of video stickers.
+- Show a tooltip with the link for buttons in rich messages.
+- Show estimated result size in the video editor timeline.
+- Follow the scroll direction in swipe gestures.
+- Fix long sender name hiding the via-bot name in a bubble.
+- Fix GIF playback glitches in shared media and inline results.
+- Fix a crash in the new chat view for bots with topics.
+
+7.2.5 (03.09.26)
+
+- Switch to new autoupdate manifest source.
+
+7.2.4 (01.09.26)
+
+- First update with revoked signing key.
+
+7.2.3 (01.09.26)
+
+- First update with rotated signing key.
+
+7.2.2 (01.09.26)
+
+- First update of v2 update system.
+
+7.2.1 beta (28.08.26)
+
+- First beta version of v2 update system.
+
+7.2 (28.08.26)
+
+- First version of v2 update system.
+
+7.1.5 (02.09.26)
+
+- Fix crash on Linux.
+
+7.1.4 (01.09.26)
+
+- Widen rich message bubbles to fit wide content.
+- Choose fitting quality for video autoplay in channels.
+- Disable gift messages for recipients who charge for messages.
+- Fix glitches in the call panel, profile info and chat list menu.
+- Fix self-destructing media appearing in previews and downloads.
+- Fix unneeded re-encoding and quality issues when sending edited videos.
+- Fix sponsored messages hiding the userpic of the post above them.
+- Fix TON transactions history showing Stars entries after the first page.
+- Fix stealth mode not opening the chosen story from a profile.
+- Fix window activation from the tray on X11.
+- Crash fixes.
+
+7.1.3 (27.08.26)
+
+- Add emoji status actions to the custom emoji context menu.
+- Add slash menu with insertable blocks to the article editor.
+- Add ban and unban of users in channel direct messages.
+- Show reaction preview above the menu of who reacted list.
+- Highlight the search query when jumping to a found message.
+- Convert QuickTime videos to mp4 when sending them as GIFs.
+- Crash fixes.
+
+7.1.2 (24.08.26)
+
+- Show who reacted preview next to the cursor.
+- Improve restoring of opened windows and chats on relaunch.
+- Don't hide content from screenshots while the app is passcode-locked.
+- Fix saving of words with the system spellchecker.
+- Fix sorting of unmuted unread chats in folders.
+- Fix quote staying above the field after sending a message.
+- Fix some WEB proxies not working on Windows.
+- Warn about possible risks when adding a WEB proxy.
+- Crash fixes.
+
+7.1.1 (22.08.26)
+
+- Fix broken chats loading for some users.
+- Minor bug fixes.
+
+7.1 (21.08.26)
+
+- Add welcome messages for groups and channels.
+- Add buttons and file blocks to rich messages.
+- Improve lists, tables and markdown pasting in the rich editor.
+- Add self-destruct timers and single view for photos and videos.
+- Add video profile photos for yourself, chats and channels.
+- Add video editor with trimming, quality and cover frame.
+- Add restoring of opened windows and chats on relaunch.
+- Add sending of music files in the attach menu.
+- Add new WEB proxy type to connection settings.
+- Crash fixes.
 
 7.0.9 (05.08.26)
 

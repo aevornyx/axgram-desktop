@@ -27,7 +27,6 @@ public:
 
 private:
 	void rebuildMenu();
-	void toggleSoundNotifications();
 
 	Platform::Tray _tray;
 
@@ -38,5 +37,10 @@ private:
 	rpl::event_stream<> _minimizeMenuItemClicks;
 
 };
+
+// The tray icon paints the unread counter, a screen reader reads the
+// tooltip instead - so the tooltip carries the counter too, in the
+// window title's format: "Telegram Desktop (3)".
+[[nodiscard]] QString TrayIconToolTip();
 
 } // namespace Core

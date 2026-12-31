@@ -7,14 +7,18 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #pragma once
 
-#include "ui/rp_widget.h"
+#include "base/object_ptr.h"
 #include "chat_helpers/bot_command.h"
 #include "dialogs/dialogs_key.h"
 #include "media/player/media_player_float.h" // FloatSectionDelegate
-#include "base/object_ptr.h"
+#include "ui/rp_widget.h"
 #include "window/window_section_common.h"
 
+#include <optional>
+
+class History;
 class PeerData;
+class UserData;
 
 namespace ChatHelpers {
 struct FileChosen;
@@ -27,6 +31,7 @@ struct Details;
 
 namespace Data {
 struct ReactionId;
+struct ReportInput;
 class ForumTopic;
 class WallPaper;
 class Session;
@@ -166,6 +171,24 @@ public:
 		return false;
 	}
 
+	virtual bool showChooseReportMessages(
+			not_null<PeerData*> peer,
+			Data::ReportInput &&reportInput,
+			Fn<void(std::vector<MsgId>)> &&done) {
+		return false;
+	}
+	virtual bool clearChooseReportMessages() {
+		return false;
+	}
+	virtual bool toggleChooseChatTheme(
+			not_null<PeerData*> peer,
+			std::optional<bool> show = std::nullopt) {
+		return false;
+	}
+	[[nodiscard]] virtual Ui::ChatTheme *customChatTheme() const {
+		return nullptr;
+	}
+
 	[[nodiscard]] virtual bool preventsClose(
 			Fn<void()> &&continueCallback) const {
 		return false;
@@ -177,16 +200,39 @@ public:
 		return SectionActionResult::Ignore;
 	}
 
+	virtual SectionActionResult hideSingleUseKeyboard(FullMsgId replyToId) {
+		return SectionActionResult::Fallback;
+	}
+
 	virtual bool confirmSendingFiles(const QStringList &files) {
 		return false;
 	}
 	virtual bool confirmSendingFiles(not_null<const QMimeData*> data) {
 		return false;
 	}
+	virtual bool insertTextAtCursor(const QString &text) {
+		return true;
+	}
+
+	virtual bool notify_switchInlineBotButtonReceived(
+			const QString &query,
+			UserData *samePeerBot,
+			MsgId samePeerReplyTo) {
+		return false;
+	}
 
 	// Create a memento of that section to store it in the history stack.
 	// This method may modify the section ("take" heavy items).
 	virtual std::shared_ptr<SectionMemento> createMemento();
+
+	// Create a memento that only identifies the section, without taking
+	// anything from it. Unlike createMemento() this doesn't modify the
+	// section, so it is safe to call on the one that stays alive, like
+	// when saving the opened windows state. Null if not supported.
+	[[nodiscard]] virtual auto createIdentityMemento()
+	-> std::shared_ptr<SectionMemento> {
+		return nullptr;
+	}
 
 	void setInnerFocus() {
 		doSetInnerFocus();
@@ -206,6 +252,10 @@ public:
 	}
 
 	virtual void validateSubsectionTabs() {
+	}
+
+	[[nodiscard]] virtual bool contentOverlapped(const QRect &globalRect) {
+		return false;
 	}
 
 	static void PaintBackground(
@@ -229,6 +279,8 @@ public:
 
 protected:
 	void paintEvent(QPaintEvent *e) override;
+
+	void showHistoryAfterThreadDestroyed(not_null<History*> history);
 
 	// A size-changing setGeometryWithTopMoved() can deliver the shift to
 	// the section twice: Ui::RpWidget fires its geometry stream before

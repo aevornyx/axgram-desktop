@@ -7,34 +7,25 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "platform/win/specific_win.h"
 
+#include "base/platform/win/base_windows_co_task_mem.h"
+#include "base/platform/win/base_windows_safe_library.h"
+#include "base/platform/win/base_windows_shlobj_h.h"
+#include "base/platform/win/base_windows_winrt.h"
+#include "base/platform/base_platform_info.h"
+#include "core/crash_reports.h"
+#include "core/version.h"
+#include "history/history_location_manager.h"
 #include "platform/win/main_window_win.h"
 #include "platform/win/notifications_manager_win.h"
 #include "platform/win/windows_app_user_model_id.h"
-#include "platform/win/windows_dlls.h"
 #include "platform/win/windows_autostart_task.h"
-#include "base/platform/base_platform_info.h"
-#include "base/platform/win/base_windows_co_task_mem.h"
-#include "base/platform/win/base_windows_shlobj_h.h"
-#include "base/platform/win/base_windows_winrt.h"
-#include "base/call_delayed.h"
-#include "core/version.h"
-#include "ui/boxes/confirm_box.h"
-#include "lang/lang_keys.h"
-#include "mainwindow.h"
-#include "mainwidget.h"
-#include "history/history_location_manager.h"
-#include "storage/localstorage.h"
-#include "core/application.h"
-#include "window/window_controller.h"
-#include "core/crash_reports.h"
-#include "core/version.h"
+#include "platform/win/windows_dlls.h"
 
 #include <QtCore/QOperatingSystemVersion>
-#include <QtWidgets/QApplication>
 #include <QtGui/QDesktopServices>
 #include <QtGui/QWindow>
+#include <QtWidgets/QApplication>
 
-#include <Shobjidl.h>
 #include <ShObjIdl_core.h>
 #include <shellapi.h>
 
@@ -43,19 +34,12 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include <openssl/err.h>
 
 #include <dbghelp.h>
-#include <Shlwapi.h>
 #include <Strsafe.h>
-#include <Windowsx.h>
-#include <WtsApi32.h>
 
-#include <SDKDDKVer.h>
 
 #include <sal.h>
-#include <Psapi.h>
 #include <strsafe.h>
-#include <ObjBase.h>
 #include <propvarutil.h>
-#include <functiondiscoverykeys.h>
 #include <intsafe.h>
 #include <guiddef.h>
 #include <locale.h>
@@ -70,6 +54,12 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #define WM_NCPOINTERUPDATE 0x0241
 #define WM_NCPOINTERDOWN 0x0242
 #define WM_NCPOINTERUP 0x0243
+#endif
+
+// Windows 10 version 2004 and later. Older systems only have WDA_MONITOR,
+// which leaves the window in the capture but paints it black.
+#ifndef WDA_EXCLUDEFROMCAPTURE
+#define WDA_EXCLUDEFROMCAPTURE 0x00000011
 #endif
 
 using namespace ::Platform;
@@ -136,28 +126,21 @@ void DeleteMyModules() {
 		return;
 	}
 	const auto modules = exe.substr(0, last + 1) + L"modules";
-	const auto deleteOne = [&](const wchar_t *name, const wchar_t *arch) {
-		const auto path = modules + L'\\' + arch + L'\\' + name;
-		DeleteFile(path.c_str());
-	};
-	const auto deleteBoth = [&](const wchar_t *name) {
-		deleteOne(name, L"x86");
-		deleteOne(name, L"x64");
-	};
-	const auto removeOne = [&](const std::wstring &name) {
-		const auto path = modules + L'\\' + name;
-		RemoveDirectory(path.c_str());
-	};
-	const auto removeBoth = [&](const std::wstring &name) {
-		removeOne(L"x86\\" + name);
-		removeOne(L"x64\\" + name);
-	};
-	deleteBoth(L"d3d\\d3dcompiler_47.dll");
-
-	removeBoth(L"d3d");
-	removeOne(L"x86");
-	removeOne(L"x64");
+	for (const auto arch : { L"x86", L"x64", L"arm64" }) {
+		const auto folder = modules + L'\\' + arch;
+		DeleteFile((folder + L"\\d3d\\d3dcompiler_47.dll").c_str());
+		DeleteFile((folder + L"\\TelegramWidgetHelper.exe").c_str());
+		RemoveDirectory((folder + L"\\d3d").c_str());
+		RemoveDirectory(folder.c_str());
+	}
 	RemoveDirectory(modules.c_str());
+}
+
+void DeleteMyStartLogs() {
+	Logs::closeMain();
+	for (auto i = 0; i != 10; ++i) {
+		QFile::remove(cWorkingDir() + u"log_start%1.txt"_q.arg(i));
+	}
 }
 
 bool ManageAppLink(
@@ -265,6 +248,7 @@ void psDoCleanup() {
 		psSendToMenu(false, true);
 		AppUserModelId::CleanupShortcut();
 		DeleteMyModules();
+		DeleteMyStartLogs();
 	} catch (...) {
 	}
 }
@@ -517,6 +501,28 @@ void WriteCrashDumpDetails() {
 #endif // TDESKTOP_DISABLE_CRASH_REPORTS
 }
 
+bool ScreenshotProtectionSupported() {
+	return true;
+}
+
+bool AmbientScreenshotProtectionSupported() {
+	// Display affinity hides the window from the viewer, not just captures.
+	return false;
+}
+
+void SetWindowScreenshotProtection(not_null<QWidget*> window, bool enabled) {
+	/*const auto handle = window->internalWinId();
+	if (!handle) {
+		return;
+	}
+	const auto hwnd = reinterpret_cast<HWND>(handle);
+	if (!enabled) {
+		SetWindowDisplayAffinity(hwnd, WDA_NONE);
+	} else if (!SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE)) {
+		SetWindowDisplayAffinity(hwnd, WDA_MONITOR);
+	}*/
+}
+
 void SetWindowPriority(not_null<QWidget*> window, uint32 priority) {
 	const auto hwnd = reinterpret_cast<HWND>(window->winId());
 	Assert(hwnd != nullptr);
@@ -684,6 +690,114 @@ QImage DefaultApplicationIcon() {
 	return Window::Logo();
 }
 
+QString LocalizedCurrencyName(
+		const QString &currency,
+		const QString &languageId) {
+	// Windows 10 1903+ ships ICU as icu.dll and 1703+ as icuuc.dll, both
+	// exporting the unversioned C API. ucurr_getName() reports
+	// U_USING_DEFAULT_WARNING both when it has no name and answers the ISO
+	// code itself, and when it fell back to the default (system) locale,
+	// which here would mean a name in the wrong language.
+	using GetName = const char16_t*(*)(
+		const char16_t *currency,
+		const char *locale,
+		int nameStyle,
+		int8_t *isChoiceFormat,
+		int32_t *length,
+		int *errorCode);
+	static const auto method = [] {
+		auto result = GetName();
+		for (const auto name : { L"icu.dll", L"icuuc.dll" }) {
+			const auto library = base::Platform::SafeLoadLibrary(name);
+			if (base::Platform::LoadMethod(library, "ucurr_getName", result)) {
+				break;
+			}
+		}
+		return result;
+	}();
+	if (!method) {
+		return QString();
+	}
+	constexpr auto kLongName = 1;
+	constexpr auto kUsingDefaultWarning = -127;
+	const auto code = currency.toUpper();
+	const auto locale = languageId.toUtf8();
+	auto choice = int8_t();
+	auto length = int32_t();
+	auto error = 0;
+	const auto name = method(
+		reinterpret_cast<const char16_t*>(code.utf16()),
+		locale.constData(),
+		kLongName,
+		&choice,
+		&length,
+		&error);
+	return (!name || error > 0 || error == kUsingDefaultWarning || length <= 0)
+		? QString()
+		: QString(reinterpret_cast<const QChar*>(name), length);
+}
+
+CoreCounts CountCores() {
+	using Info = SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX;
+	auto size = DWORD();
+	if (GetLogicalProcessorInformationEx(RelationProcessorCore, nullptr, &size)
+		|| GetLastError() != ERROR_INSUFFICIENT_BUFFER) {
+		return {};
+	}
+	auto buffer = std::vector<std::byte>(size);
+	if (!GetLogicalProcessorInformationEx(
+			RelationProcessorCore,
+			reinterpret_cast<Info*>(buffer.data()),
+			&size)) {
+		return {};
+	}
+	auto fastest = -1;
+	auto result = CoreCounts();
+	for (auto offset = DWORD(); offset < size;) {
+		const auto info = reinterpret_cast<const Info*>(
+			buffer.data() + offset);
+		if (!info->Size || info->Size > size - offset) {
+			break;
+		} else if (info->Relationship == RelationProcessorCore) {
+			const auto efficiency = int(info->Processor.EfficiencyClass);
+			++result.physical;
+			if (efficiency > fastest) {
+				fastest = efficiency;
+				result.performance = 1;
+			} else if (efficiency == fastest) {
+				++result.performance;
+			}
+		}
+		offset += info->Size;
+	}
+	return result;
+}
+
+std::vector<QString> KeyboardLanguages() {
+	auto result = std::vector<QString>();
+	const auto add = [&](HKL layout) {
+		WCHAR name[LOCALE_NAME_MAX_LENGTH] = { 0 };
+		const auto length = LCIDToLocaleName(
+			MAKELCID(LOWORD(layout), SORT_DEFAULT),
+			name,
+			LOCALE_NAME_MAX_LENGTH,
+			0);
+		if (length > 1) {
+			result.push_back(QString::fromWCharArray(name, length - 1));
+		}
+	};
+	add(GetKeyboardLayout(0));
+	const auto count = GetKeyboardLayoutList(0, nullptr);
+	if (count > 0) {
+		auto list = std::vector<HKL>(count);
+		list.resize(GetKeyboardLayoutList(count, list.data()));
+		for (const auto layout : list) {
+			add(layout);
+		}
+	}
+	return result;
+}
+
 void LaunchMaps(const Data::LocationPoint &point, Fn<void()> fail) {
 	const auto aar = base::WinRT::TryCreateInstance<
 		IApplicationAssociationRegistration
@@ -726,7 +840,7 @@ void psSendToMenu(bool send, bool silent) {
 		"You can disable send to menu item in Telegram settings.");
 }
 
-// Stub while we still support Windows 7.
+// Stubs while we still support Windows 7.
 extern "C" {
 
 STDAPI GetDpiForMonitor(
@@ -736,6 +850,14 @@ STDAPI GetDpiForMonitor(
 		_Out_ UINT *dpiY) {
 	return Dlls::GetDpiForMonitor
 		? Dlls::GetDpiForMonitor(hmonitor, dpiType, dpiX, dpiY)
+		: E_FAIL;
+}
+
+STDAPI GetScaleFactorForMonitor(
+		_In_ HMONITOR hMon,
+		_Out_ DEVICE_SCALE_FACTOR *pScale) {
+	return Dlls::GetScaleFactorForMonitor
+		? Dlls::GetScaleFactorForMonitor(hMon, pScale)
 		: E_FAIL;
 }
 

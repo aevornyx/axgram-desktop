@@ -8,18 +8,25 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "editor/photo_editor_controls.h"
 
 #include "editor/controllers/controllers.h"
+#include "editor/audio_track_timeline.h"
+#include "editor/editor_keys_legend.h"
+#include "editor/video_item_timeline.h"
 #include "lang/lang_keys.h"
+#include "lottie/lottie_icon.h"
+#include "ui/effects/round_checkbox.h"
 #include "ui/image/image_prepare.h"
-#include "ui/qt_object_factory.h"
+#include "ui/widgets/menu/menu_action.h"
+#include "ui/widgets/menu/menu_multiline_action.h"
 #include "ui/widgets/buttons.h"
 #include "ui/widgets/checkbox.h"
 #include "ui/widgets/labels.h"
-#include "ui/widgets/menu/menu_action.h"
-#include "ui/widgets/menu/menu_multiline_action.h"
 #include "ui/widgets/popup_menu.h"
+#include "ui/widgets/tooltip.h"
 #include "ui/wrap/fade_wrap.h"
 #include "ui/painter.h"
 #include "ui/rect.h"
+#include "ui/ui_utility.h"
+
 #include "styles/style_editor.h"
 #include "styles/style_media_player.h" // mediaPlayerMenuCheck
 
@@ -47,9 +54,6 @@ public:
 
 	void setChecked(bool checked);
 
-	not_null<QAction*> action() const override;
-	bool isEnabled() const override;
-
 private:
 	int contentHeight() const override;
 	void paintEvent(QPaintEvent *e) override;
@@ -57,7 +61,6 @@ private:
 	const style::Menu &_st;
 	Ui::CheckView _check;
 	const base::unique_qptr<Ui::FlatLabel> _text;
-	const not_null<QAction*> _dummyAction;
 
 };
 
@@ -72,8 +75,7 @@ CheckAction::CheckAction(
 , _text(base::make_unique_q<Ui::FlatLabel>(
 	this,
 	rpl::single(text),
-	st::photoEditorMenuCheckLabel))
-, _dummyAction(Ui::CreateChild<QAction>(parent.get())) {
+	st::photoEditorMenuCheckLabel)) {
 	ItemBase::enableMouseSelecting();
 	setPreventClose(true);
 	_text->setAttribute(Qt::WA_TransparentForMouseEvents);
@@ -88,14 +90,6 @@ CheckAction::CheckAction(
 
 void CheckAction::setChecked(bool checked) {
 	_check.setChecked(checked, anim::type::normal);
-}
-
-not_null<QAction*> CheckAction::action() const {
-	return _dummyAction;
-}
-
-bool CheckAction::isEnabled() const {
-	return true;
 }
 
 int CheckAction::contentHeight() const {
@@ -114,6 +108,178 @@ void CheckAction::paintEvent(QPaintEvent *e) {
 		(_st.itemPadding.left() - size.width()) / 2,
 		(height() - size.height()) / 2,
 		width());
+}
+
+class ShapeAction final : public Ui::Menu::Action {
+public:
+	ShapeAction(
+		not_null<Ui::Menu::Menu*> parent,
+		const style::Menu &st,
+		const QString &text,
+		const style::icon *outline,
+		const style::icon *fill,
+		bool filled);
+
+	void setFilled(bool filled);
+
+private:
+	void paintEvent(QPaintEvent *e) override;
+
+	const not_null<const style::icon*> _outline;
+	const style::icon *_fill = nullptr;
+	QImage _fillFrame;
+	Ui::Animations::Simple _filledAnimation;
+	bool _filled = false;
+
+};
+
+ShapeAction::ShapeAction(
+	not_null<Ui::Menu::Menu*> parent,
+	const style::Menu &st,
+	const QString &text,
+	const style::icon *outline,
+	const style::icon *fill,
+	bool filled)
+: Ui::Menu::Action(parent, st, text, nullptr, nullptr, nullptr)
+, _outline(outline)
+, _fill(fill)
+, _filled(filled) {
+}
+
+void ShapeAction::setFilled(bool filled) {
+	if (_filled == filled) {
+		return;
+	}
+	_filled = filled;
+	if (_fill) {
+		_filledAnimation.start(
+			[=] { update(); },
+			filled ? 0. : 1.,
+			filled ? 1. : 0.,
+			st::photoEditorShapeFillDuration,
+			anim::linear);
+	}
+}
+
+void ShapeAction::paintEvent(QPaintEvent *e) {
+	auto p = QPainter(this);
+
+	const auto selected = isSelected();
+	paintBackground(p, selected);
+	paintRipple(p, 0, 0);
+	p.setPen(selected ? st().itemFgOver : st().itemFg);
+	paintText(p);
+
+	const auto position = st().itemIconPosition;
+	_outline->paint(p, position, width());
+	if (!_fill) {
+		return;
+	}
+	const auto progress = _filledAnimation.value(_filled ? 1. : 0.);
+	if (progress <= 0.) {
+		return;
+	} else if (progress >= 1.) {
+		_fill->paint(p, position, width());
+		return;
+	}
+	const auto size = _fill->size();
+	const auto ratio = style::DevicePixelRatio();
+	if (_fillFrame.size() != size * ratio) {
+		_fillFrame = QImage(
+			size * ratio,
+			QImage::Format_ARGB32_Premultiplied);
+		_fillFrame.setDevicePixelRatio(ratio);
+	}
+	_fillFrame.fill(Qt::transparent);
+	{
+		auto q = QPainter(&_fillFrame);
+		_fill->paint(q, QPoint(), size.width());
+
+		auto hq = PainterHighQualityEnabler(q);
+		const auto radius = st::photoEditorShapeFillRadius * progress;
+		const auto inner = QRectF(QPointF(), QSizeF(size));
+		auto path = QPainterPath();
+		path.addRect(inner);
+		path.addEllipse(inner.center(), radius, radius);
+		q.setCompositionMode(QPainter::CompositionMode_DestinationOut);
+		q.setPen(Qt::NoPen);
+		q.setBrush(Qt::black);
+		q.drawPath(path);
+	}
+	p.drawImage(
+		style::rtlrect(QRect(position, size), width()).topLeft(),
+		_fillFrame);
+}
+
+class RoundCheckAction final : public Ui::Menu::Action {
+public:
+	RoundCheckAction(
+		not_null<Ui::Menu::Menu*> parent,
+		const style::Menu &st,
+		const QString &text,
+		bool checked);
+
+	void setChecked(bool checked);
+
+private:
+	void paintEvent(QPaintEvent *e) override;
+
+	Ui::RoundCheckbox _check;
+	Ui::Animations::Simple _checkedAnimation;
+	bool _checked = false;
+
+};
+
+RoundCheckAction::RoundCheckAction(
+	not_null<Ui::Menu::Menu*> parent,
+	const style::Menu &st,
+	const QString &text,
+	bool checked)
+: Ui::Menu::Action(parent, st, text, nullptr, nullptr, nullptr)
+, _check(st::photoEditorMenuRoundCheck, [=] { update(); })
+, _checked(checked) {
+	_check.setChecked(checked, anim::type::instant);
+}
+
+void RoundCheckAction::setChecked(bool checked) {
+	if (_checked == checked) {
+		return;
+	}
+	_checked = checked;
+	_check.setChecked(checked, anim::type::normal);
+	_checkedAnimation.start(
+		[=] { update(); },
+		checked ? 0. : 1.,
+		checked ? 1. : 0.,
+		st::photoEditorMenuRoundCheck.duration,
+		anim::linear);
+}
+
+void RoundCheckAction::paintEvent(QPaintEvent *e) {
+	auto p = QPainter(this);
+
+	const auto selected = isSelected();
+	paintBackground(p, selected);
+	paintRipple(p, 0, 0);
+	p.setPen(selected ? st().itemFgOver : st().itemFg);
+	paintText(p);
+
+	const auto &check = st::photoEditorMenuRoundCheck;
+	const auto left = (st().itemPadding.left() - check.size) / 2;
+	const auto top = (height() - check.size) / 2;
+	const auto progress = _checkedAnimation.value(_checked ? 1. : 0.);
+	const auto untoggled = 1. - std::min(progress / check.bgDuration, 1.);
+	if (untoggled > 0.) {
+		auto hq = PainterHighQualityEnabler(p);
+		auto pen = st::photoEditorMenuRoundCheckUntoggledFg->p;
+		pen.setWidth(check.width);
+		p.setOpacity(untoggled);
+		p.setPen(pen);
+		p.setBrush(Qt::NoBrush);
+		p.drawEllipse(QRect(left, top, check.size, check.size));
+		p.setOpacity(1.);
+	}
+	_check.paint(p, left, top, width());
 }
 
 } // namespace
@@ -175,7 +341,7 @@ void EdgeButton::init() {
 
 	paintRequest(
 	) | rpl::on_next([=] {
-		Painter p(this);
+		auto p = QPainter(this);
 
 		if (isOver()) {
 			p.drawImage(_rippleRect.topLeft(), bg);
@@ -297,37 +463,191 @@ ButtonBar::ButtonBar(
 	}, lifetime());
 }
 
-class TextToolButton final : public Ui::AbstractButton {
+class TrimShortestButton final
+	: public Ui::IconButton
+	, public Ui::AbstractTooltipShower {
 public:
-	TextToolButton(not_null<QWidget*> parent)
-	: AbstractButton(parent) {
-		constexpr auto kSizeShrink = 6;
-		resize(
-			st::photoEditorStickersButton.width - kSizeShrink,
-			st::photoEditorStickersButton.height - kSizeShrink);
+	explicit TrimShortestButton(QWidget *parent)
+	: IconButton(parent, st::photoEditorRotateButton)
+	, _icon(Lottie::MakeIcon({
+		.path = u":/animations/photo_editor_trim_shortest.tgs"_q,
+		.color = &st::photoEditorButtonIconFg,
+		.sizeOverride = QSize(
+			st::photoEditorTrimShortestIconSize,
+			st::photoEditorTrimShortestIconSize),
+	})) {
 		events(
 		) | rpl::on_next([=](not_null<QEvent*> event) {
-			if (event->type() == QEvent::Enter
-				|| event->type() == QEvent::Leave) {
-				update();
+			if (event->type() == QEvent::Enter) {
+				Ui::Tooltip::Show(1000, this);
+			} else if (event->type() == QEvent::Leave) {
+				Ui::Tooltip::Hide();
 			}
 		}, lifetime());
 	}
 
-private:
-	void paintEvent(QPaintEvent *) override {
-		auto p = QPainter(this);
-		auto hq = PainterHighQualityEnabler(p);
-		auto font = st::semiboldFont->f;
-		font.setPixelSize(QWidget::rect().height() / 2);
-		p.setFont(font);
-		p.setPen(isOver()
-			? st::photoEditorButtonIconFgOver
-			: st::photoEditorButtonIconFg);
-		p.translate(0, st::lineWidth * 3);
-		p.drawText(QWidget::rect(), style::al_center, u"A"_q);
+	void setActive(bool active, anim::type animated) {
+		if (_active == active) {
+			return;
+		}
+		_active = active;
+		const auto last = _icon->framesCount() - 1;
+		const auto repaint = [=] { update(); };
+		if (animated == anim::type::instant) {
+			_icon->jumpTo(active ? last : 0, repaint);
+		} else {
+			_icon->animate(repaint, active ? 0 : last, active ? last : 0);
+		}
 	}
+	QString tooltipText() const override {
+		return tr::lng_photo_editor_trim_shortest(tr::now);
+	}
+	QPoint tooltipPos() const override {
+		return QCursor::pos();
+	}
+	bool tooltipWindowActive() const override {
+		return Ui::AppInFocus() && Ui::InFocusChain(window());
+	}
+
+protected:
+	void paintEvent(QPaintEvent *e) override {
+		auto p = QPainter(this);
+		paintRipple(p, st().rippleAreaPosition);
+		const auto last = std::max(_icon->framesCount() - 1, 1);
+		const auto progress = _icon->frameIndex() / float64(last);
+		const auto idle = anim::color(
+			st::photoEditorButtonIconFg,
+			st::photoEditorButtonIconFgOver,
+			iconOverOpacity());
+		_icon->paintInCenter(p, rect(), anim::color(
+			idle,
+			st::photoEditorButtonIconFgActive,
+			progress));
+	}
+
+private:
+	const std::unique_ptr<Lottie::Icon> _icon;
+	bool _active = false;
+
 };
+
+class SaveButton final
+	: public Ui::IconButton
+	, public Ui::AbstractTooltipShower {
+public:
+	explicit SaveButton(QWidget *parent)
+	: IconButton(parent, st::photoEditorSaveButton) {
+		events(
+		) | rpl::on_next([=](not_null<QEvent*> event) {
+			if (event->type() == QEvent::Enter) {
+				Ui::Tooltip::Show(1000, this);
+			} else if (event->type() == QEvent::Leave) {
+				Ui::Tooltip::Hide();
+			}
+		}, lifetime());
+	}
+	void setSaveEnabled(bool enabled) {
+		setEnabled(enabled);
+		if (enabled) {
+			setIconColorOverride(std::nullopt);
+		} else {
+			auto color = st::photoEditorButtonIconFg->c;
+			color.setAlphaF(
+				color.alphaF() * st::photoEditorButtonDisabledOpacity);
+			setIconColorOverride(color);
+		}
+	}
+
+	QString tooltipText() const override {
+		return isEnabled()
+			? tr::lng_story_save_file(tr::now)
+			: tr::lng_story_preparing_video(tr::now);
+	}
+	QPoint tooltipPos() const override {
+		return QCursor::pos();
+	}
+	bool tooltipWindowActive() const override {
+		return Ui::AppInFocus() && Ui::InFocusChain(window());
+	}
+
+};
+
+class TextToolButton final : public Ui::AbstractButton {
+public:
+	TextToolButton(not_null<QWidget*> parent, bool supportsEmoji);
+
+	void setEditing(bool editing);
+
+	[[nodiscard]] bool emojiMode() const;
+
+private:
+	void updateAccessibleName();
+
+	void paintEvent(QPaintEvent *) override;
+
+	const bool _supportsEmoji;
+	bool _emoji = false;
+
+};
+
+TextToolButton::TextToolButton(not_null<QWidget*> parent, bool supportsEmoji)
+: AbstractButton(parent)
+, _supportsEmoji(supportsEmoji) {
+	resize(
+		st::photoEditorTextButtonSize.width(),
+		st::photoEditorTextButtonSize.height());
+	updateAccessibleName();
+	events(
+	) | rpl::on_next([=](not_null<QEvent*> event) {
+		if (event->type() == QEvent::Enter
+			|| event->type() == QEvent::Leave) {
+			update();
+		}
+	}, lifetime());
+}
+
+void TextToolButton::setEditing(bool editing) {
+	const auto emoji = _supportsEmoji && editing;
+	if (_emoji == emoji) {
+		return;
+	}
+	_emoji = emoji;
+	updateAccessibleName();
+	update();
+}
+
+bool TextToolButton::emojiMode() const {
+	return _emoji;
+}
+
+void TextToolButton::updateAccessibleName() {
+	setAccessibleName(_emoji
+		? tr::lng_photo_editor_insert_emoji(tr::now)
+		: tr::lng_photo_editor_text_placeholder(tr::now));
+}
+
+void TextToolButton::paintEvent(QPaintEvent *) {
+	auto p = QPainter(this);
+	auto hq = PainterHighQualityEnabler(p);
+	const auto content = rect().translated(
+		0,
+		st::photoEditorTextButtonGlyphSkip);
+	if (_emoji) {
+		const auto &button = st::photoEditorTextEmojiButton;
+		const auto &icon = isOver()
+			? button.iconOver
+			: button.icon;
+		icon.paintInCenter(p, content);
+		return;
+	}
+	auto font = st::semiboldFont->f;
+	font.setPixelSize(QWidget::rect().height() / 2);
+	p.setFont(font);
+	p.setPen(isOver()
+		? st::photoEditorButtonIconFgOver
+		: st::photoEditorButtonIconFg);
+	p.drawText(content, style::al_center, u"A"_q);
+}
 
 PhotoEditorControls::PhotoEditorControls(
 	not_null<Ui::RpWidget*> parent,
@@ -339,6 +659,9 @@ PhotoEditorControls::PhotoEditorControls(
 : RpWidget(parent)
 , _imageSize(imageSize)
 , _originalRatio(data.originalRatio)
+, _fixedCrop(data.fixedCrop)
+, _canvasMode(data.story && !data.story->canvasMedia.isNull())
+, _storyPhoto(data.story && data.story->videoObject.empty())
 , _bg(st::roundedBg)
 , _buttonHeight(st::photoEditorButtonBarHeight)
 , _transformButtons(base::make_unique_q<ButtonBar>(this, _bg))
@@ -379,6 +702,9 @@ PhotoEditorControls::PhotoEditorControls(
 		_transformButtons,
 		st::photoEditorCornersButton)
 	: nullptr)
+, _saveButton((data.hasSaveButton || data.story.has_value())
+	? base::make_unique_q<SaveButton>(_transformButtons)
+	: nullptr)
 , _transformDone(base::make_unique_q<EdgeButton>(
 	_transformButtons,
 	(data.confirm.isEmpty() ? tr::lng_box_done(tr::now) : data.confirm),
@@ -407,7 +733,9 @@ PhotoEditorControls::PhotoEditorControls(
 			_paintBottomButtons,
 			st::photoEditorStickersButton)
 		: nullptr)
-, _textButton(base::make_unique_q<TextToolButton>(_paintBottomButtons))
+, _textButton(base::make_unique_q<TextToolButton>(
+	_paintBottomButtons,
+	data.story && controllers->stickersPanelController))
 , _shapesButton(base::make_unique_q<Ui::IconButton>(
 	_paintBottomButtons,
 	st::photoEditorShapesButton))
@@ -417,9 +745,47 @@ PhotoEditorControls::PhotoEditorControls(
 	_buttonHeight,
 	st::photoEditorEdgeButtonBg,
 	st::mediaviewTextLinkFg,
-	st::photoEditorRotateButton.ripple)) {
+	st::photoEditorRotateButton.ripple))
+, _videoTimeline(base::make_unique_q<Ui::FadeWrap<VideoItemTimeline>>(
+	this,
+	object_ptr<VideoItemTimeline>(this)))
+, _audioTimeline(base::make_unique_q<Ui::FadeWrap<AudioTrackTimeline>>(
+	this,
+	object_ptr<AudioTrackTimeline>(this)))
+, _trimShortest(base::make_unique_q<Ui::FadeWrap<Ui::IconButton>>(
+	this,
+	object_ptr<TrimShortestButton>(this)))
+, _keysLegend(base::make_unique_q<KeysLegendButton>(this, [=] {
+	return KeysLegendContext{
+		.mode = _mode.current().mode,
+		.fixedCrop = _fixedCrop,
+		.timeline = _videoTimelineShown || _audioTimelineShown,
+		.canvasMode = _canvasMode,
+		.storyPhoto = _storyPhoto,
+	};
+})) {
 
 	_shapesFilled = shapesFilled;
+	const auto panel = controllers->stickersPanelController.get();
+	_textButton->setClickedCallback([=] {
+		if (_textButton->emojiMode()) {
+			panel->toggleTextEmojiPanel(
+				_textButton->mapToGlobal(
+					QPoint(_textButton->width() / 2, 0)));
+		} else {
+			_textRequests.fire({});
+		}
+	});
+	_videoTimeline->hide(anim::type::instant);
+	_videoTimeline->setDuration(st::photoEditorBarAnimationDuration);
+	_audioTimeline->hide(anim::type::instant);
+	_audioTimeline->setDuration(st::photoEditorBarAnimationDuration);
+	_trimShortest->hide(anim::type::instant);
+	_trimShortest->setDuration(st::photoEditorBarAnimationDuration);
+	_paintTopButtons->geometryValue(
+	) | rpl::on_next([=] {
+		updateTimelinesGeometry();
+	}, lifetime());
 	_shapesButton->setClickedCallback([=] {
 		if (_shapeToolActive) {
 			_shapeRequests.fire({ .action = ShapeRequest::Action::Cancel });
@@ -457,6 +823,10 @@ PhotoEditorControls::PhotoEditorControls(
 		current->moveToLeft(
 			(size.width() - current->width()) / 2,
 			buttonsTop);
+
+		_keysLegend->moveToLeft(st::photoEditorKeysButtonLeft, buttonsTop);
+		_keysLegend->setVisible(
+			current->x() >= _keysLegend->x() + _keysLegend->width());
 
 		if (_about) {
 			const auto &margin = st::photoEditorAboutMargin;
@@ -508,6 +878,8 @@ PhotoEditorControls::PhotoEditorControls(
 		_paintBottomButtons->shownValue() | rpl::to_empty,
 		_paintTopButtons->geometryValue() | rpl::to_empty,
 		_paintTopButtons->shownValue() | rpl::to_empty,
+		_keysLegend->geometryValue() | rpl::to_empty,
+		_keysLegend->shownValue() | rpl::to_empty,
 		std::move(aboutChanges)
 	) | rpl::on_next([=] {
 		updateInputMask();
@@ -677,6 +1049,9 @@ PhotoEditorControls::PhotoEditorControls(
 					selected ? check : nullptr);
 			};
 			add(
+				tr::lng_photo_editor_corners_circle(tr::now),
+				RoundedCornersLevel::Circle);
+			add(
 				tr::lng_photo_editor_corners_large(tr::now),
 				RoundedCornersLevel::Large);
 			add(
@@ -729,11 +1104,15 @@ rpl::producer<> PhotoEditorControls::paintModeRequests() const {
 }
 
 rpl::producer<> PhotoEditorControls::textRequests() const {
-	return _textButton->clicks() | rpl::to_empty;
+	return _textRequests.events();
 }
 
 rpl::producer<ShapeRequest> PhotoEditorControls::shapeRequests() const {
 	return _shapeRequests.events();
+}
+
+void PhotoEditorControls::setTextEditing(bool editing) {
+	_textButton->setEditing(editing);
 }
 
 void PhotoEditorControls::setShapeToolActive(bool active) {
@@ -756,24 +1135,20 @@ void PhotoEditorControls::showShapesMenu() {
 	_shapesMenu->setForcedOrigin(Ui::PanelAnimation::Origin::BottomRight);
 	const auto menu = _shapesMenu.get();
 
-	struct Entry {
-		Ui::Menu::Action *item = nullptr;
-		const style::icon *outline = nullptr;
-		const style::icon *fill = nullptr;
-	};
-	const auto entries = menu->lifetime().make_state<std::vector<Entry>>();
+	const auto entries = menu->lifetime().make_state<
+		std::vector<ShapeAction*>>();
 	const auto add = [&](
 			const QString &text,
 			ShapeType shape,
 			const style::icon *outline,
 			const style::icon *fill) {
-		const auto icon = _shapesFilled ? fill : outline;
-		auto item = base::make_unique_q<Ui::Menu::Action>(
+		auto item = base::make_unique_q<ShapeAction>(
 			menu->menu(),
 			menu->st().menu,
-			new QAction(text, menu),
-			icon,
-			icon);
+			text,
+			outline,
+			fill,
+			_shapesFilled);
 		item->setActionTriggered([=] {
 			_shapeRequests.fire({
 				.shape = shape,
@@ -782,7 +1157,7 @@ void PhotoEditorControls::showShapesMenu() {
 					: ShapeRequest::Action::Arm,
 			});
 		});
-		entries->push_back({ item.get(), outline, fill });
+		entries->push_back(item.get());
 		menu->addAction(std::move(item));
 	};
 	add(
@@ -809,26 +1184,21 @@ void PhotoEditorControls::showShapesMenu() {
 		tr::lng_photo_editor_shape_arrow(tr::now),
 		ShapeType::Arrow,
 		&st::photoEditorShapeArrow,
-		&st::photoEditorShapeArrow);
+		nullptr);
 	menu->addSeparator();
 
-	auto filled = base::make_unique_q<Ui::Menu::Action>(
+	auto filled = base::make_unique_q<RoundCheckAction>(
 		menu->menu(),
 		menu->st().menu,
-		new QAction(tr::lng_photo_editor_shape_filled(tr::now), menu),
-		_shapesFilled ? &st::mediaPlayerMenuCheck : nullptr,
-		_shapesFilled ? &st::mediaPlayerMenuCheck : nullptr);
+		tr::lng_photo_editor_shape_filled(tr::now),
+		_shapesFilled);
 	const auto filledRaw = filled.get();
 	filled->setActionTriggered([=] {
 		_shapesFilled = !_shapesFilled;
 		_shapesFillChanges.fire_copy(_shapesFilled);
-		const auto check = _shapesFilled
-			? &st::mediaPlayerMenuCheck
-			: nullptr;
-		filledRaw->setIcon(check, check);
-		for (const auto &entry : *entries) {
-			const auto icon = _shapesFilled ? entry.fill : entry.outline;
-			entry.item->setIcon(icon, icon);
+		filledRaw->setChecked(_shapesFilled);
+		for (const auto entry : *entries) {
+			entry->setFilled(_shapesFilled);
 		}
 	});
 	filled->setPreventClose(true);
@@ -862,6 +1232,18 @@ rpl::producer<> PhotoEditorControls::cancelRequests() const {
 		return (key == Qt::Key_Escape)
 			&& !_toggledBarAnimation.animating();
 	}) | rpl::to_empty);
+}
+
+rpl::producer<> PhotoEditorControls::saveRequests() const {
+	return _saveButton
+		? (_saveButton->clicks() | rpl::to_empty)
+		: (rpl::never<>() | rpl::type_erased);
+}
+
+void PhotoEditorControls::setSaveEnabled(bool enabled) {
+	if (const auto button = static_cast<SaveButton*>(_saveButton.get())) {
+		button->setSaveEnabled(enabled);
+	}
 }
 
 rpl::producer<float64> PhotoEditorControls::aspectRatioChanges() const {
@@ -965,6 +1347,7 @@ void PhotoEditorControls::updateInputMask() {
 	add(_transformButtons);
 	add(_paintBottomButtons);
 	add(_paintTopButtons);
+	add(_keysLegend);
 	if (_about && !_about->isHidden()) {
 		const auto geometry = _about->geometry() & visibleRect;
 		if (!geometry.isEmpty()) {
@@ -997,7 +1380,119 @@ rpl::producer<bool> PhotoEditorControls::colorLineShownValue() const {
 	return _paintTopButtons->shownValue();
 }
 
+void PhotoEditorControls::setVideoClip(std::shared_ptr<VideoClip> clip) {
+	const auto shown = (clip != nullptr);
+	_videoTimelineShown = shown;
+	updateTrimShortest();
+	if (shown) {
+		_videoTimeline->entity()->setClip(std::move(clip));
+		updateTimelineGeometry(_videoTimeline.get());
+	}
+	_videoTimeline->toggle(shown, anim::type::normal);
+	if (!shown) {
+		_videoTimeline->entity()->setClip(nullptr);
+	}
+}
+
+void PhotoEditorControls::setAudioTrack(std::shared_ptr<AudioTrack> track) {
+	const auto shown = (track != nullptr);
+	_audioTimelineShown = shown;
+	updateTrimShortest();
+	_audioTimeline->entity()->setTrack(std::move(track));
+	if (shown) {
+		updateTimelineGeometry(_audioTimeline.get());
+	}
+	_audioTimeline->toggle(shown, anim::type::normal);
+}
+
+void PhotoEditorControls::setTrimShortestAvailable(bool available) {
+	if (_trimShortestAvailable == available) {
+		return;
+	}
+	_trimShortestAvailable = available;
+	updateTrimShortest();
+}
+
+void PhotoEditorControls::setTrimShortestActive(
+		bool active,
+		anim::type animated) {
+	const auto button = static_cast<TrimShortestButton*>(
+		_trimShortest->entity());
+	button->setActive(active, animated);
+}
+
+void PhotoEditorControls::refreshTimelines() {
+	_videoTimeline->entity()->refreshTrim();
+	_audioTimeline->entity()->refreshTrim();
+}
+
+void PhotoEditorControls::refreshAudioVolume() {
+	_audioTimeline->entity()->refreshVolume();
+}
+
+void PhotoEditorControls::commitTimelineEdits() {
+	_videoTimeline->entity()->commitPendingEdit();
+	_audioTimeline->entity()->commitPendingEdit();
+}
+
+rpl::producer<> PhotoEditorControls::trimShortestRequests() const {
+	return _trimShortest->entity()->clicks() | rpl::to_empty;
+}
+
+rpl::producer<crl::time> PhotoEditorControls::trimLengthChanges() const {
+	return rpl::merge(
+		_videoTimeline->entity()->lengthChanges(),
+		_audioTimeline->entity()->lengthChanges());
+}
+
+rpl::producer<> PhotoEditorControls::audioRemoveRequests() const {
+	return _audioTimeline->entity()->removeRequests();
+}
+
+void PhotoEditorControls::updateTrimShortest() {
+	const auto shown = _trimShortestAvailable
+		&& (_videoTimelineShown || _audioTimelineShown);
+	if (shown == _trimShortest->toggled()) {
+		return;
+	}
+	_trimShortest->toggle(shown, anim::type::normal);
+	if (shown || _videoTimelineShown || _audioTimelineShown) {
+		updateTimelinesGeometry();
+	}
+}
+
+void PhotoEditorControls::updateTimelinesGeometry() {
+	updateTimelineGeometry(_videoTimeline.get());
+	updateTimelineGeometry(_audioTimeline.get());
+}
+
+void PhotoEditorControls::updateTimelineGeometry(
+		not_null<Ui::RpWidget*> timeline) {
+	const auto bar = _paintTopButtons->geometry();
+	const auto skip = st::photoEditorTimelineSkip;
+	const auto left = _undoButton->width() + skip;
+	const auto trimShortest = _trimShortest->toggled()
+		? (_trimShortest->width() + skip)
+		: 0;
+	const auto width = bar.width()
+		- left
+		- trimShortest
+		- _redoButton->width()
+		- skip;
+	timeline->resizeToWidth(std::max(width, 1));
+	timeline->moveToLeft(bar.x() + left, bar.y());
+	_trimShortest->moveToLeft(
+		bar.x() + left + std::max(width, 1) + skip,
+		bar.y());
+}
+
 bool PhotoEditorControls::handleKeyPress(not_null<QKeyEvent*> e) const {
+	if ((e->key() == Qt::Key_Question) || (e->text() == u"?"_q)) {
+		if (!e->isAutoRepeat()) {
+			_keysLegend->toggle();
+		}
+		return true;
+	}
 	_keyPresses.fire(std::move(e));
 	return true;
 }

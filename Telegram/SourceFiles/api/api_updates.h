@@ -7,8 +7,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #pragma once
 
-#include "data/data_pts_waiter.h"
 #include "base/timer.h"
+#include "data/data_pts_waiter.h"
 
 class ApiWrap;
 class History;
@@ -47,6 +47,8 @@ public:
 	void updateOnline(crl::time lastNonIdleTime = 0);
 	[[nodiscard]] bool isIdle() const;
 	[[nodiscard]] rpl::producer<bool> isIdleValue() const;
+	[[nodiscard]] bool simRestricted() const;
+	[[nodiscard]] rpl::producer<bool> simRestrictionChanges() const;
 	void checkIdleFinish(crl::time lastNonIdleTime = 0);
 	bool lastWasOnline() const;
 	crl::time lastSetOnline() const;
@@ -115,7 +117,8 @@ private:
 		const MTPVector<MTPUser> &users,
 		const MTPVector<MTPChat> &chats,
 		const MTPVector<MTPMessage> &msgs,
-		const MTPVector<MTPUpdate> &other);
+		const MTPVector<MTPUpdate> &other,
+		const MTPVector<MTPForumTopic> *topics);
 	void stateDone(const MTPupdates_State &state);
 	void setState(int32 pts, int32 date, int32 qts, int32 seq);
 	void channelDifferenceDone(
@@ -125,10 +128,19 @@ private:
 		not_null<ChannelData*> channel,
 		const MTP::Error &error);
 	void failDifferenceStartTimerFor(ChannelData *channel);
-	void feedChannelDifference(const MTPDupdates_channelDifference &data);
+	void feedChannelDifference(
+		not_null<ChannelData*> channel,
+		const MTPDupdates_channelDifference &data);
+	void applyChannelTopMessageHint(
+		not_null<ChannelData*> channel,
+		const MTPDupdateChannelTooLong &data);
 
 	void mtpUpdateReceived(const MTPUpdates &updates);
 	void mtpNewSessionCreated();
+	void requestState();
+	void repeatStart();
+	void requestSimBindState();
+	void feedSimBindState(const MTPUpdates &updates);
 	void feedUpdateVector(
 		const MTPVector<MTPUpdate> &updates,
 		SkipUpdatePolicy policy = SkipUpdatePolicy::SkipNone);
@@ -141,6 +153,7 @@ private:
 		const MTPVector<MTPUpdate> &other,
 		bool skipScheduledCheck = false);
 	void applyGroupCallParticipantUpdates(const MTPUpdates &updates);
+	void rememberDroppedMessages(const MTPUpdates &updates);
 
 	bool whenGetDiffChanged(
 		ChannelData *channel,
@@ -178,6 +191,8 @@ private:
 	base::Timer _onlineTimer;
 
 	PtsWaiter _ptsWaiter;
+	std::optional<
+		base::flat_map<PeerId, int32>> _droppedBeforeState{ std::in_place };
 
 	base::flat_map<not_null<ChannelData*>, crl::time> _whenGetDiffByPts;
 	base::flat_map<not_null<ChannelData*>, crl::time> _whenGetDiffAfterFail;
@@ -216,6 +231,12 @@ private:
 	crl::time _lastSetOnline = 0;
 	bool _lastWasOnline = false;
 	rpl::variable<bool> _isIdle = false;
+
+	rpl::variable<bool> _simRestricted = false;
+	mtpRequestId _simBindRequestId = 0;
+	bool _firstSimClear = true;
+	bool _stateRefused = false;
+	bool _repeatStartPending = false;
 
 	rpl::lifetime _lifetime;
 

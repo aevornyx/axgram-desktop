@@ -7,52 +7,51 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "calls/group/calls_group_settings.h"
 
-#include "calls/group/calls_group_call.h"
-#include "calls/group/calls_group_menu.h" // LeaveBox.
-#include "calls/group/calls_group_common.h"
-#include "calls/group/calls_choose_join_as.h"
-#include "calls/group/calls_volume_item.h"
-#include "calls/calls_instance.h"
-#include "ui/widgets/level_meter.h"
-#include "ui/widgets/continuous_sliders.h"
-#include "ui/widgets/checkbox.h"
-#include "ui/widgets/fields/input_field.h"
-#include "ui/widgets/popup_menu.h"
-#include "ui/wrap/slide_wrap.h"
-#include "ui/text/text_utilities.h"
-#include "ui/vertical_list.h"
-#include "lang/lang_keys.h"
-#include "boxes/share_box.h"
-#include "history/view/history_view_schedule_box.h"
-#include "history/history_item_helpers.h" // GetErrorForSending.
-#include "history/history.h"
-#include "data/data_histories.h"
-#include "data/data_session.h"
-#include "base/timer_rpl.h"
+#include "api/api_invite_links.h"
+#include "apiwrap.h"
+#include "base/platform/base_platform_info.h"
 #include "base/event_filter.h"
 #include "base/global_shortcuts.h"
-#include "base/platform/base_platform_info.h"
-#include "base/unixtime.h"
+#include "base/timer_rpl.h"
+#include "boxes/share_box.h"
+#include "calls/group/calls_choose_join_as.h"
+#include "calls/group/calls_group_call.h"
+#include "calls/group/calls_group_common.h"
+#include "calls/group/calls_group_menu.h" // LeaveBox.
+#include "calls/group/calls_group_rtmp.h"
+#include "calls/group/calls_volume_item.h"
+#include "calls/calls_instance.h"
+#include "core/application.h"
+#include "core/core_settings.h"
+#include "data/data_changes.h"
 #include "data/data_channel.h"
 #include "data/data_chat.h"
 #include "data/data_group_call.h"
+#include "data/data_histories.h"
+#include "data/data_session.h"
 #include "data/data_user.h"
-#include "calls/group/calls_group_rtmp.h"
-#include "ui/toast/toast.h"
-#include "data/data_changes.h"
-#include "core/application.h"
-#include "core/core_settings.h"
-#include "webrtc/webrtc_audio_input_tester.h"
-#include "webrtc/webrtc_device_resolver.h"
+#include "history/history.h"
+#include "history/history_item_helpers.h" // GetErrorForSending.
+#include "lang/lang_keys.h"
+#include "main/main_session.h"
 #include "settings/sections/settings_calls.h"
 #include "settings/settings_common.h"
 #include "settings/settings_credits_graphics.h"
-#include "main/main_session.h"
-#include "apiwrap.h"
-#include "api/api_invite_links.h"
+#include "ui/toast/toast.h"
+#include "ui/widgets/fields/input_field.h"
+#include "ui/widgets/checkbox.h"
+#include "ui/widgets/continuous_sliders.h"
+#include "ui/widgets/level_meter.h"
+#include "ui/widgets/popup_menu.h"
+#include "ui/wrap/slide_wrap.h"
+#include "ui/vertical_list.h"
+#include "webrtc/webrtc_audio_input_tester.h"
+#include "webrtc/webrtc_device_resolver.h"
+#include "window/window_unlock_passcode_box.h"
+
+#include "styles/style_calls.h"
 #include "styles/style_chat_helpers.h"
 #include "styles/style_layers.h"
-#include "styles/style_calls.h"
 #include "styles/style_settings.h"
 
 #include <QtGui/QGuiApplication>
@@ -66,9 +65,9 @@ constexpr auto kDropLoudAfterQuietCount = 5;
 constexpr auto kMicrophoneTooltipLevelThreshold = 0.2;
 constexpr auto kMicrophoneTooltipCheckInterval = crl::time(500);
 
-#ifdef Q_OS_MAC
+#ifdef Q_OS_MACOS
 constexpr auto kCheckAccessibilityInterval = crl::time(500);
-#endif // Q_OS_MAC
+#endif // Q_OS_MACOS
 
 void SaveCallJoinMuted(
 		not_null<PeerData*> peer,
@@ -130,7 +129,7 @@ void SaveCallMessagesEnabled(
 		: tr::lng_group_call_ptt_delay_s(
 			tr::now,
 			lt_amount,
-			QString::number(delay / 1000., 'f', 2));
+			QLocale().toString(delay / 1000., 'f', 2));
 }
 
 object_ptr<ShareBox> ShareInviteLinkBox(
@@ -166,7 +165,9 @@ object_ptr<ShareBox> ShareInviteLinkBox(
 		});
 	};
 	auto countMessagesCallback = [=](const TextWithTags &comment) {
-		return 1;
+		return CountSharedTextParts(
+			&peer->session(),
+			ShareLinkText(currentLink(), comment));
 	};
 	auto submitCallback = [=](
 			std::vector<not_null<Data::Thread*>> &&result,
@@ -192,22 +193,12 @@ object_ptr<ShareBox> ShareInviteLinkBox(
 		}
 
 		*sending = true;
-		const auto link = currentLink();
-		if (!comment.text.isEmpty()) {
-			comment.text = link + "\n" + comment.text;
-			const auto add = link.size() + 1;
-			for (auto &tag : comment.tags) {
-				tag.offset += add;
-			}
-		} else {
-			comment.text = link;
-		}
+		const auto text = ShareLinkText(currentLink(), std::move(comment));
 		auto &api = peer->session().api();
 		for (const auto &thread : result) {
 			auto message = Api::MessageToSend(
-				Api::SendAction(thread, options));
-			message.textWithTags = comment;
-			message.action.clearDraft = false;
+				Api::SendAction::FromOutsideChat(thread, options));
+			message.textWithTags = text;
 			api.sendMessage(std::move(message));
 		}
 		if (*box) {
@@ -259,8 +250,6 @@ void SettingsBox(
 		std::unique_ptr<Webrtc::DeviceResolver> deviceId;
 		std::unique_ptr<Webrtc::AudioInputTester> micTester;
 		Ui::LevelMeter *micTestLevel = nullptr;
-		float micLevel = 0.;
-		Ui::Animations::Simple micLevelAnimation;
 		base::Timer levelUpdateTimer;
 		bool generatingLink = false;
 	};
@@ -364,12 +353,9 @@ void SettingsBox(
 		state->micTestLevel->resize(QSize(0, st::defaultLevelMeter.height));
 
 		state->levelUpdateTimer.setCallback([=] {
-			const auto was = state->micLevel;
-			state->micLevel = state->micTester->getAndResetLevel();
-			state->micLevelAnimation.start([=] {
-				state->micTestLevel->setValue(
-					state->micLevelAnimation.value(state->micLevel));
-			}, was, state->micLevel, kMicTestAnimationDuration);
+			state->micTestLevel->animateTo(
+				state->micTester->getAndResetLevel(),
+				kMicTestAnimationDuration);
 		});
 
 		Ui::AddSkip(layout);
@@ -448,7 +434,7 @@ void SettingsBox(
 				Core::App().saveSettingsDelayed();
 			};
 			const auto showPrivacyRequest = [=] {
-#ifdef Q_OS_MAC
+#ifdef Q_OS_MACOS
 				if (!Platform::IsMac10_14OrGreater()) {
 					return;
 				}
@@ -493,7 +479,7 @@ void SettingsBox(
 						}, box->lifetime());
 					}
 				}));
-#endif // Q_OS_MAC
+#endif // Q_OS_MACOS
 			};
 			const auto ensureManager = [=] {
 				if (state->manager) {
@@ -625,7 +611,17 @@ void SettingsBox(
 		auto [shareLinkCallback, shareLinkLifetime] = ShareInviteLinkAction(
 			peer,
 			box->uiShow());
-		shareLink = std::move(shareLinkCallback);
+		const auto share = box->lifetime().make_state<Fn<void()>>();
+		*share = [box, share, callback = std::move(shareLinkCallback)] {
+			if (::Window::ShowUnlockPasscodeBox(
+					box->uiShow(),
+					DarkUnlockPasscodeBoxStyle(),
+					crl::guard(box, [=] { (*share)(); }))) {
+				return;
+			}
+			callback();
+		};
+		shareLink = [=] { (*share)(); };
 		box->lifetime().add(std::move(shareLinkLifetime));
 	} else {
 		const auto lookupLink = [=] {
@@ -695,7 +691,7 @@ void SettingsBox(
 
 		struct State {
 			base::unique_qptr<Ui::PopupMenu> menu;
-			mtpRequestId requestId;
+			mtpRequestId requestId = 0;
 			rpl::event_stream<RtmpInfo> data;
 		};
 		const auto top = box->addTopButton(st::groupCallMenuToggle);
@@ -724,6 +720,9 @@ void SettingsBox(
 				state->requestId = 0;
 				state->data.fire(std::move(data));
 			}).fail([=] {
+				if (!top) {
+					return;
+				}
 				state->requestId = 0;
 			}).send();
 		};
@@ -846,9 +845,20 @@ void SettingsBox(
 	}
 
 	if (!rtmp) {
+		call->stateValue(
+		) | rpl::filter(&GroupCall::IsEnding) | rpl::on_next([=] {
+			state->levelUpdateTimer.cancel();
+			state->micTester = nullptr;
+		}, box->lifetime());
+
 		box->setShowFinishedCallback([=] {
 			// Means we finished showing the box.
 			crl::on_main(box, [=] {
+				if (!weakCall
+					|| GroupCall::IsEnding(weakCall->state())
+					|| MicrophonePermissionUndecided()) {
+					return;
+				}
 				state->deviceId = std::make_unique<Webrtc::DeviceResolver>(
 					&Core::App().mediaDevices(),
 					Webrtc::DeviceType::Capture,

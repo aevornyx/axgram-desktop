@@ -11,6 +11,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "data/data_peer_id.h"
 #include "data/data_star_gift.h"
 
+class QWidget;
 class UserData;
 
 namespace Api {
@@ -64,16 +65,36 @@ namespace Ui {
 class RpWidget;
 class PopupMenu;
 class GenericBox;
+class InputField;
 class Show;
 class VerticalLayout;
 
+[[nodiscard]] rpl::producer<bool> StarGiftMessageAllowedValue(
+	not_null<PeerData*> peer);
+
+[[nodiscard]] not_null<InputField*> AddStarGiftMessageField(
+	std::shared_ptr<ChatHelpers::Show> show,
+	not_null<VerticalLayout*> container,
+	not_null<QWidget*> outer,
+	rpl::producer<QString> placeholder,
+	QString current);
+
+[[nodiscard]] object_ptr<RpWidget> MakeUniqueGiftPreview(
+	not_null<QWidget*> parent,
+	not_null<PeerData*> recipient,
+	std::shared_ptr<Data::UniqueGift> gift,
+	TextWithEntities cost,
+	rpl::producer<UniqueGiftCoverMessage> message);
+
 void ChooseStarGiftRecipient(
-	not_null<Window::SessionController*> controller);
+	not_null<Window::SessionController*> controller,
+	Fn<void(not_null<PeerData*>)> chosen = nullptr);
 
 [[nodiscard]] std::vector<not_null<UserData*>> CollectGiftFrequentUsers(
 	not_null<Main::Session*> session,
 	const std::vector<UserId> &exclude = {});
 
+[[nodiscard]] bool CanSendStarGiftTo(not_null<PeerData*> peer);
 void ShowStarGiftBox(
 	not_null<Window::SessionController*> controller,
 	not_null<PeerData*> peer);
@@ -103,6 +124,14 @@ void UpdateGiftSellPrice(
 	std::shared_ptr<Data::UniqueGift> unique,
 	Data::SavedStarGiftId savedId,
 	CreditsAmount price);
+void UniqueGiftSellBox(
+	not_null<GenericBox*> box,
+	std::shared_ptr<ChatHelpers::Show> show,
+	std::shared_ptr<Data::UniqueGift> unique,
+	Data::SavedStarGiftId savedId,
+	int price,
+	Settings::GiftWearBoxStyleOverride st,
+	Fn<void(int64 nanoTon, Fn<void()> invalid)> onchain);
 void ShowUniqueGiftSellBox(
 	std::shared_ptr<ChatHelpers::Show> show,
 	std::shared_ptr<Data::UniqueGift> unique,
@@ -160,6 +189,9 @@ void ShowGiftTransferredToast(
 
 [[nodiscard]] bool ShowGiftErrorToast(
 	std::shared_ptr<Ui::Show> show,
+	const QString &type);
+[[nodiscard]] bool ShowGiftErrorToast(
+	std::shared_ptr<Ui::Show> show,
 	const MTP::Error &error);
 
 [[nodiscard]] CreditsAmount StarsFromTon(
@@ -172,11 +204,13 @@ void ShowGiftTransferredToast(
 struct GiftsDescriptor {
 	std::vector<Info::PeerGifts::GiftDescriptor> list;
 	std::shared_ptr<Api::PremiumGiftCodeOptions> api;
+	int placeholders = 0;
 };
 enum class GiftsListMode {
 	Send,
 	Craft,
 	CraftResale,
+	Minimal,
 };
 struct GiftsListArgs {
 	not_null<Window::SessionController*> window;
@@ -205,6 +239,7 @@ void SendGiftBox(
 
 [[nodiscard]] std::shared_ptr<Data::GiftUpgradeResult> FindUniqueGift(
 	not_null<Main::Session*> session,
-	const MTPUpdates &updates);
+	const MTPUpdates &updates,
+	bool craftOnly = false);
 
 } // namespace Ui

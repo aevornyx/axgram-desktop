@@ -7,8 +7,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #pragma once
 
-#include "data/data_cloud_file.h"
 #include "api/api_common.h"
+#include "data/data_cloud_file.h"
 #include "media/view/media_view_open_common.h"
 #include "ui/effects/message_sending_animation_common.h"
 
@@ -54,6 +54,12 @@ public:
 	QString getId() const {
 		return _id;
 	}
+	DocumentData *document() const {
+		return _document;
+	}
+	const QString &contentUrl() const {
+		return _content_url;
+	}
 
 	// This is real SendClickHandler::onClick implementation for the specified
 	// inline bot result. If it returns true you need to send this result.
@@ -73,16 +79,20 @@ public:
 	[[nodiscard]] Data::SendError getErrorOnSend(
 		not_null<History*> history) const;
 
+	[[nodiscard]] auto webPageRequest() const
+	-> std::optional<MTPmessages_GetWebPagePreview>;
+	void applyWebPage(const MTPMessageMedia &media);
+
 	// interface for Layout:: usage
 	std::optional<Data::LocationPoint> getLocationPoint() const;
 	QString getLayoutTitle() const;
 	QString getLayoutDescription() const;
+	[[nodiscard]] QString photoTooltip() const;
 
 	~Result();
 
 private:
-	void createGame(not_null<Main::Session*> session);
-	QSize thumbBox() const;
+	[[nodiscard]] not_null<GameData*> createGame() const;
 	MTPWebDocument adjustAttributes(const MTPWebDocument &document);
 	MTPVector<MTPDocumentAttribute> adjustAttributes(
 		const MTPVector<MTPDocumentAttribute> &document,
@@ -101,6 +111,7 @@ private:
 		Geo,
 		Venue,
 		Game,
+		Widget,
 	};
 
 	friend class internal::SendData;
@@ -118,7 +129,6 @@ private:
 	QString _content_url;
 	DocumentData *_document = nullptr;
 	PhotoData *_photo = nullptr;
-	GameData *_game = nullptr;
 
 	std::unique_ptr<HistoryMessageMarkupData> _replyMarkup;
 

@@ -11,26 +11,25 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "base/unixtime.h"
 #include "core/application.h"
 #include "core/core_settings.h"
-#include "data/data_channel.h"
-#include "data/data_chat.h"
 #include "data/data_histories.h"
 #include "data/data_session.h"
 #include "data/data_user.h"
+#include "dialogs/dialogs_undo.h"
 #include "history/history.h"
 #include "history/history_item.h"
+#include "history/history_undo.h"
 #include "lang/lang_keys.h"
 #include "main/main_app_config.h"
 #include "main/main_session.h"
 #include "menu/menu_ttl_validator.h"
 #include "ui/boxes/confirm_box.h"
-#include "ui/layers/generic_box.h"
-#include "ui/text/text_utilities.h"
 #include "ui/toast/toast.h"
 #include "ui/widgets/buttons.h"
 #include "ui/widgets/checkbox.h"
 #include "ui/widgets/labels.h"
-#include "ui/rect.h"
 #include "ui/wrap/slide_wrap.h"
+#include "ui/rect.h"
+
 #include "styles/style_chat_helpers.h"
 #include "styles/style_layers.h"
 
@@ -185,7 +184,9 @@ void DeleteMessagesBox::prepare() {
 			: tr::lng_selected_delete_sure(tr::now, lt_count, _ids.size());
 		if (const auto peer = checkFromSinglePeer()) {
 			auto count = int(_ids.size());
-			if (hasScheduledMessages() || hasSavedMusicMessages()) {
+			if (hasScheduledMessages()
+				|| hasWelcomeTemplateMessages()
+				|| hasSavedMusicMessages()) {
 			} else if (auto revoke = revokeText(peer)) {
 				const auto &settings = Core::App().settings();
 				const auto revokeByDefault
@@ -303,6 +304,17 @@ bool DeleteMessagesBox::hasScheduledMessages() const {
 	return false;
 }
 
+bool DeleteMessagesBox::hasWelcomeTemplateMessages() const {
+	for (const auto &fullId : _ids) {
+		if (const auto item = _session->data().message(fullId)) {
+			if (item->isWelcomeTemplate()) {
+				return true;
+			}
+		}
+	}
+	return false;
+}
+
 bool DeleteMessagesBox::hasSavedMusicMessages() const {
 	for (const auto &fullId : _ids) {
 		if (const auto item = _session->data().message(fullId)) {
@@ -351,6 +363,14 @@ auto DeleteMessagesBox::revokeText(not_null<PeerData*> peer) const
 
 	if (items.size() != _ids.size()) {
 		// We don't have information about all messages.
+		return std::nullopt;
+	}
+	items.erase(
+		ranges::remove_if(items, [](not_null<HistoryItem*> item) {
+			return item->isEphemeral();
+		}),
+		end(items));
+	if (items.empty()) {
 		return std::nullopt;
 	}
 
@@ -541,33 +561,33 @@ void DeleteMessagesBox::deleteAndClear() {
 		const auto lastDayToDelete = _wipeHistoryLastToDelete;
 
 		invokeCallbackAndClose();
-		session->data().histories().deleteMessagesByDates(
+		HistoryView::DeleteByDatesWithUndo(
 			session->data().history(peer),
 			firstDayToDelete,
 			lastDayToDelete,
 			revoke);
-		session->data().sendHistoryChangeNotifications();
 		return;
 	} else if (const auto peer = _wipeHistoryPeer) {
 		const auto justClear = _wipeHistoryJustClear;
 		invokeCallbackAndClose();
 
 		if (justClear) {
-			session->api().clearHistory(peer, revoke);
+			HistoryView::ClearWithUndo(
+				{ session->data().history(peer) },
+				revoke);
 		} else {
-			Core::App().closeChatFromWindows(peer);
 			// Don't delete old history by default,
 			// because Android app doesn't.
 			//
 			//if (const auto from = peer->migrateFrom()) {
 			//	peer->session().api().deleteConversation(from, false);
 			//}
-			session->api().deleteConversation(peer, revoke);
+			Dialogs::DeleteChatsWithUndo({ { peer, revoke } });
 		}
 		return;
 	}
 	const auto ids = _ids;
+	const auto parent = _undoParent;
 	invokeCallbackAndClose();
-	session->data().histories().deleteMessages(ids, revoke);
-	session->data().sendHistoryChangeNotifications();
+	HistoryView::DeleteMessagesWithUndo(session, ids, revoke, parent);
 }

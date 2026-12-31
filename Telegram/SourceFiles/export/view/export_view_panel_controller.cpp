@@ -23,7 +23,6 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "data/data_session.h"
 #include "base/platform/base_platform_info.h"
 #include "base/unixtime.h"
-#include "base/qt/qt_common_adapters.h"
 #include "boxes/abstract_box.h" // Ui::show().
 #include "styles/style_export.h"
 #include "styles/style_layers.h"
@@ -31,8 +30,6 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 namespace Export {
 namespace View {
 namespace {
-
-constexpr auto kSaveSettingsTimeout = crl::time(1000);
 
 class SuggestBox : public Ui::BoxContent {
 public:
@@ -56,9 +53,12 @@ void SuggestBox::prepare() {
 	addButton(tr::lng_box_ok(), [=] {
 		const auto session = _session;
 		closeBox();
+		const auto settings = session->local().readExportSettings();
 		Core::App().exportManager().start(
 			session,
-			session->local().readExportSettings().singlePeer);
+			settings.singlePeer,
+			settings.singleTopicRootId,
+			settings.singleTopicTitle);
 	});
 	addButton(tr::lng_export_suggest_cancel(), [=] { closeBox(); });
 	setCloseByOutsideClick(false);
@@ -97,6 +97,9 @@ Environment PrepareEnvironment(not_null<Main::Session*> session) {
 }
 
 base::weak_qptr<Ui::BoxContent> SuggestStart(not_null<Main::Session*> session) {
+	if (Core::App().passcodeLocked()) {
+		return {};
+	}
 	ClearSuggestStart(session);
 	return Ui::show(
 		Box<SuggestBox>(session),
@@ -130,9 +133,6 @@ void ResolveSettings(not_null<Main::Session*> session, Settings &settings) {
 	} else {
 		settings.forceSubPath = IsDefaultPath(session, settings.path);
 	}
-	if (!settings.onlySinglePeer()) {
-		settings.singlePeerFrom = settings.singlePeerTill = 0;
-	}
 }
 
 PanelController::PanelController(
@@ -141,8 +141,7 @@ PanelController::PanelController(
 : _session(session)
 , _process(process)
 , _settings(
-	std::make_unique<Settings>(_session->local().readExportSettings()))
-, _saveSettingsTimer([=] { saveSettings(); }) {
+	std::make_unique<Settings>(_session->local().readExportSettings())) {
 	ResolveSettings(session, *_settings);
 
 	_process->state(
@@ -152,9 +151,6 @@ PanelController::PanelController(
 }
 
 PanelController::~PanelController() {
-	if (_saveSettingsTimer.isActive()) {
-		saveSettings();
-	}
 	if (_panel) {
 		_panel->hideLayer(anim::type::instant);
 	}
@@ -249,7 +245,7 @@ void PanelController::showError(const ApiErrorState &error) {
 			langDateTimeFull(when)));
 
 		_settings->availableAt = base::unixtime::now() + seconds;
-		_saveSettingsTimer.callOnce(kSaveSettingsTimeout);
+		saveSettings();
 
 		_session->data().suggestStartExport(_settings->availableAt);
 	} else {
@@ -304,7 +300,8 @@ void PanelController::showError(const QString &text) {
 
 void PanelController::showProgress() {
 	_settings->availableAt = 0;
-	ClearSuggestStart(_session);
+	_session->data().clearExportSuggestion();
+	saveSettings();
 
 	_panel->setTitle(tr::lng_export_progress_title());
 
@@ -392,13 +389,9 @@ rpl::producer<> PanelController::stopRequests() const {
 	});
 }
 
-void PanelController::fillParams(const PasswordCheckState &state) {
-	_settings->singlePeer = state.singlePeer;
-}
-
 void PanelController::updateState(State &&state) {
 	if (const auto start = std::get_if<PasswordCheckState>(&state)) {
-		fillParams(*start);
+		SetExportTarget(*_settings, *start, _session->userPeerId());
 	}
 	if (!_panel) {
 		createPanel();

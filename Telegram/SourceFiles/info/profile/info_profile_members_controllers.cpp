@@ -8,19 +8,24 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "info/profile/info_profile_members_controllers.h"
 
 #include "boxes/peers/edit_participants_box.h"
-#include "info/profile/info_profile_values.h"
-#include "data/data_chat.h"
 #include "data/data_user.h"
-#include "ui/unread_badge.h"
 #include "lang/lang_keys.h"
 #include "ui/effects/ripple_animation.h"
 #include "ui/painter.h"
-#include "styles/style_info.h"
+
 #include "styles/style_boxes.h"
+#include "styles/style_chat.h"
+#include "styles/style_info.h"
+#include "styles/style_marquee_label.h"
 #include "styles/style_widgets.h"
 
 namespace Info {
 namespace Profile {
+namespace {
+
+constexpr auto kStatusDelay = crl::time(500);
+
+} // namespace
 
 MemberListRow::MemberListRow(
 	not_null<PeerData*> peer,
@@ -104,6 +109,13 @@ QSize MemberListRow::tagSize() const {
 QSize MemberListRow::rightActionSize() const {
 	const auto tag = tagSize();
 	const auto remove = removeSize();
+	if (tag.isEmpty() && !remove.isEmpty()) {
+		// Without a tag the remove pill keeps to the name line.
+		const auto &st = st::defaultPeerListItem;
+		const auto top = st.namePosition.y()
+			+ (st.nameStyle.font->height - remove.height()) / 2;
+		return QSize(remove.width(), top + remove.height());
+	}
 	const auto w = std::max(tag.width(), remove.width());
 	return (w > 0)
 		? QSize(w, st::defaultPeerListItem.height)
@@ -244,6 +256,112 @@ void MemberListRow::refreshStatus() {
 	}
 }
 
+void MemberListRow::paintStatusText(
+		QPainter &p,
+		const style::PeerListItem &st,
+		int x,
+		int y,
+		int availableWidth,
+		int outerWidth,
+		bool selected) {
+	const auto tag = tagSize();
+	const auto margins = rightActionMargins();
+	const auto width = tag.isEmpty()
+		? availableWidth
+		: outerWidth - x - margins.left() - tag.width() - margins.right();
+	const auto natural = statusText().maxWidth();
+	if (&st != &st::groupMembersWidgetList.item
+		|| natural <= width
+		|| width <= 0
+		|| anim::Disabled()) {
+		_statusScroll.stop();
+		_statusHovered = false;
+		if (width > 0) {
+			PeerListRow::paintStatusText(
+				p,
+				st,
+				x,
+				y,
+				width,
+				outerWidth,
+				selected);
+		}
+		return;
+	}
+
+	const auto total = natural + std::min(st::marqueeLabelGap, width / 2);
+	updateStatusScroll(selected, total);
+	const auto ratio = style::DevicePixelRatio();
+	const auto offset = std::round(_statusScroll.value(0.) * total * ratio)
+		/ ratio;
+	const auto shift = st::rtl() ? offset : -offset;
+	const auto height = st::contactsStatusFont->height;
+	const auto rect = style::rtlrect(x, y, width, height, outerWidth);
+	const auto from = rect.x() - shift;
+	const auto till = from + width;
+	auto gradient = QLinearGradient(
+		st::rtl() ? till : from,
+		0,
+		st::rtl() ? from : till,
+		0);
+	const auto color = statusFg(st, selected)->c;
+	const auto distance = std::min(offset, total - offset);
+	const auto ramp = std::min(1., distance / st::marqueeLabelFadeRamp);
+	const auto fade = std::min(0.5, st::marqueeLabelFade / float64(width));
+	gradient.setColorAt(0., anim::with_alpha(color, 1. - ramp));
+	gradient.setColorAt(fade, color);
+	gradient.setColorAt(1. - fade, color);
+	gradient.setColorAt(1., anim::with_alpha(color, 0.));
+
+	p.save();
+	p.setClipRect(rect, Qt::IntersectClip);
+	p.translate(shift, 0);
+	p.setPen(QPen(gradient, 0));
+	if (offset < natural) {
+		statusText().drawLeftElided(p, x, y, natural, outerWidth);
+	}
+	if (offset + width > total) {
+		statusText().drawLeftElided(p, x + total, y, natural, outerWidth);
+	}
+	p.restore();
+}
+
+void MemberListRow::updateStatusScroll(bool hovered, int total) {
+	if (_statusHovered == hovered
+		&& (!hovered || _statusScroll.animating())) {
+		return;
+	}
+	_statusHovered = hovered;
+	const auto from = _statusScroll.value(0.);
+	if (!from && !hovered) {
+		_statusScroll.stop();
+		return;
+	}
+	const auto delay = from ? 0 : kStatusDelay;
+	const auto travel = 1000 * (1. - from) * total / st::marqueeLabelSpeed;
+	const auto duration = hovered
+		? std::max(crl::time(1), crl::time(travel))
+		: st::universalDuration;
+	const auto transition = [=](float64 delta, float64 t) {
+		if (!hovered) {
+			return anim::sineInOut(delta, t);
+		}
+		const auto elapsed = t * (delay + duration) - delay;
+		return delta * std::max(0., elapsed / duration);
+	};
+	const auto repaint = [=](float64 value) {
+		if ((!hovered || value > 0.) && _refreshCallback) {
+			_refreshCallback();
+		}
+	};
+	_statusScroll.start(
+		repaint,
+		from,
+		(hovered || from >= 0.5) ? 1. : 0.,
+		delay + duration,
+		transition);
+}
+
 void MemberListRow::checkHoverChanged(bool hovered) {
 	if (!_type.canRemove || _wasHovered == hovered) {
 		return;
@@ -286,7 +404,7 @@ const QImage &MemberListRow::ensurePillCircle(const QColor &color) const {
 }
 
 void MemberListRow::paintPill(
-		Painter &p,
+		QPainter &p,
 		int x,
 		int y,
 		int width,
@@ -315,7 +433,7 @@ void MemberListRow::paintPill(
 }
 
 void MemberListRow::paintColoredPill(
-		Painter &p,
+		QPainter &p,
 		int x,
 		int y,
 		int w,
@@ -339,7 +457,8 @@ void MemberListRow::paintColoredPill(
 	}
 	p.setFont(st::normalFont);
 	p.setPen(color);
-	p.drawTextLeft(
+	Ui::DrawTextLeft(
+		p,
 		x + (w - textWidth) / 2,
 		y + pad.top(),
 		outerWidth,
@@ -348,7 +467,7 @@ void MemberListRow::paintColoredPill(
 }
 
 void MemberListRow::paintTag(
-		Painter &p,
+		QPainter &p,
 		QRect geometry,
 		int outerWidth,
 		bool over) {
@@ -399,7 +518,8 @@ void MemberListRow::paintTag(
 			}
 			p.setFont(st::normalFont);
 			p.setPen(st::rankUserFg);
-			p.drawTextLeft(
+			Ui::DrawTextLeft(
+				p,
 				x + (w - _tagTextWidth) / 2,
 				y + pad.top(),
 				outerWidth,
@@ -408,8 +528,7 @@ void MemberListRow::paintTag(
 		} else {
 			p.setFont(st::normalFont);
 			p.setPen(st::rankUserFg);
-			p.drawTextLeft(
-				x, y, outerWidth, _tagText, _tagTextWidth);
+			Ui::DrawTextLeft(p, x, y, outerWidth, _tagText, _tagTextWidth);
 		}
 	} break;
 	case TagMode::AddTag: {
@@ -430,7 +549,8 @@ void MemberListRow::paintTag(
 		p.setPen(over
 			? st::lightButtonFgOver
 			: st::lightButtonFg);
-		p.drawTextLeft(
+		Ui::DrawTextLeft(
+			p,
 			x + (w - _tagTextWidth) / 2,
 			y + pad.top(),
 			outerWidth,
@@ -443,7 +563,7 @@ void MemberListRow::paintTag(
 }
 
 void MemberListRow::paintRemove(
-		Painter &p,
+		QPainter &p,
 		QRect geometry,
 		int outerWidth,
 		bool over) {
@@ -477,7 +597,8 @@ void MemberListRow::paintRemove(
 	}
 	p.setFont(st::normalFont);
 	p.setPen(over ? st::lightButtonFgOver : st::lightButtonFg);
-	p.drawTextLeft(
+	Ui::DrawTextLeft(
+		p,
 		x + (w - _removeTextWidth) / 2,
 		y + pad.top(),
 		outerWidth,
@@ -487,8 +608,29 @@ void MemberListRow::paintRemove(
 	p.setOpacity(o);
 }
 
+int MemberListRow::paintNameIconGetLeadingWidth(
+		QPainter &p,
+		Fn<void()> repaint,
+		crl::time now,
+		int nameLeft,
+		int nameTop,
+		int outerWidth,
+		bool selected) {
+	if (!_refreshCallback) {
+		_refreshCallback = repaint;
+	}
+	return PeerListRow::paintNameIconGetLeadingWidth(
+		p,
+		std::move(repaint),
+		now,
+		nameLeft,
+		nameTop,
+		outerWidth,
+		selected);
+}
+
 void MemberListRow::elementsPaint(
-		Painter &p,
+		QPainter &p,
 		int outerWidth,
 		bool selected,
 		int selectedElement) {
@@ -516,7 +658,10 @@ void MemberListRow::elementsPaint(
 }
 
 bool MemberListRow::elementsAnimating() const {
-	return _wasHovered || _hoverAnimation.animating();
+	return _wasHovered
+		|| _hoverAnimation.animating()
+		|| _statusHovered
+		|| _statusScroll.animating();
 }
 
 std::unique_ptr<ParticipantsBoxController> CreateMembersController(

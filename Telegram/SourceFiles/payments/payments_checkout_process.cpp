@@ -7,22 +7,25 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "payments/payments_checkout_process.h"
 
-#include "payments/payments_form.h"
-#include "payments/ui/payments_panel.h"
-#include "main/main_session.h"
-#include "main/main_account.h"
-#include "storage/storage_account.h"
-#include "history/history_item.h"
-#include "history/history.h"
-#include "data/data_user.h" // UserData::isBot.
-#include "boxes/passcode_box.h"
-#include "core/local_url_handlers.h" // TryConvertUrlToLocal.
-#include "core/file_utilities.h" // File::OpenUrl.
-#include "core/core_cloud_password.h" // Core::CloudPasswordState
-#include "core/click_handler_types.h"
-#include "lang/lang_keys.h"
-#include "apiwrap.h"
 #include "api/api_cloud_password.h"
+#include "api/api_updates.h"
+#include "apiwrap.h"
+#include "boxes/passcode_box.h"
+#include "core/application.h"
+#include "core/click_handler_types.h"
+#include "core/core_cloud_password.h" // Core::CloudPasswordState
+#include "core/core_screenshot_protection.h"
+#include "core/file_utilities.h" // File::OpenUrl.
+#include "core/local_url_handlers.h" // TryConvertUrlToLocal.
+#include "data/data_user.h" // UserData::isBot.
+#include "history/history.h"
+#include "history/history_item.h"
+#include "lang/lang_keys.h"
+#include "main/main_account.h"
+#include "main/main_session.h"
+#include "payments/ui/payments_panel.h"
+#include "payments/payments_form.h"
+#include "storage/storage_account.h"
 #include "webview/webview_dialog.h"
 #include "window/themes/window_theme.h"
 
@@ -132,16 +135,21 @@ void CheckoutProcess::Start(
 		Fn<void(NonPanelPaymentForm)> nonPanelPaymentFormProcess) {
 	const auto randomId = giftCodeInvoice.randomId;
 	auto id = InvoiceId{ std::move(giftCodeInvoice) };
-	auto &processes = LookupSessionProcesses(SessionFromId(id));
-	const auto i = processes.byRandomId.find(randomId);
-	if (i != end(processes.byRandomId)) {
-		i->second->setReactivateCallback(std::move(reactivate));
-		i->second->setNonPanelPaymentFormProcess(
-			std::move(nonPanelPaymentFormProcess));
-		i->second->requestActivate();
-		return;
+	const auto session = SessionFromId(id);
+	auto processes = &LookupSessionProcesses(session);
+	const auto i = processes->byRandomId.find(randomId);
+	if (i != end(processes->byRandomId)) {
+		if (i->second->_form->paymentSent()) {
+			i->second->setReactivateCallback(std::move(reactivate));
+			i->second->setNonPanelPaymentFormProcess(
+				std::move(nonPanelPaymentFormProcess));
+			i->second->requestActivate();
+			return;
+		}
+		i->second->closeAndReactivate(CheckoutResult::Cancelled);
+		processes = &LookupSessionProcesses(session); // close() may erase it
 	}
-	const auto j = processes.byRandomId.emplace(
+	const auto j = processes->byRandomId.emplace(
 		randomId,
 		std::make_unique<CheckoutProcess>(
 			std::move(id),
@@ -335,6 +343,20 @@ CheckoutProcess::CheckoutProcess(
 		handleFormUpdate(update);
 	}, _lifetime);
 
+	Core::App().screenshotProtection().addContentReason(
+		_panel->widget(),
+		_panel->screenshotProtectionValue(),
+		_panel->lifetime());
+
+	const auto updates = &_session->updates();
+	rpl::single(
+		updates->simRestricted()
+	) | rpl::then(
+		updates->simRestrictionChanges()
+	) | rpl::on_next([=](bool restricted) {
+		_panel->widget()->setDisabled(restricted);
+	}, _panel->lifetime());
+
 	_panel->savedMethodChosen(
 	) | rpl::on_next([=](QString id) {
 		_form->chooseSavedMethod(id);
@@ -400,8 +422,14 @@ void CheckoutProcess::handleFormUpdate(const FormUpdate &update) {
 		showForm();
 		const auto submitted = (_submitState == SubmitState::Validating);
 		_submitState = SubmitState::Validated;
-		if (submitted) {
+		if (!submitted) {
+			return;
+		}
+		const auto &options = _form->shippingOptions();
+		if (options.list.empty()) {
 			panelSubmit();
+		} else if (options.selectedId.isEmpty()) {
+			chooseShippingOption();
 		}
 	}, [&](const PaymentMethodUpdate &data) {
 		showForm();
@@ -425,7 +453,10 @@ void CheckoutProcess::handleFormUpdate(const FormUpdate &update) {
 			rpl::single(_form->invoice().provider));
 		_sendFormFailed = false;
 		_sendFormPending = true;
-		if (!_panel->showWebview(data.url, false, std::move(bottomText))) {
+		if (!_panel->showWebview(
+				data.url,
+				Ui::WebviewMode::Verification,
+				std::move(bottomText))) {
 			File::OpenUrl(data.url);
 			close();
 		}
@@ -663,10 +694,7 @@ void CheckoutProcess::panelSubmit() {
 		chooseShippingOption();
 	} else if (_submitState != SubmitState::Validated
 		&& options.list.empty()
-		&& (invoice.isShippingAddressRequested
-			|| invoice.isNameRequested
-			|| invoice.isEmailRequested
-			|| invoice.isPhoneRequested)) {
+		&& invoice.requestsInformation()) {
 		_submitState = SubmitState::Validating;
 		_form->validateInformation(_form->information());
 	} else if (!method.newCredentials
@@ -698,7 +726,9 @@ void CheckoutProcess::panelAcceptTermsAndSubmit() {
 void CheckoutProcess::panelWebviewMessage(
 		const QJsonDocument &message,
 		bool saveInformation) {
-	if (!message.isArray()) {
+	if (_sendFormPending) {
+		return;
+	} else if (!message.isArray()) {
 		LOG(("Payments Error: "
 			"Not an array received in buy_callback arguments."));
 		return;
@@ -973,7 +1003,11 @@ QVariant CheckoutProcess::panelClickHandlerContext() {
 void CheckoutProcess::performInitialSilentValidation() {
 	const auto &invoice = _form->invoice();
 	const auto &saved = _form->information();
+	// WHY: a flexible invoice makes the server forward the address to the
+	// bot as a shipping query, so validation must wait for the user's Pay.
 	if (invoice.receipt
+		|| invoice.isFlexible
+		|| !invoice.requestsInformation()
 		|| (invoice.isNameRequested && saved.name.isEmpty())
 		|| (invoice.isEmailRequested && saved.email.isEmpty())
 		|| (invoice.isPhoneRequested && saved.phone.isEmpty())

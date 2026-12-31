@@ -7,11 +7,11 @@
 #include "ax/ui/settings/settings_ax.h"
 
 #include "lang_auto.h"
-#include "ax/ax_settings.h"
-#include "ax/ui/ax_userpic.h"
 #include "ax/ui/settings/ax_builder.h"
 #include "ax/ui/settings/settings_ax_utils.h"
 #include "ax/ui/settings/settings_main.h"
+#include "ax/ui/ax_userpic.h"
+#include "ax/ax_settings.h"
 #include "boxes/peer_list_box.h"
 #include "core/application.h"
 #include "data/data_user.h"
@@ -20,6 +20,16 @@
 #include "main/main_session.h"
 #include "settings/settings_builder.h"
 #include "settings/settings_common.h"
+#include "ui/boxes/single_choice_box.h"
+#include "ui/text/text.h"
+#include "ui/widgets/menu/menu_item_base.h"
+#include "ui/widgets/buttons.h"
+#include "ui/widgets/popup_menu.h"
+#include "ui/wrap/vertical_layout.h"
+#include "ui/painter.h"
+#include "ui/vertical_list.h"
+#include "window/window_session_controller.h"
+
 #include "styles/style_ax_icons.h"
 #include "styles/style_ax_styles.h"
 #include "styles/style_chat.h"
@@ -28,16 +38,6 @@
 #include "styles/style_menu_icons.h"
 #include "styles/style_settings.h"
 #include "styles/style_window.h"
-#include "ui/painter.h"
-#include "ui/vertical_list.h"
-#include "ui/boxes/single_choice_box.h"
-#include "ui/text/text.h"
-#include "ui/toast/toast.h"
-#include "ui/widgets/buttons.h"
-#include "ui/widgets/popup_menu.h"
-#include "ui/widgets/menu/menu_item_base.h"
-#include "ui/wrap/vertical_layout.h"
-#include "window/window_session_controller.h"
 
 namespace Settings {
 
@@ -78,7 +78,7 @@ struct AccountUserpicGeometry {
 	};
 }
 
-void PaintAccountOutline(Painter &p, QRect outer) {
+void PaintAccountOutline(QPainter &p, QRect outer) {
 	const auto line = st::mainMenuAccountLine;
 	const auto shift = st::lineWidth + (line * 0.5);
 	const auto rect = QRectF(outer).marginsRemoved(QMarginsF(
@@ -101,78 +101,21 @@ public:
 		const style::Menu &st,
 		UserData *user,
 		bool active,
-		Fn<void()> callback)
-	: ItemBase(parent, st)
-	, _dummyAction(Ui::CreateChild<QAction>(parent.get()))
-	, _user(user)
-	, _active(active)
-	, _st(st)
-	, _height(st::defaultWhoRead.photoSkip * 2 + st::defaultWhoRead.photoSize) {
-		setAcceptBoth(true);
-		fitToMenuWidth();
-
-		_text.setText(_st.itemStyle, user->name());
-		const auto goodWidth = st::defaultWhoRead.nameLeft
-			+ _text.maxWidth()
-			+ _st.itemPadding.right();
-		setMinWidth(std::clamp(goodWidth, _st.widthMin, _st.widthMax));
-
-		setActionTriggered(std::move(callback));
-
-		paintRequest(
-		) | rpl::on_next([=] {
-			paint(Painter(this));
-		}, lifetime());
-
-		enableMouseSelecting();
-	}
-
-	not_null<QAction*> action() const override { return _dummyAction; }
-	bool isEnabled() const override { return true; }
+		Fn<void()> callback);
 
 protected:
-	int contentHeight() const override { return _height; }
+	int contentHeight() const override;
 
 private:
-	void paint(Painter &&p) {
-		const auto selected = isSelected();
-		if (selected && _st.itemBgOver->c.alpha() < 255) {
-			p.fillRect(0, 0, width(), _height, _st.itemBg);
-		}
-		const auto bg = selected ? _st.itemBgOver : _st.itemBg;
-		p.fillRect(0, 0, width(), _height, bg);
-		if (isEnabled()) {
-			paintRipple(p, 0, 0);
-		}
+	void paint(QPainter &&p);
 
-		const auto userpic = AccountUserpic(_height);
-		_user->paintUserpicLeft(
-			p,
-			_userpicView,
-			userpic.inner.x(),
-			userpic.inner.y(),
-			width(),
-			userpic.inner.width());
-		if (_active) {
-			PaintAccountOutline(p, userpic.outer);
-		}
-
-		p.setPen(selected ? _st.itemFgOver : _st.itemFg);
-		_text.drawLeftElided(
-			p,
-			st::defaultWhoRead.nameLeft,
-			(_height - _st.itemStyle.font->height) / 2,
-			width() - st::defaultWhoRead.nameLeft - _st.itemPadding.right(),
-			width());
-	}
-
-	const not_null<QAction*> _dummyAction;
 	UserData *_user = nullptr;
 	mutable Ui::PeerUserpicView _userpicView;
 	const bool _active = false;
 	const style::Menu &_st;
 	Ui::Text::String _text;
-	const int _height;
+	const int _height = 0;
+
 };
 
 class GlobalAction final : public Ui::Menu::ItemBase {
@@ -182,87 +125,162 @@ public:
 		const style::Menu &st,
 		const QString &text,
 		bool active,
-		Fn<void()> callback)
-	: ItemBase(parent, st)
-	, _dummyAction(Ui::CreateChild<QAction>(parent.get()))
-	, _active(active)
-	, _st(st)
-	, _height(st::defaultWhoRead.photoSkip * 2 + st::defaultWhoRead.photoSize) {
-		setAcceptBoth(true);
-		fitToMenuWidth();
-
-		_text.setText(_st.itemStyle, text);
-		const auto goodWidth = st::defaultWhoRead.nameLeft
-			+ _text.maxWidth()
-			+ _st.itemPadding.right();
-		setMinWidth(std::clamp(goodWidth, _st.widthMin, _st.widthMax));
-
-		setActionTriggered(std::move(callback));
-
-		paintRequest(
-		) | rpl::on_next([=] {
-			paint(Painter(this));
-		}, lifetime());
-
-		enableMouseSelecting();
-	}
-
-	not_null<QAction*> action() const override { return _dummyAction; }
-	bool isEnabled() const override { return true; }
+		Fn<void()> callback);
 
 protected:
-	int contentHeight() const override { return _height; }
+	int contentHeight() const override;
 
 private:
-	void paint(Painter &&p) {
-		const auto selected = isSelected();
-		if (selected && _st.itemBgOver->c.alpha() < 255) {
-			p.fillRect(0, 0, width(), _height, _st.itemBg);
-		}
-		const auto bg = selected ? _st.itemBgOver : _st.itemBg;
-		p.fillRect(0, 0, width(), _height, bg);
-		if (isEnabled()) {
-			paintRipple(p, 0, 0);
-		}
+	void paint(QPainter &&p);
 
-		const auto userpic = AccountUserpic(_height);
-		{
-			auto hq = PainterHighQualityEnabler(p);
-			auto rect = QRectF(userpic.inner);
-			auto gradient = QLinearGradient(rect.topLeft(), rect.bottomLeft());
-			gradient.setStops({
-				{ 0., st::historyPeer5UserpicBg->c },
-				{ 1., st::historyPeer5UserpicBg2->c },
-			});
-			p.setPen(Qt::NoPen);
-			p.setBrush(gradient);
-			AxUserpic::PaintShape(p, rect);
-		}
-		{
-			auto hq = PainterHighQualityEnabler(p);
-			p.drawImage(
-				userpic.inner,
-				st::axGhostModeGlobalIcon.instance(st::historyPeerUserpicFg->c));
-		}
-		if (_active) {
-			PaintAccountOutline(p, userpic.outer);
-		}
-
-		p.setPen(selected ? _st.itemFgOver : _st.itemFg);
-		_text.drawLeftElided(
-			p,
-			st::defaultWhoRead.nameLeft,
-			(_height - _st.itemStyle.font->height) / 2,
-			width() - st::defaultWhoRead.nameLeft - _st.itemPadding.right(),
-			width());
-	}
-
-	const not_null<QAction*> _dummyAction;
 	const bool _active = false;
 	const style::Menu &_st;
 	Ui::Text::String _text;
-	const int _height;
+	const int _height = 0;
+
 };
+
+AccountAction::AccountAction(
+		not_null<Ui::Menu::Menu*> parent,
+		const style::Menu &st,
+		UserData *user,
+		bool active,
+		Fn<void()> callback)
+: ItemBase(parent, st)
+, _user(user)
+, _active(active)
+, _st(st)
+, _height(st::defaultWhoRead.photoSkip * 2 + st::defaultWhoRead.photoSize) {
+	setAcceptBoth(true);
+	fitToMenuWidth();
+
+	_text.setText(_st.itemStyle, user->name());
+	const auto goodWidth = st::defaultWhoRead.nameLeft
+		+ _text.maxWidth()
+		+ _st.itemPadding.right();
+	setMinWidth(std::clamp(goodWidth, _st.widthMin, _st.widthMax));
+
+	setActionTriggered(std::move(callback));
+
+	paintRequest(
+	) | rpl::on_next([=] {
+		paint(QPainter(this));
+	}, lifetime());
+
+	enableMouseSelecting();
+}
+
+int AccountAction::contentHeight() const {
+	return _height;
+}
+
+void AccountAction::paint(QPainter &&p) {
+	const auto selected = isSelected();
+	if (selected && _st.itemBgOver->c.alpha() < 255) {
+		p.fillRect(0, 0, width(), _height, _st.itemBg);
+	}
+	const auto bg = selected ? _st.itemBgOver : _st.itemBg;
+	p.fillRect(0, 0, width(), _height, bg);
+	if (isEnabled()) {
+		paintRipple(p, 0, 0);
+	}
+
+	const auto userpic = AccountUserpic(_height);
+	_user->paintUserpicLeft(
+		p,
+		_userpicView,
+		userpic.inner.x(),
+		userpic.inner.y(),
+		width(),
+		userpic.inner.width());
+	if (_active) {
+		PaintAccountOutline(p, userpic.outer);
+	}
+
+	p.setPen(selected ? _st.itemFgOver : _st.itemFg);
+	_text.drawLeftElided(
+		p,
+		st::defaultWhoRead.nameLeft,
+		(_height - _st.itemStyle.font->height) / 2,
+		width() - st::defaultWhoRead.nameLeft - _st.itemPadding.right(),
+		width());
+}
+
+GlobalAction::GlobalAction(
+		not_null<Ui::Menu::Menu*> parent,
+		const style::Menu &st,
+		const QString &text,
+		bool active,
+		Fn<void()> callback)
+: ItemBase(parent, st)
+, _active(active)
+, _st(st)
+, _height(st::defaultWhoRead.photoSkip * 2 + st::defaultWhoRead.photoSize) {
+	setAcceptBoth(true);
+	fitToMenuWidth();
+
+	_text.setText(_st.itemStyle, text);
+	const auto goodWidth = st::defaultWhoRead.nameLeft
+		+ _text.maxWidth()
+		+ _st.itemPadding.right();
+	setMinWidth(std::clamp(goodWidth, _st.widthMin, _st.widthMax));
+
+	setActionTriggered(std::move(callback));
+
+	paintRequest(
+	) | rpl::on_next([=] {
+		paint(QPainter(this));
+	}, lifetime());
+
+	enableMouseSelecting();
+}
+
+int GlobalAction::contentHeight() const {
+	return _height;
+}
+
+void GlobalAction::paint(QPainter &&p) {
+	const auto selected = isSelected();
+	if (selected && _st.itemBgOver->c.alpha() < 255) {
+		p.fillRect(0, 0, width(), _height, _st.itemBg);
+	}
+	const auto bg = selected ? _st.itemBgOver : _st.itemBg;
+	p.fillRect(0, 0, width(), _height, bg);
+	if (isEnabled()) {
+		paintRipple(p, 0, 0);
+	}
+
+	const auto userpic = AccountUserpic(_height);
+	{
+		auto hq = PainterHighQualityEnabler(p);
+		const auto rect = QRectF(userpic.inner);
+		auto gradient = QLinearGradient(rect.topLeft(), rect.bottomLeft());
+		gradient.setStops({
+			{ 0., st::historyPeer5UserpicBg->c },
+			{ 1., st::historyPeer5UserpicBg2->c },
+		});
+		p.setPen(Qt::NoPen);
+		p.setBrush(gradient);
+		AxUserpic::PaintShape(p, rect);
+	}
+	{
+		auto hq = PainterHighQualityEnabler(p);
+		p.drawImage(
+			userpic.inner,
+			st::axGhostModeGlobalIcon.instance(st::historyPeerUserpicFg->c));
+	}
+	if (_active) {
+		PaintAccountOutline(p, userpic.outer);
+	}
+
+	p.setPen(selected ? _st.itemFgOver : _st.itemFg);
+	_text.drawLeftElided(
+		p,
+		st::defaultWhoRead.nameLeft,
+		(_height - _st.itemStyle.font->height) / 2,
+		width() - st::defaultWhoRead.nameLeft - _st.itemPadding.right(),
+		width());
+}
 
 QString GetAccountName(uint64 userId) {
 	for (const auto &account : Core::App().domain().orderedAccounts()) {
@@ -271,7 +289,7 @@ QString GetAccountName(uint64 userId) {
 			return account->session().user()->name();
 		}
 	}
-	return QString("Unknown");
+	return u"Unknown"_q;
 }
 
 QString PickerLabel(uint64 userId) {
@@ -280,13 +298,16 @@ QString PickerLabel(uint64 userId) {
 		: GetAccountName(userId);
 }
 
-void selectGhostProfile(GhostPickerState *state, uint64 userId) {
+void SelectGhostProfile(
+		not_null<Window::SessionController*> controller,
+		not_null<GhostPickerState*> state,
+		uint64 userId) {
 	if (state->selectedUserId.current() == userId) {
 		return;
 	}
 
-	auto wasGlobal = (state->selectedUserId.current() == 0);
-	auto nowGlobal = (userId == 0);
+	const auto wasGlobal = (state->selectedUserId.current() == 0);
+	const auto nowGlobal = (userId == 0);
 
 	AxSettings::getInstance().setUseGlobalGhostMode(nowGlobal);
 
@@ -297,7 +318,7 @@ void selectGhostProfile(GhostPickerState *state, uint64 userId) {
 	state->refreshCheckboxes();
 
 	if (wasGlobal != nowGlobal) {
-		Ui::Toast::Show(nowGlobal
+		controller->showToast(nowGlobal
 			? tr::ax_GhostModeSwitchedToGlobalSettings(tr::now)
 			: tr::ax_GhostModeSwitchedToIndividualSettings(tr::now));
 	}
@@ -316,9 +337,10 @@ void BuildGhostEssentials(SectionBuilder &builder) {
 				}
 			}
 
-			if (activeCount <= 1 && !AxSettings::getInstance().useGlobalGhostMode()) {
-				auto userId = controller->session().userId().bare;
-				auto &src = AxSettings::ghost(userId);
+			if (activeCount <= 1
+				&& !AxSettings::getInstance().useGlobalGhostMode()) {
+				const auto userId = controller->session().userId().bare;
+				const auto &src = AxSettings::ghost(userId);
 				auto &dst = AxSettings::ghost(0);
 				dst.setSendReadMessages(src.sendReadMessages());
 				dst.setSendReadStories(src.sendReadStories());
@@ -338,14 +360,16 @@ void BuildGhostEssentials(SectionBuilder &builder) {
 			}
 
 			const auto isGlobal = AxSettings::getInstance().useGlobalGhostMode();
-			auto initialUserId = isGlobal
+			const auto initialUserId = isGlobal
 				? uint64(0)
 				: controller->session().userId().bare;
 
 			const auto state = container->lifetime().make_state<GhostPickerState>();
 			state->selectedUserId = initialUserId;
 
-			const auto title = AddSubsectionTitle(container, tr::ax_GhostEssentialsHeader());
+			const auto title = AddSubsectionTitle(
+				container,
+				tr::ax_GhostEssentialsHeader());
 
 			const auto pickerButton = Ui::CreateChild<Ui::LinkButton>(
 				container.get(),
@@ -353,7 +377,8 @@ void BuildGhostEssentials(SectionBuilder &builder) {
 				st::ghostPickerButton);
 			state->pickerButton = pickerButton;
 
-			const auto arrow = Ui::CreateChild<Ui::AbstractButton>(container.get());
+			const auto arrow = Ui::CreateChild<Ui::AbstractButton>(
+				container.get());
 			{
 				const auto &icon = st::ghostPickerArrow;
 				arrow->resize(icon.size());
@@ -374,17 +399,20 @@ void BuildGhostEssentials(SectionBuilder &builder) {
 				container->widthValue(),
 				pickerButton->naturalWidthValue()
 			) | rpl::on_next([=](QRect r, int width, int natural) {
+				const auto space = st::normalFont->spacew / 2;
 				pickerButton->resizeToNaturalWidth(width / 2);
 				pickerButton->moveToRight(
-					st::defaultSubsectionTitlePadding.right() + arrow->width() + st::normalFont->spacew / 2,
+					st::defaultSubsectionTitlePadding.right()
+						+ arrow->width()
+						+ space,
 					r.y() + (r.height() - pickerButton->height()) / 2,
 					width);
 				arrow->moveToLeft(
-					pickerButton->x() + pickerButton->width() + st::normalFont->spacew / 2,
+					pickerButton->x() + pickerButton->width() + space,
 					r.y() + (r.height() - arrow->height()) / 2);
 			}, pickerButton->lifetime());
 
-			std::vector checkboxes{
+			auto checkboxes = std::vector{
 				NestedEntry{
 					tr::ax_DontReadMessages(tr::now),
 					[state] { return !AxSettings::ghost(state->selectedUserId.current()).sendReadMessages(); },
@@ -438,8 +466,7 @@ void BuildGhostEssentials(SectionBuilder &builder) {
 			const auto markReadButton = AddButtonWithIcon(
 				container,
 				tr::ax_MarkReadAfterAction(),
-				st::settingsButtonNoIcon
-			);
+				st::settingsButtonNoIcon);
 			if (wctx.highlights) {
 				wctx.highlights->push_back(std::make_pair(
 					u"ax/markReadAfterAction"_q,
@@ -471,8 +498,7 @@ void BuildGhostEssentials(SectionBuilder &builder) {
 			const auto scheduleButton = AddButtonWithIcon(
 				container,
 				tr::ax_UseScheduledMessages(),
-				st::settingsButtonNoIcon
-			);
+				st::settingsButtonNoIcon);
 			if (wctx.highlights) {
 				wctx.highlights->push_back(std::make_pair(
 					u"ax/useScheduledMessages"_q,
@@ -506,11 +532,11 @@ void BuildGhostEssentials(SectionBuilder &builder) {
 				tr::ax_SendWithoutSoundByDefaultInGhostMode(tr::now),
 				tr::ax_SendWithoutSoundByDefaultAlways(tr::now),
 			};
-			const auto silentOptionText = state->selectedUserId.value(
+			auto silentOptionText = state->selectedUserId.value(
 			) | rpl::map([=](uint64 id) {
 				return AxSettings::ghost(id).sendWithoutSoundValue(
 				) | rpl::map([=](SendWithoutSoundOption value) {
-					return silentOptions[static_cast<int>(value)];
+					return OptionAt(silentOptions, static_cast<int>(value));
 				});
 			}) | rpl::flatten_latest();
 			const auto silentButton = AddButtonWithLabel(
@@ -571,7 +597,7 @@ void BuildGhostEssentials(SectionBuilder &builder) {
 			AddSkip(container);
 			AddDividerText(container, tr::ax_SuggestGhostModeBeforeViewingStoryDescription());
 
-			auto showMenu = [=] {
+			const auto showMenu = [=] {
 				state->menu = base::make_unique_q<Ui::PopupMenu>(
 					pickerButton,
 					st::defaultPopupMenu);
@@ -582,21 +608,21 @@ void BuildGhostEssentials(SectionBuilder &builder) {
 						st::defaultPopupMenu.menu,
 						tr::ax_GhostModeGlobalSettings(tr::now),
 						state->selectedUserId.current() == 0,
-						[=] { selectGhostProfile(state, 0); }));
+						[=] { SelectGhostProfile(controller, state, 0); }));
 
 				for (const auto &account : Core::App().domain().orderedAccounts()) {
 					if (!account->sessionExists()) {
 						continue;
 					}
-					auto user = account->session().user();
-					auto id = account->session().userId().bare;
+					const auto user = account->session().user();
+					const auto id = account->session().userId().bare;
 					state->menu->addAction(
 						base::make_unique_q<AccountAction>(
 							state->menu->menu(),
 							st::defaultPopupMenu.menu,
 							user,
 							state->selectedUserId.current() == id,
-							[=] { selectGhostProfile(state, id); }));
+							[=] { SelectGhostProfile(controller, state, id); }));
 				}
 
 				state->menu->popup(
@@ -713,12 +739,12 @@ const auto kMeta = BuildHelper({
 } // namespace
 
 rpl::producer<QString> AxGhost::title() {
-	return rpl::single(QString("AxGram"));
+	return rpl::single(u"AxGram"_q);
 }
 
 AxGhost::AxGhost(
-	QWidget *parent,
-	not_null<Window::SessionController*> controller)
+		QWidget *parent,
+		not_null<Window::SessionController*> controller)
 : Section(parent, controller)
 , _controller(controller) {
 	setupContent();

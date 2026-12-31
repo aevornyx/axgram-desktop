@@ -34,10 +34,10 @@ enum Status {
 using StartResult = std::variant<Status, QByteArray>;
 StartResult Start();
 Status Restart(); // can be only CantOpen or Started
+[[nodiscard]] QString OpenError();
 void Finish();
 
 void SetAnnotation(const std::string &key, const QString &value);
-void SetAnnotationHex(const std::string &key, const QString &value);
 inline void ClearAnnotation(const std::string &key) {
 	SetAnnotation(key, QString());
 }
@@ -49,7 +49,7 @@ inline void ClearAnnotationRef(const std::string &key) {
 	SetAnnotationRef(key, nullptr);
 }
 
-void StartCatching();
+[[nodiscard]] QString StartCatching();
 void FinishCatching();
 
 } // namespace CrashReports

@@ -92,9 +92,7 @@ struct SwitchAccountResult {
 		not_null<Ui::RpWidget*> parent,
 		UserId userIdHint = UserId()) {
 	const auto session = &Core::App().domain().active().session();
-	const auto widget = Ui::CreateChild<SwitchableUserpicButton>(
-		parent,
-		st::restoreUserpicIcon.photoSize + st::lineWidth * 8);
+	const auto widget = Ui::CreateChild<SwitchableUserpicButton>(parent);
 	struct State {
 		base::unique_qptr<Ui::PopupMenu> menu;
 		UserData *currentUser = nullptr;
@@ -145,8 +143,7 @@ struct SwitchAccountResult {
 		state->menu = base::make_unique_q<Ui::PopupMenu>(widget, st);
 		for (const auto &anotherSession : filtered()) {
 			const auto user = anotherSession->user();
-			const auto action = new QAction(user->name(), state->menu);
-			QObject::connect(action, &QAction::triggered, [=] {
+			const auto selectUser = [=] {
 				state->currentUser = user;
 				const auto newUserpic = Ui::CreateChild<Ui::UserpicButton>(
 					parent,
@@ -156,11 +153,12 @@ struct SwitchAccountResult {
 				if (state->onUserChanged) {
 					state->onUserChanged();
 				}
-			});
+			};
 			auto owned = base::make_unique_q<Ui::Menu::Action>(
 				state->menu->menu(),
 				state->menu->menu()->st(),
-				action,
+				user->name(),
+				selectUser,
 				nullptr,
 				nullptr);
 			const auto menuUserpic = Ui::CreateChild<Ui::UserpicButton>(
@@ -211,8 +209,7 @@ void RequestButton(
 	std::shared_ptr<Ui::Show> show,
 	const MTPDurlAuthResultRequest &request,
 	not_null<const HistoryItem*> message,
-	int row,
-	int column);
+	Api::BotButtonLookup lookup);
 void RequestUrl(
 	std::shared_ptr<Ui::Show> show,
 	const MTPDurlAuthResultRequest &request,
@@ -273,15 +270,10 @@ void ActivateService(
 void ActivateButton(
 		std::shared_ptr<Ui::Show> show,
 		not_null<const HistoryItem*> message,
-		int row,
-		int column) {
+		Api::BotButtonLookup lookup) {
 	const auto itemId = message->fullId();
-	const auto button = HistoryMessageMarkupButton::Get(
-		&message->history()->owner(),
-		itemId,
-		row,
-		column);
-	if (button->requestId || !message->isRegular()) {
+	const auto button = lookup();
+	if (!button || button->requestId || !message->isRegular()) {
 		return;
 	}
 	const auto session = &message->history()->session();
@@ -298,11 +290,7 @@ void ActivateButton(
 		MTPstring(), // #TODO auth url
 		MTPstring() // in_app_origin
 	)).done([=](const MTPUrlAuthResult &result) {
-		const auto button = HistoryMessageMarkupButton::Get(
-			&session->data(),
-			itemId,
-			row,
-			column);
+		const auto button = lookup();
 		if (!button) {
 			return;
 		}
@@ -316,15 +304,11 @@ void ActivateButton(
 			HiddenUrlClickHandler::Open(url);
 		}, [&](const MTPDurlAuthResultRequest &data) {
 			if (const auto item = session->data().message(itemId)) {
-				RequestButton(show, data, item, row, column);
+				RequestButton(show, data, item, lookup);
 			}
 		});
 	}).fail([=] {
-		const auto button = HistoryMessageMarkupButton::Get(
-			&session->data(),
-			itemId,
-			row,
-			column);
+		const auto button = lookup();
 		if (!button) {
 			return;
 		}
@@ -375,14 +359,9 @@ void RequestButton(
 		std::shared_ptr<Ui::Show> show,
 		const MTPDurlAuthResultRequest &request,
 		not_null<const HistoryItem*> message,
-		int row,
-		int column) {
+		Api::BotButtonLookup lookup) {
 	const auto itemId = message->fullId();
-	const auto button = HistoryMessageMarkupButton::Get(
-		&message->history()->owner(),
-		itemId,
-		row,
-		column);
+	const auto button = lookup();
 	if (!button || button->requestId || !message->isRegular()) {
 		return;
 	}
@@ -426,7 +405,8 @@ void RequestButton(
 				MTPstring(),
 				result.matchCode.isEmpty()
 					? MTPstring()
-					: MTP_string(result.matchCode)
+					: MTP_string(result.matchCode),
+				MTPInputTonConnectOauthSession()
 			)).done([=](const MTPUrlAuthResult &result) {
 				const auto accepted = result.match(
 				[](const MTPDurlAuthResultAccepted &data) {
@@ -555,9 +535,10 @@ void RequestUrl(
 				MTP_string(url),
 				result.matchCode.isEmpty()
 					? MTPstring()
-					: MTP_string(result.matchCode)
+					: MTP_string(result.matchCode),
+				MTPInputTonConnectOauthSession()
 			));
-			if (service) acceptRequest.handleAllErrors();
+			if (service) (void)acceptRequest.handleAllErrors();
 			acceptRequest.done([=](const MTPUrlAuthResult &result) {
 				if (service && !service->active()) return;
 				const auto accepted = result.match(

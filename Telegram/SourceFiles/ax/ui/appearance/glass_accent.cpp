@@ -103,6 +103,18 @@ void TintPalette(style::palette &palette, QColor selected, bool dark) {
 		const auto index = style::internal::GetPaletteIndex(row.name);
 		if (index < 0) continue;
 		const auto original = palette.colorAtIndex(index)->c;
+		// Glass selection uses fixed colors for contrast.
+		const auto name = QLatin1String(row.name);
+		if (name == QLatin1String("msgInBgSelected")
+			|| name == QLatin1String("msgOutBgSelected")
+			|| name == QLatin1String("historyLinkInFgSelected")
+			|| name == QLatin1String("historyLinkOutFgSelected")
+			|| name == QLatin1String("msgInMonoFgSelected")
+			|| name == QLatin1String("msgOutMonoFgSelected")
+			|| name == QLatin1String("msgInDateFgSelected")
+			|| name == QLatin1String("msgOutDateFgSelected")) {
+			continue;
+		}
 		if (AccentRole(row.name, original)) {
 			palette.setColor(row.name, Recolor(original, selected, dark));
 		}

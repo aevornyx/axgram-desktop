@@ -121,8 +121,22 @@ struct ComplexBubble {
 	const std::vector<BubbleSelectionInterval> &selection;
 };
 
+struct TornEdgeCache;
+
+struct BubbleWithGaps {
+	SimpleBubble simple;
+	const std::vector<BubbleSelectionInterval> &gaps;
+	not_null<TornEdgeCache*> torn;
+};
+
+[[nodiscard]] BubbleRounding BubbleRoundingForPiece(
+	BubbleRounding rounding,
+	bool fromTop,
+	bool tillBottom);
+
 void PaintBubble(QPainter &p, const SimpleBubble &args);
 void PaintBubble(QPainter &p, const ComplexBubble &args);
+void PaintBubble(QPainter &p, const BubbleWithGaps &args);
 
 void PaintPatternBubblePart(
 	QPainter &p,

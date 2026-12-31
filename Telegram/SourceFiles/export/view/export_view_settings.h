@@ -23,7 +23,16 @@ class Session;
 } // namespace Main
 
 namespace Export {
+struct PasswordCheckState;
+
 namespace View {
+
+void SetExportTarget(
+	Settings &settings,
+	const PasswordCheckState &state,
+	PeerId self);
+
+[[nodiscard]] QDateTime WithExportTime(QDateTime date, TimeId seconds);
 
 constexpr auto kSizeValueCount = 100;
 int64 SizeLimitByIndex(int index);
@@ -88,12 +97,11 @@ private:
 		not_null<Ui::Checkbox*> above);
 	void addLocationLabel(
 		not_null<Ui::VerticalLayout*> container);
-	void addFormatAndLocationLabel(
+	void addFormatAndLocation(
 		not_null<Ui::VerticalLayout*> container);
 	void addLimitsLabel(
 		not_null<Ui::VerticalLayout*> container);
 	void chooseFolder();
-	void chooseFormat();
 	void refreshButtons(
 		not_null<Ui::RpWidget*> container,
 		bool canStart);

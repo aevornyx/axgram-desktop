@@ -14,9 +14,9 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "data/data_birthday.h"
 #include "data/data_peer_id.h"
 
+#include <QtCore/QByteArray>
 #include <QtCore/QSize>
 #include <QtCore/QString>
-#include <QtCore/QByteArray>
 
 #include <map>
 #include <vector>
@@ -26,6 +26,8 @@ struct Settings;
 namespace Data {
 
 using Utf8String = QByteArray;
+
+inline constexpr auto kNanosInGram = int64(1'000'000'000);
 
 uint8 PeerColorIndex(BareId bareId);
 BareId PeerToBareId(PeerId peerId);
@@ -70,6 +72,7 @@ struct TextPart {
 		Strike,
 		Blockquote,
 		BankCard,
+		TonAddress,
 		Spoiler,
 		CustomEmoji,
 	};
@@ -80,6 +83,73 @@ struct TextPart {
 	[[nodiscard]] static Utf8String UnavailableEmoji() {
 		return "(unavailable)";
 	}
+};
+
+enum class InlineButtonPeerType : uint8 {
+	SameBotPM,
+	PM,
+	Chat,
+	Megagroup,
+	Broadcast,
+	BotPM,
+};
+
+struct InlineButtonAction {
+	enum class Type : uint8 {
+		Url,
+		Auth,
+		WebView,
+		Callback,
+		CallbackWithPassword,
+		Game,
+		Buy,
+		SwitchInline,
+		SwitchInlineSame,
+		UserProfile,
+		CopyText,
+		Disabled,
+	};
+
+	[[nodiscard]] static Utf8String TypeToString(
+		const InlineButtonAction &action);
+
+	Utf8String url;
+	std::optional<Utf8String> forwardText;
+	QByteArray callbackData;
+	Utf8String query;
+	std::optional<std::vector<InlineButtonPeerType>> peerTypes;
+	Utf8String copyText;
+	uint64 userId = 0;
+	int32 buttonId = 0;
+	Type type = Type::Url;
+	bool requiresPassword : 1 = false;
+	bool samePeer : 1 = false;
+};
+
+enum class RichButtonStyle : uint8 {
+	Default,
+	Primary,
+	Success,
+	Danger,
+	Link,
+};
+
+enum class RichButtonAlignment : uint8 {
+	Stretch,
+	Left,
+	Center,
+	Right,
+};
+
+[[nodiscard]] Utf8String InlineButtonPeerTypeToString(
+	InlineButtonPeerType type);
+[[nodiscard]] Utf8String RichButtonStyleToString(RichButtonStyle style);
+[[nodiscard]] Utf8String RichButtonAlignmentToString(
+	RichButtonAlignment alignment);
+
+struct RichButtonPayload {
+	InlineButtonAction action;
+	std::optional<RichButtonStyle> style;
 };
 
 struct RichText {
@@ -110,10 +180,12 @@ struct RichText {
 		AutoEmail,
 		AutoPhone,
 		BankCard,
+		TonAddress,
 		MentionName,
 		FormattedDate,
 		InlineImage,
 		Diff,
+		Button,
 	};
 
 	Utf8String text;
@@ -121,6 +193,7 @@ struct RichText {
 	Utf8String customEmojiData;
 	std::vector<RichText> children;
 	std::vector<RichText> oldChildren;
+	std::unique_ptr<RichButtonPayload> button;
 	uint64 id = 0;
 	TimeId date = 0;
 	int width = 0;
@@ -273,12 +346,14 @@ struct RichBlock {
 		Slideshow,
 		Channel,
 		Audio,
+		File,
 		Math,
 		Table,
 		Details,
 		RelatedArticles,
 		Map,
 		InputMap,
+		ButtonRow,
 		Unknown,
 	};
 
@@ -299,6 +374,7 @@ struct RichBlock {
 	std::vector<RichListItem> listItems;
 	std::vector<RichTableRow> tableRows;
 	std::vector<RichRelatedArticle> relatedArticles;
+	std::vector<RichText> buttons;
 	std::optional<uint64> optionalWebpageId;
 	std::optional<uint64> posterPhotoId;
 	std::optional<int> width;
@@ -315,6 +391,7 @@ struct RichBlock {
 	Kind kind = Kind::Unknown;
 	RichListKind listKind = RichListKind::Bullet;
 	RichQuoteContent quoteContent = RichQuoteContent::Text;
+	RichButtonAlignment buttonAlignment = RichButtonAlignment::Stretch;
 	bool unsupported : 1 = false;
 	bool fullWidth : 1 = false;
 	bool allowScrolling : 1 = false;
@@ -324,6 +401,7 @@ struct RichBlock {
 	bool open : 1 = false;
 	bool bordered : 1 = false;
 	bool striped : 1 = false;
+	bool compact : 1 = false;
 	bool pullquote : 1 = false;
 };
 
@@ -356,7 +434,6 @@ struct File {
 		Unavailable,
 		FileType,
 		FileSize,
-		DateLimits,
 	};
 	FileLocation location;
 	int64 size = 0;
@@ -373,6 +450,9 @@ struct Image {
 	int height = 0;
 	File file;
 };
+
+// td_export does not link lib_ui, so the image format guard lives here.
+[[nodiscard]] bool IsSupportedFormat(const QByteArray &format);
 
 std::pair<QString, QSize> WriteImageThumb(
 	const QString &basePath,
@@ -870,6 +950,10 @@ struct ActionSetChatTheme {
 struct ActionChatJoinedByRequest {
 };
 
+struct ActionChatJoinedViaCommunity {
+	ChannelId communityId = 0;
+};
+
 struct ActionWebViewDataSent {
 	Utf8String text;
 };
@@ -885,7 +969,7 @@ struct ActionTopicCreate {
 
 struct ActionTopicEdit {
 	Utf8String title;
-	std::optional<uint64> iconEmojiId = 0;
+	std::optional<uint64> iconEmojiId;
 };
 
 struct ActionSuggestProfilePhoto {
@@ -947,7 +1031,9 @@ struct ActionPrizeStars {
 struct ActionStarGift {
 	uint64 giftId = 0;
 	int64 stars = 0;
+	Utf8String title;
 	std::vector<TextPart> text;
+	int32 num = 0;
 	bool anonymous = false;
 	bool limited = false;
 
@@ -957,6 +1043,7 @@ struct ActionStarGift {
 	bool offerAccepted = false;
 	bool offerDeclined = false;
 	bool offerExpired = false;
+	bool offerOutcome = false;
 };
 
 struct ActionPaidMessagesRefunded {
@@ -1027,6 +1114,31 @@ struct ActionManagedBotCreated {
 	UserId botId = 0;
 };
 
+struct ActionGramTransfer {
+	int64 amount = 0;
+	Utf8String peerAddress;
+	Utf8String transactionId;
+	Utf8String comment;
+	Utf8String onrampProviderName;
+	bool commentEncrypted = false;
+};
+
+struct ActionWalletTonConnectRequest {
+	uint64 sessionId = 0;
+	TimeId expires = 0;
+	Utf8String topic;
+	Utf8String traceId;
+	bool accepted = false;
+	bool declined = false;
+};
+
+struct ActionNoPaidMessagesTokenUsed {
+};
+
+struct ActionBotInvite {
+	UserId inviterId = 0;
+};
+
 struct ServiceAction {
 	std::variant<
 		v::null_t,
@@ -1058,6 +1170,7 @@ struct ServiceAction {
 		ActionGroupCallScheduled,
 		ActionSetChatTheme,
 		ActionChatJoinedByRequest,
+		ActionChatJoinedViaCommunity,
 		ActionWebViewDataSent,
 		ActionGiftPremium,
 		ActionTopicCreate,
@@ -1087,7 +1200,11 @@ struct ServiceAction {
 		ActionNoForwardsRequest,
 		ActionNewCreatorPending,
 		ActionChangeCreator,
-		ActionManagedBotCreated> content;
+		ActionManagedBotCreated,
+		ActionGramTransfer,
+		ActionWalletTonConnectRequest,
+		ActionNoPaidMessagesTokenUsed,
+		ActionBotInvite> content;
 };
 
 ServiceAction ParseServiceAction(
@@ -1163,6 +1280,7 @@ struct HistoryMessageMarkupButton {
 		WebView,
 		SimpleWebView,
 		CopyText,
+		Disabled,
 	};
 
 	static QByteArray TypeToString(const HistoryMessageMarkupButton &);
@@ -1332,12 +1450,6 @@ MessagesSlice ParseMessagesSlice(
 	const QString &mediaFolder);
 MessagesSlice AdjustMigrateMessageIds(MessagesSlice slice);
 
-bool SingleMessageBefore(
-	const MTPmessages_Messages &data,
-	TimeId date);
-bool SingleMessageAfter(
-	const MTPmessages_Messages &data,
-	TimeId date);
 bool SkipMessageByDate(const Message &message, const Settings &settings);
 
 Utf8String FormatPhoneNumber(const Utf8String &phoneNumber);
@@ -1348,6 +1460,8 @@ Utf8String FormatDateTime(
 	QChar timeSeparator = QChar(':'),
 	QChar separator = QChar(' '));
 Utf8String FormatMoneyAmount(int64 amount, const Utf8String &currency);
+Utf8String FormatDecimalAmount(bool negative, uint64 whole, uint64 nano);
+Utf8String FormatGramsAmount(int64 nanos);
 Utf8String FormatFileSize(int64 size);
 Utf8String FormatDuration(int64 seconds);
 

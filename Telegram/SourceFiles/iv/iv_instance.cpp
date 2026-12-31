@@ -7,15 +7,16 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "iv/iv_instance.h"
 
+#include "api/api_news_feed.h"
+#include "api/api_updates.h"
 #include "apiwrap.h"
 #include "base/platform/base_platform_info.h"
-#include "base/unixtime.h"
 #include "boxes/share_box.h"
 #include "core/application.h"
+#include "core/click_handler_types.h"
 #include "core/core_settings.h"
 #include "core/file_utilities.h"
 #include "core/shortcuts.h"
-#include "core/click_handler_types.h"
 #include "data/data_changes.h"
 #include "data/data_channel.h"
 #include "data/data_session.h"
@@ -30,8 +31,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "iv/iv_rich_message_html_export.h"
 #include "iv/iv_rich_page.h"
 #include "lang/lang_keys.h"
-#include "main/main_session.h"
 #include "main/session/session_show.h"
+#include "main/main_session.h"
 #include "media/view/media_view_open_common.h"
 #include "storage/storage_account.h"
 #include "ui/toast/toast.h"
@@ -175,14 +176,15 @@ struct LocalMarkdownTarget {
 		return false;
 	}
 	auto article = Markdown::MarkdownArticle(st::defaultMarkdown);
+	article.setTextRepaintCallbacks([] {}, [](QRect) {});
 	article.setContent(content);
 	const auto width = article.maxWidth();
-	static_cast<void>(article.resizeGetHeight(width));
+	article.resizeGetHeight(width);
 	auto top = article.anchorTop(anchorId);
 	if (top < 0) {
 		const auto expansion = article.expandDetailsToAnchor(anchorId);
 		if (expansion.changed) {
-			static_cast<void>(article.resizeGetHeight(width));
+			article.resizeGetHeight(width);
 		}
 		top = article.anchorTop(anchorId);
 	}
@@ -218,7 +220,10 @@ void JoinRichMessageChannel(
 	if (const auto channelId = ChannelId(parsed.channelId)) {
 		const auto channel = session->data().channel(channelId);
 		if (channel->isLoaded()) {
-			session->api().joinChannel(channel);
+			using Mode = ApiWrap::JoinChannelMode;
+			session->api().joinChannel(
+				channel,
+				channel->isBroadcast() ? Mode::News : Mode::Chats);
 		} else if (const auto username = ResolveNativeIvChannelUsername(
 				channel->username(),
 				parsed.username); !username.isEmpty()) {
@@ -332,6 +337,7 @@ public:
 
 	void showJoinedTooltip();
 	void minimize();
+	void clearBeforeDestroy();
 
 	[[nodiscard]] rpl::producer<Controller::Event> events() const {
 		return _events.events();
@@ -571,46 +577,7 @@ bool Shown::activateMarkdownMedia(
 		const Markdown::MediaActivation &activation,
 		Qt::MouseButton button,
 		const QVariant &clickHandlerContext) const {
-	if (button != Qt::LeftButton && button != Qt::MiddleButton) {
-		return false;
-	}
-	switch (activation.kind) {
-	case Markdown::MediaActivationKind::None:
-		return false;
-	case Markdown::MediaActivationKind::ExternalUrl:
-		if (activation.url.isEmpty()) {
-			return false;
-		}
-		HiddenUrlClickHandler::Open(activation.url, clickHandlerContext);
-		return true;
-	case Markdown::MediaActivationKind::Embed:
-		return false;
-	case Markdown::MediaActivationKind::Photo:
-		if (!activation.photo) {
-			return false;
-		}
-		activation.photo->open(button);
-		return true;
-	case Markdown::MediaActivationKind::Document:
-		if (!activation.document) {
-			return false;
-		}
-		activation.document->open(button);
-		return true;
-	case Markdown::MediaActivationKind::OpenChannel:
-		if (!activation.channel) {
-			return false;
-		}
-		activation.channel->open(button);
-		return true;
-	case Markdown::MediaActivationKind::JoinChannel:
-		if (!activation.channel) {
-			return false;
-		}
-		activation.channel->join(button);
-		return true;
-	}
-	return false;
+	return ActivateRichMessageMedia(activation, button, clickHandlerContext);
 }
 
 bool Shown::showing(
@@ -670,6 +637,13 @@ void Shown::minimize() {
 	}
 }
 
+void Shown::clearBeforeDestroy() {
+	if (_markdownController) {
+		_markdownController->clearBeforeDestroy();
+	}
+	_markdownMediaRuntime = nullptr;
+}
+
 TonSite::TonSite(not_null<Delegate*> delegate, QString uri)
 : _delegate(delegate)
 , _uri(uri) {
@@ -715,8 +689,14 @@ Instance::~Instance() = default;
 void Instance::show(
 		not_null<Window::SessionController*> controller,
 		not_null<Data*> data,
-		QString hash) {
-	showOpenedPage(&controller->session(), data, std::move(hash), true);
+		QString hash,
+		ShownCallback shown) {
+	showOpenedPage(
+		&controller->session(),
+		data,
+		std::move(hash),
+		true,
+		std::move(shown));
 }
 
 void Instance::show(
@@ -737,7 +717,11 @@ void Instance::showOpenedPage(
 		not_null<Main::Session*> session,
 		not_null<Data*> data,
 		QString hash,
-		bool requestFullOnOpen) {
+		bool requestFullOnOpen,
+		ShownCallback shown) {
+	if (session->updates().simRestricted()) {
+		return;
+	}
 	if (Platform::IsMac()) {
 		// Otherwise IV is not visible under the media viewer.
 		Core::App().hideMediaView();
@@ -754,9 +738,10 @@ void Instance::showOpenedPage(
 		}
 	});
 	if (_shown && _shownSession == session) {
-		_shown->moveTo(data, hash);
+		moveShown(session, data, hash, std::move(shown));
 		return;
 	}
+	_shownSource = shown.source;
 	_shown = std::make_unique<Shown>(
 		_delegate,
 		session,
@@ -770,6 +755,7 @@ void Instance::showOpenedPage(
 		});
 	_shownSession = session;
 	_shown->events() | rpl::on_next([=](Controller::Event event) {
+		Core::App().guardEnter();
 		using Type = Controller::Event::Type;
 		const auto lower = event.url.toLower();
 		const auto urlChecked = lower.startsWith("http://")
@@ -791,7 +777,7 @@ void Instance::showOpenedPage(
 		case Type::OpenLinkExternal:
 			if (urlChecked) {
 				File::OpenUrl(event.url);
-				closeAll();
+				closeLegacyWindows();
 			} else if (tonsite) {
 				showTonSite(event.url);
 			}
@@ -868,10 +854,11 @@ void Instance::showOpenedPage(
 				}
 			}
 			requested.lastRequestedAt = crl::now();
-			session->api().request(MTPmessages_GetWebPage(
+			const auto requestId = session->api().request(MTPmessages_GetWebPage(
 				MTP_string(url),
 				MTP_int(requested.hash)
-			)).done([=](const MTPmessages_WebPage &result) {
+			)).done([=](const MTPmessages_WebPage &result, mtpRequestId id) {
+				finishInPageRequest(session, id);
 				const auto processed = processReceivedPage(
 					session,
 					requestKey,
@@ -895,9 +882,11 @@ void Instance::showOpenedPage(
 				} else {
 					UrlClickHandler::Open(event.url);
 				}
-			}).fail([=] {
+			}).fail([=](const MTP::Error &error, mtpRequestId id) {
+				finishInPageRequest(session, id);
 				UrlClickHandler::Open(event.url);
 			}).send();
+			_inPageRequested[session].emplace(requestId);
 		} break;
 		case Type::Report:
 			if (const auto controller = _shownSession->tryResolveWindow()) {
@@ -920,7 +909,10 @@ void Instance::showOpenedPage(
 			if (channel->amIn()) {
 				const auto i = _joining.find(session);
 				const auto value = not_null{ channel };
-				if (i != end(_joining) && i->second.remove(value)) {
+				if (i != end(_joining)
+					&& i->second.remove(value)
+					&& _shown
+					&& !Api::UsesNewsSubscription(channel)) {
 					_shown->showJoinedTooltip();
 				}
 			}
@@ -928,6 +920,24 @@ void Instance::showOpenedPage(
 	}, _shown->lifetime());
 
 	trackSession(session);
+	if (shown.callback) {
+		shown.callback(_shown->lifetime());
+	}
+}
+
+void Instance::moveShown(
+		not_null<Main::Session*> session,
+		not_null<Data*> data,
+		QString hash,
+		ShownCallback shown) {
+	// A click from the same post on the page already shown is not a new open.
+	const auto source = std::exchange(_shownSource, shown.source);
+	const auto same = (source == shown.source)
+		&& _shown->showing(session, data);
+	_shown->moveTo(data, hash);
+	if (shown.callback && !same) {
+		shown.callback(_shown->lifetime());
+	}
 }
 
 void Instance::primeFullRequest(
@@ -946,6 +956,12 @@ void Instance::trackSession(not_null<Main::Session*> session) {
 	) | rpl::on_next([=] {
 		closeSessionDataViews(session);
 	}, session->lifetime());
+	session->updates().simRestrictionChanges(
+	) | rpl::filter(
+		rpl::mappers::_1
+	) | rpl::on_next([=] {
+		closeMarkdownsForSession(session);
+	}, session->lifetime());
 	session->data().itemRemoved(
 	) | rpl::on_next([=](not_null<const HistoryItem*> item) {
 		closeMarkdownsForItem(session, item->fullId());
@@ -956,28 +972,44 @@ void Instance::trackSession(not_null<Main::Session*> session) {
 			closeMarkdownsForItem(session, item->fullId());
 		}
 	}, session->lifetime());
+	session->data().itemViewRefreshRequest(
+	) | rpl::on_next([=](not_null<const HistoryItem*> item) {
+		refreshRichMessageButtons(session, item->fullId());
+	}, session->lifetime());
+	session->windowAdded(
+	) | rpl::on_next([=] {
+		crl::on_main(session, [=] {
+			refreshPendingRichMessageButtons(session);
+		});
+	}, session->lifetime());
 	session->lifetime().add([=] {
 		closeSessionDataViews(session);
 		_tracking.remove(session);
 		_joining.remove(session);
 		_fullRequested.remove(session);
-		if (const auto i = _richMessageRequested.find(session)
-			; i != end(_richMessageRequested)) {
-			for (const auto &[itemId, requested] : i->second) {
-				if (requested.requestId) {
-					session->api().request(requested.requestId).cancel();
-				}
-			}
-			_richMessageRequested.erase(i);
-		}
+		cancelRichMessageRequests(session);
+		cancelInPageRequests(session);
 		_ivCache.remove(session);
 		if (_ivRequestSession == session) {
-			session->api().request(_ivRequestId).cancel();
-			_ivRequestSession = nullptr;
-			_ivRequestUri = QString();
-			_ivRequestId = 0;
+			cancelIvRequest();
 		}
 	});
+}
+
+QString Instance::activeMarkdownKey() const {
+	for (const auto &[key, controller] : _markdowns) {
+		if (controller->active()) {
+			return key;
+		}
+	}
+	return QString();
+}
+
+void Instance::takeMarkdown(const QString &key) {
+	_markdownBindings.remove(key);
+	if (auto taken = _markdowns.take(key)) {
+		destroyLater(std::move(*taken));
+	}
 }
 
 void Instance::bindMarkdown(
@@ -1004,10 +1036,7 @@ void Instance::closeMarkdownsForItem(
 		}
 	}
 	for (const auto &key : keys) {
-		_markdownBindings.remove(key);
-		if (auto taken = _markdowns.take(key)) {
-			destroyLater(std::move(*taken));
-		}
+		takeMarkdown(key);
 	}
 }
 
@@ -1019,10 +1048,13 @@ void Instance::closeMarkdownsForSession(not_null<Main::Session*> session) {
 		}
 	}
 	for (const auto &key : keys) {
-		_markdownBindings.remove(key);
-		if (auto taken = _markdowns.take(key)) {
-			destroyLater(std::move(*taken));
-		}
+		takeMarkdown(key);
+	}
+	if (_shownSession == session) {
+		_shownSession = nullptr;
+	}
+	if (_shown && _shown->showingFrom(session)) {
+		destroyLater(base::take(_shown));
 	}
 }
 
@@ -1035,30 +1067,73 @@ void Instance::closeSessionDataViews(not_null<Main::Session*> session) {
 			++i;
 		}
 	}
-	if (_shownSession == session) {
-		_shownSession = nullptr;
+}
+
+void Instance::cancelRichMessageRequests(not_null<Main::Session*> session) {
+	const auto i = _richMessageRequested.find(session);
+	if (i == end(_richMessageRequested)) {
+		return;
 	}
-	if (_shown && _shown->showingFrom(session)) {
-		destroyLater(base::take(_shown));
+	for (const auto &[itemId, requested] : i->second) {
+		if (requested.requestId) {
+			session->api().request(requested.requestId).cancel();
+		}
 	}
+	_richMessageRequested.erase(i);
+}
+
+void Instance::finishInPageRequest(
+		not_null<Main::Session*> session,
+		mtpRequestId requestId) {
+	const auto i = _inPageRequested.find(session);
+	if (i == end(_inPageRequested)) {
+		return;
+	}
+	i->second.remove(requestId);
+	if (i->second.empty()) {
+		_inPageRequested.erase(i);
+	}
+}
+
+void Instance::cancelInPageRequests(not_null<Main::Session*> session) {
+	const auto i = _inPageRequested.find(session);
+	if (i == end(_inPageRequested)) {
+		return;
+	}
+	for (const auto requestId : i->second) {
+		session->api().request(requestId).cancel();
+	}
+	_inPageRequested.erase(i);
+}
+
+void Instance::cancelIvRequest() {
+	const auto session = base::take(_ivRequestSession);
+	if (!session) {
+		return;
+	}
+	session->api().request(base::take(_ivRequestId)).cancel();
+	_ivRequestUri = QString();
 }
 
 void Instance::openWithIvPreferred(
 		not_null<Window::SessionController*> controller,
 		QString uri,
-		QVariant context) {
+		QVariant context,
+		ShownCallback shown) {
 	auto my = context.value<ClickHandlerContext>();
 	my.sessionWindow = controller;
 	openWithIvPreferred(
 		&controller->session(),
 		uri,
-		QVariant::fromValue(my));
+		QVariant::fromValue(my),
+		std::move(shown));
 }
 
 void Instance::openWithIvPreferred(
 		not_null<Main::Session*> session,
 		QString uri,
-		QVariant context) {
+		QVariant context,
+		ShownCallback shown) {
 	const auto openExternal = [=] {
 		auto my = context.value<ClickHandlerContext>();
 		my.ignoreIv = true;
@@ -1076,15 +1151,20 @@ void Instance::openWithIvPreferred(
 	trackSession(session);
 	const auto hash = (parts.size() > 1) ? parts[1] : u""_q;
 	const auto url = parts[0];
-	auto &cache = _ivCache[session];
+	const auto &cache = _ivCache[session];
 	if (const auto i = cache.find(url); i != end(cache)) {
 		const auto page = i->second;
 		if (page && page->iv) {
 			auto my = context.value<ClickHandlerContext>();
 			if (const auto window = my.sessionWindow.get()) {
-				show(window, page->iv.get(), hash);
+				show(window, page->iv.get(), hash, std::move(shown));
 			} else {
-				show(session, page->iv.get(), hash);
+				showOpenedPage(
+					session,
+					page->iv.get(),
+					hash,
+					true,
+					std::move(shown));
 			}
 		} else {
 			openExternal();
@@ -1092,18 +1172,20 @@ void Instance::openWithIvPreferred(
 		return;
 	} else if (_ivRequestSession == session.get() && _ivRequestUri == uri) {
 		return;
-	} else if (_ivRequestId) {
-		_ivRequestSession->api().request(_ivRequestId).cancel();
 	}
+	cancelIvRequest();
 	const auto finish = [=](WebPageData *page) {
 		Expects(_ivRequestSession == session);
 
-		_ivRequestId = 0;
-		_ivRequestUri = QString();
-		_ivRequestSession = nullptr;
+		cancelIvRequest();
 		_ivCache[session][url] = page;
 		if (page && page->iv) {
-			this->showOpenedPage(session, page->iv.get(), hash, false);
+			this->showOpenedPage(
+				session,
+				page->iv.get(),
+				hash,
+				false,
+				shown);
 		} else {
 			openExternal();
 		}
@@ -1138,6 +1220,7 @@ void Instance::showTonSite(
 	}
 	_tonSite = std::make_unique<TonSite>(_delegate, uri);
 	_tonSite->events() | rpl::on_next([=](Controller::Event event) {
+		Core::App().guardEnter();
 		using Type = Controller::Event::Type;
 		const auto lower = event.url.toLower();
 		const auto urlChecked = lower.startsWith("http://")
@@ -1153,7 +1236,7 @@ void Instance::showTonSite(
 		case Type::OpenLinkExternal:
 			if (urlChecked) {
 				File::OpenUrl(event.url);
-				closeAll();
+				closeLegacyWindows();
 			} else if (tonsite) {
 				showTonSite(event.url);
 			}
@@ -1297,7 +1380,9 @@ void Instance::exportRichMessageHtml(
 		const QString &basePath) {
 	const auto session = &controller->session();
 	const auto item = session->data().message(itemId);
-	if (basePath.isEmpty() || !item) {
+	if (basePath.isEmpty()
+		|| !item
+		|| !item->computeUnavailableReason().isEmpty()) {
 		return;
 	}
 	eraseSettledHtmlExports();
@@ -1315,7 +1400,9 @@ void Instance::exportRichMessageHtml(
 			const auto full = item->fullRichPage();
 			page = full ? full : item->richPage();
 		}
-		if (!item || !page) {
+		if (!item
+			|| !page
+			|| !item->computeUnavailableReason().isEmpty()) {
 			if (const auto strong = weak.get()) {
 				strong->showToast(tr::lng_export_html_failed(tr::now));
 			}
@@ -1373,13 +1460,21 @@ void Instance::showRichMessage(
 		not_null<Window::SessionController*> controller,
 		not_null<HistoryItem*> item,
 		std::shared_ptr<const RichPage> richPage,
-		QString initialFragment) {
-	if (Platform::IsMac()) {
-		Core::App().hideMediaView();
-	}
+		QString initialFragment,
+		bool refresh) {
 	const auto session = &controller->session();
+	if (session->updates().simRestricted()) {
+		return;
+	}
 	const auto itemId = item->fullId();
 	const auto key = RichMessageKey(itemId);
+	if (refresh) {
+		if (!_markdowns.contains(key)) {
+			return;
+		}
+	} else if (Platform::IsMac()) {
+		Core::App().hideMediaView();
+	}
 	const auto title = item->history()->peer->name();
 	auto clickHandlerContext = ClickHandlerContext();
 	clickHandlerContext.sessionWindow = controller;
@@ -1400,9 +1495,12 @@ void Instance::showRichMessage(
 		.mediaRuntime = std::move(mediaRuntime),
 		.tableRenderLimits = Markdown::PrepareTableRenderLimitsForRichMessage(
 			richLimits),
+		.disableButtons = item->hideLinks(),
 	});
 	if (!prepared.supported()) {
-		Ui::Toast::Show(tr::lng_iv_not_supported(tr::now));
+		if (!refresh) {
+			Ui::Toast::Show(tr::lng_iv_not_supported(tr::now));
+		}
 		return;
 	}
 	if (!initialFragment.isEmpty()
@@ -1447,10 +1545,7 @@ void Instance::showRichMessage(
 			using Type = Markdown::Event::Type;
 			switch (event.type) {
 			case Type::Close:
-				_markdownBindings.remove(key);
-				if (auto taken = _markdowns.take(key)) {
-					destroyLater(std::move(*taken));
-				}
+				takeMarkdown(key);
 				break;
 			case Type::Quit:
 				Shortcuts::Launch(Shortcuts::Command::Quit);
@@ -1466,6 +1561,11 @@ void Instance::showRichMessage(
 			}
 		}, controller->lifetime());
 		i = _markdowns.emplace(key, std::move(controller)).first;
+	} else if (refresh) {
+		i->second->update(
+			std::move(prepared.content),
+			title,
+			std::move(options));
 	} else {
 		i->second->show(
 			std::move(prepared.content),
@@ -1473,7 +1573,62 @@ void Instance::showRichMessage(
 			std::move(options));
 	}
 	bindMarkdown(key, session, itemId);
-	i->second->activate();
+	if (prepared.buttonsDisabled) {
+		item->setHasHiddenLinks(true);
+		auto &binding = _markdownBindings[key];
+		binding.window = controller;
+		binding.disabledButtonsPage = std::move(richPage);
+	}
+	if (!refresh) {
+		i->second->activate();
+	}
+}
+
+void Instance::refreshRichMessageButtons(
+		not_null<Main::Session*> session,
+		FullMsgId itemId) {
+	if (_markdownBindings.empty()) {
+		return;
+	}
+	const auto i = _markdownBindings.find(RichMessageKey(itemId));
+	if (i == end(_markdownBindings)
+		|| i->second.session != session.get()
+		|| !i->second.disabledButtonsPage) {
+		return;
+	}
+	const auto item = session->data().message(itemId);
+	auto window = i->second.window.get();
+	if (!window) {
+		for (const auto &live : session->windows()) {
+			if (!window || live->isPrimary()) {
+				window = live;
+			}
+		}
+	}
+	if (!item || !window || item->hideLinks()) {
+		return;
+	}
+	const auto page = i->second.disabledButtonsPage;
+	showRichMessage(
+		not_null{ window },
+		not_null{ item },
+		page,
+		QString(),
+		true);
+}
+
+void Instance::refreshPendingRichMessageButtons(
+		not_null<Main::Session*> session) {
+	auto pending = std::vector<FullMsgId>();
+	for (const auto &[key, binding] : _markdownBindings) {
+		if (binding.session == session.get()
+			&& binding.disabledButtonsPage) {
+			pending.push_back(binding.itemId);
+		}
+	}
+	for (const auto &itemId : pending) {
+		refreshRichMessageButtons(session, itemId);
+	}
 }
 
 bool Instance::showMarkdown(
@@ -1503,10 +1658,7 @@ bool Instance::showMarkdown(
 				using Type = Markdown::Event::Type;
 				switch (event.type) {
 				case Type::Close:
-					_markdownBindings.remove(target.key);
-					if (auto taken = _markdowns.take(target.key)) {
-						destroyLater(std::move(*taken));
-					}
+					takeMarkdown(target.key);
 					break;
 				case Type::Quit:
 					Shortcuts::Launch(Shortcuts::Command::Quit);
@@ -1718,9 +1870,14 @@ void Instance::processJoinChannel(const QString &context) {
 	const auto parsed = ParseNativeIvChannelContext(context);
 	if (const auto channelId = ChannelId(parsed.channelId)) {
 		const auto channel = _shownSession->data().channel(channelId);
-		_joining[_shownSession].emplace(channel);
+		if (!Api::UsesNewsSubscription(channel)) {
+			_joining[_shownSession].emplace(channel);
+		}
 		if (channel->isLoaded()) {
-			_shownSession->api().joinChannel(channel);
+			using Mode = ApiWrap::JoinChannelMode;
+			_shownSession->api().joinChannel(
+				channel,
+				channel->isBroadcast() ? Mode::News : Mode::Chats);
 		} else if (const auto username = ResolveNativeIvChannelUsername(
 				channel->username(),
 				parsed.username); !username.isEmpty()) {
@@ -1735,7 +1892,12 @@ void Instance::processJoinChannel(const QString &context) {
 }
 
 bool Instance::hasActiveWindow(not_null<Main::Session*> session) const {
-	return _shown && _shown->activeFor(session);
+	if (_shown && _shown->activeFor(session)) {
+		return true;
+	}
+	const auto i = _markdownBindings.find(activeMarkdownKey());
+	return (i != end(_markdownBindings))
+		&& (i->second.session == session.get());
 }
 
 bool Instance::closeActive() {
@@ -1746,15 +1908,12 @@ bool Instance::closeActive() {
 		destroyLater(base::take(_tonSite));
 		return true;
 	}
-	for (auto &[key, controller] : _markdowns) {
-		if (controller->active()) {
-			if (auto taken = _markdowns.take(key)) {
-				destroyLater(std::move(*taken));
-			}
-			return true;
-		}
+	const auto key = activeMarkdownKey();
+	if (key.isEmpty()) {
+		return false;
 	}
-	return false;
+	takeMarkdown(key);
+	return true;
 }
 
 bool Instance::minimizeActive() {
@@ -1765,12 +1924,32 @@ bool Instance::minimizeActive() {
 		_tonSite->minimize();
 		return true;
 	}
-	return false;
+	const auto i = _markdowns.find(activeMarkdownKey());
+	if (i == end(_markdowns)) {
+		return false;
+	}
+	i->second->minimize();
+	return true;
+}
+
+void Instance::closeLegacyWindows() {
+	destroyLater(base::take(_shown));
+	destroyLater(base::take(_tonSite));
 }
 
 void Instance::closeAll() {
-	destroyLater(base::take(_shown));
-	destroyLater(base::take(_tonSite));
+	while (!_richMessageRequested.empty()) {
+		cancelRichMessageRequests(_richMessageRequested.front().first);
+	}
+	while (!_inPageRequested.empty()) {
+		cancelInPageRequests(_inPageRequested.front().first);
+	}
+	cancelIvRequest();
+	closeLegacyWindows();
+	_markdownBindings.clear();
+	for (auto &[_, controller] : base::take(_markdowns)) {
+		destroyLater(std::move(controller));
+	}
 }
 
 void Instance::destroyLater(std::shared_ptr<void> object) {
@@ -1795,6 +1974,21 @@ void Instance::destroyLater(std::shared_ptr<void> object) {
 			base::take(strong->_closing);
 		}
 	});
+}
+
+void Instance::destroyLater(std::unique_ptr<Shown> shown) {
+	if (shown && Webview::InsideBlockingPopup()) {
+		shown->clearBeforeDestroy();
+	}
+	destroyLater(std::shared_ptr<void>(std::move(shown)));
+}
+
+void Instance::destroyLater(
+		std::unique_ptr<Markdown::Controller> controller) {
+	if (controller && Webview::InsideBlockingPopup()) {
+		controller->clearBeforeDestroy();
+	}
+	destroyLater(std::shared_ptr<void>(std::move(controller)));
 }
 
 bool PreferForUri(const QString &uri) {

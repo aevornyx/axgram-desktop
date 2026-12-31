@@ -7,80 +7,70 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "boxes/create_poll_box.h"
 
-#include "poll/poll_link_box.h"
-#include "poll/poll_link_thumbnail.h"
-#include "poll/poll_media_upload.h"
-#include "base/call_delayed.h"
+#include "apiwrap.h"
 #include "base/qt/qt_key_modifiers.h"
-#include "base/unixtime.h"
-#include "boxes/premium_limits_box.h"
+#include "base/call_delayed.h"
 #include "base/event_filter.h"
 #include "base/random.h"
 #include "base/unique_qptr.h"
-#include "countries/countries_instance.h"
+#include "base/unixtime.h"
+#include "boxes/premium_limits_box.h"
 #include "chat_helpers/emoji_suggestions_widget.h"
 #include "chat_helpers/message_field.h"
 #include "chat_helpers/tabbed_panel.h"
 #include "chat_helpers/tabbed_selector.h"
+#include "core/application.h"
 #include "core/file_utilities.h"
 #include "core/mime_type.h"
-#include "core/application.h"
-#include "core/core_settings.h"
 #include "core/shortcuts.h"
 #include "core/ui_integration.h"
-#include "ui/power_saving.h"
+#include "countries/countries_instance.h"
+#include "data/stickers/data_custom_emoji.h"
 #include "data/data_cloud_file.h"
 #include "data/data_document.h"
 #include "data/data_file_origin.h"
 #include "data/data_location.h"
-#include "data/data_poll.h"
 #include "data/data_peer.h"
 #include "data/data_photo.h"
+#include "data/data_poll.h"
 #include "data/data_session.h"
 #include "data/data_user.h"
 #include "data/data_web_page.h"
-#include "data/stickers/data_custom_emoji.h"
 #include "history/view/controls/history_view_webpage_processor.h"
 #include "history/view/media/menu/history_view_poll_menu.h"
 #include "history/view/history_view_schedule_box.h"
 #include "info/channel_statistics/boosts/giveaway/select_countries_box.h"
 #include "lang/lang_keys.h"
-#include "layout/layout_document_generic_preview.h"
 #include "main/main_app_config.h"
+#include "main/main_session.h"
 #include "mainwidget.h"
 #include "mainwindow.h"
-#include "platform/platform_file_utilities.h"
-#include "main/main_session.h"
 #include "menu/menu_send.h"
+#include "platform/platform_file_utilities.h"
+#include "poll/poll_link_box.h"
+#include "poll/poll_link_thumbnail.h"
+#include "poll/poll_media_upload.h"
 #include "settings/detailed_settings_button.h"
 #include "settings/settings_common.h"
 #include "storage/file_upload.h"
 #include "storage/localimageloader.h"
 #include "storage/storage_account.h"
 #include "storage/storage_media_prepare.h"
+#include "ui/boxes/choose_date_time.h"
+#include "ui/chat/attach/attach_prepare.h"
 #include "ui/controls/emoji_button.h"
 #include "ui/controls/emoji_button_factory.h"
 #include "ui/controls/location_picker.h"
-#include "ui/chat/attach/attach_prepare.h"
-#include "ui/dynamic_image.h"
-#include "ui/dynamic_thumbnails.h"
-#include "ui/effects/radial_animation.h"
-#include "ui/effects/ripple_animation.h"
 #include "ui/effects/ttl_icon.h"
-#include "ui/painter.h"
-#include "ui/rect.h"
-#include "ui/text/text_utilities.h"
-#include "ui/toast/toast.h"
-#include "ui/vertical_list.h"
-#include "ui/widgets/buttons.h"
-#include "ui/widgets/dropdown_menu.h"
-#include "ui/widgets/menu/menu_action.h"
-#include "ui/widgets/checkbox.h"
-#include "ui/widgets/fields/input_field.h"
-#include "ui/widgets/labels.h"
-#include "ui/boxes/choose_date_time.h"
 #include "ui/layers/generic_box.h"
 #include "ui/text/format_values.h"
+#include "ui/text/text_utilities.h"
+#include "ui/toast/toast.h"
+#include "ui/widgets/fields/input_field.h"
+#include "ui/widgets/menu/menu_action.h"
+#include "ui/widgets/buttons.h"
+#include "ui/widgets/checkbox.h"
+#include "ui/widgets/labels.h"
 #include "ui/widgets/popup_menu.h"
 #include "ui/widgets/scroll_area.h"
 #include "ui/widgets/shadow.h"
@@ -88,10 +78,14 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "ui/wrap/slide_wrap.h"
 #include "ui/wrap/vertical_layout.h"
 #include "ui/wrap/vertical_layout_reorder.h"
+#include "ui/dynamic_image.h"
+#include "ui/dynamic_thumbnails.h"
+#include "ui/painter.h"
 #include "ui/ui_utility.h"
+#include "ui/vertical_list.h"
 #include "window/section_widget.h"
 #include "window/window_session_controller.h"
-#include "apiwrap.h"
+
 #include "styles/style_boxes.h"
 #include "styles/style_chat_helpers.h" // defaultComposeFiles.
 #include "styles/style_layers.h"
@@ -598,7 +592,8 @@ bool Options::Option::refreshMediaIfStale(crl::time threshold) {
 		&& (!threshold
 			|| (crl::now() - _media->uploadedAt > threshold))
 		&& _media->reupload) {
-		_media->reupload();
+		const auto reupload = _media->reupload;
+		reupload();
 		return true;
 	}
 	return false;
@@ -697,20 +692,17 @@ void Options::Option::removePlaceholder() const {
 
 void Options::Option::showAddIcon(bool show) {
 	if (show && !_addIcon) {
-		auto icon = Settings::Icon(Settings::IconDescriptor{
-			&st::settingsIconAdd,
-			Settings::IconType::Round,
-			&st::windowBgActive,
-		});
-		const auto iconSize = icon.size();
+		const auto icon = std::make_shared<Settings::Icon>(
+			Settings::IconDescriptor{
+				&st::settingsIconAdd,
+				Settings::IconType::Round,
+				&st::windowBgActive,
+			});
+		const auto iconSize = icon->size();
 		auto widget = object_ptr<Ui::RpWidget>(_content.get());
 		const auto raw = widget.data();
 		raw->resize(iconSize);
-		const auto iconPtr = std::make_shared<Settings::Icon>(
-			std::move(icon));
-		raw->paintOn([=](QPainter &p) {
-			iconPtr->paint(p, 0, 0);
-		});
+		raw->paintOn([=](QPainter &p) { icon->paint(p, 0, 0); });
 
 		const auto wrap =
 			Ui::CreateChild<Ui::FadeWrapScaled<Ui::RpWidget>>(
@@ -968,7 +960,7 @@ void Options::fixAfterErase() {
 
 	const auto last = _list.end() - 1;
 	(*last)->setPlaceholder();
-	(*last)->showAddIcon(true);
+	(*last)->showAddIcon(!full());
 	if (last != begin(_list)) {
 		(*(last - 1))->setPlaceholder();
 		(*(last - 1))->showAddIcon(false);
@@ -1035,7 +1027,7 @@ void Options::insertOption(
 	initOptionField(raw->field());
 
 	if (isAppend) {
-		raw->showAddIcon(true);
+		raw->showAddIcon(!full());
 	}
 	raw->show(animated);
 	fixShadows();
@@ -1172,6 +1164,7 @@ void Options::validateState() {
 	_hasCorrect = ranges::any_of(_list, &Option::isCorrect);
 
 	const auto lastEmpty = !_list.empty() && _list.back()->isEmpty();
+	restartReorder();
 	_usedCount = _list.size() - (lastEmpty ? 1 : 0);
 }
 
@@ -1262,7 +1255,8 @@ public:
 	DurationIconAction(
 		not_null<Ui::Menu::Menu*> parent,
 		const style::Menu &st,
-		not_null<QAction*> action,
+		const QString &text,
+		Fn<void()> callback,
 		const QString &tinyText);
 
 protected:
@@ -1276,9 +1270,10 @@ private:
 DurationIconAction::DurationIconAction(
 	not_null<Ui::Menu::Menu*> parent,
 	const style::Menu &st,
-	not_null<QAction*> action,
+	const QString &text,
+	Fn<void()> callback,
 	const QString &tinyText)
-: Ui::Menu::Action(parent, st, action, nullptr, nullptr)
+: Ui::Menu::Action(parent, st, text, std::move(callback), nullptr, nullptr)
 , _tinyText(tinyText) {
 }
 
@@ -1296,8 +1291,8 @@ void DurationIconAction::paintEvent(QPaintEvent *e) {
 		size);
 	const auto innerRect = rect - st::createPollDurationIconMargins;
 
-	Painter p(this);
-	PainterHighQualityEnabler hq(p);
+	auto p = QPainter(this);
+	auto hq = PainterHighQualityEnabler(p);
 
 	Ui::PaintTimerIcon(p, innerRect, _tinyText, st::menuIconColor->c);
 }
@@ -1367,11 +1362,6 @@ not_null<Ui::InputField*> CreatePollBox::setupQuestion(
 			tr::lng_polls_create_question_placeholder()),
 		st::createPollFieldPadding
 			+ QMargins(0, 0, st::defaultComposeFiles.emoji.inner.width, 0));
-	InitField(
-		getDelegate()->outerContainer(),
-		question,
-		session,
-		_controller->uiShow());
 	question->setMaxLength(kQuestionLimit + kErrorLimit);
 	question->setSubmitSettings(Ui::InputField::SubmitSettings::Both);
 
@@ -1454,11 +1444,6 @@ not_null<Ui::InputField*> CreatePollBox::setupDescription(
 			Ui::InputField::Mode::MultiLine,
 			tr::lng_polls_create_description_placeholder()),
 		st::pollDescriptionFieldPadding);
-	InitField(
-		getDelegate()->outerContainer(),
-		description,
-		session,
-		_controller->uiShow());
 	description->setSubmitSettings(Ui::InputField::SubmitSettings::Both);
 
 	if (const auto emojiPanel = _emojiPanel.get()) {
@@ -1491,6 +1476,12 @@ not_null<Ui::InputField*> CreatePollBox::setupDescription(
 				}, emojiToggle->lifetime());
 			}
 		}, emojiToggle->lifetime());
+	} else {
+		InitField(
+			getDelegate()->outerContainer(),
+			description,
+			session,
+			_controller->uiShow());
 	}
 
 	return description;
@@ -1693,7 +1684,7 @@ object_ptr<Ui::RpWidget> CreatePollBox::setupContent() {
 			MTPstring(),
 			_peer->input(),
 			uploaded
-		)).done([=](const MTPMessageMedia &result) {
+		)).done(crl::guard(this, [=](const MTPMessageMedia &result) {
 			if (media->token != token) {
 				return;
 			}
@@ -1710,13 +1701,13 @@ object_ptr<Ui::RpWidget> CreatePollBox::setupContent() {
 					? media->thumbnail
 					: std::move(parsed.thumbnail),
 				true);
-		}).fail([=](const MTP::Error &) {
+		})).fail(crl::guard(this, [=](const MTP::Error &) {
 			if (media->token != token) {
 				return;
 			}
 			setMedia(media, PollMedia(), nullptr, false);
 			showToast(tr::lng_attach_failed(tr::now));
-		}).send();
+		})).send();
 	};
 	const auto applyUploadedDocument = [=](
 			const std::shared_ptr<PollMediaState> &media,
@@ -1748,7 +1739,7 @@ object_ptr<Ui::RpWidget> CreatePollBox::setupContent() {
 			MTPstring(),
 			_peer->input(),
 			uploaded
-		)).done([=](const MTPMessageMedia &result) {
+		)).done(crl::guard(this, [=](const MTPMessageMedia &result) {
 			if (media->token != token) {
 				return;
 			}
@@ -1769,13 +1760,13 @@ object_ptr<Ui::RpWidget> CreatePollBox::setupContent() {
 						: std::move(parsed.thumbnail))
 					: std::move(parsed.thumbnail),
 				isVideo);
-		}).fail([=](const MTP::Error &) {
+		})).fail(crl::guard(this, [=](const MTP::Error &) {
 			if (media->token != token) {
 				return;
 			}
 			setMedia(media, PollMedia(), nullptr, false);
 			showToast(tr::lng_attach_failed(tr::now));
-		}).send();
+		})).send();
 	};
 	_controller->session().uploader().photoReady(
 	) | rpl::on_next([=](const Storage::UploadedMedia &data) {
@@ -2599,13 +2590,15 @@ object_ptr<Ui::RpWidget> CreatePollBox::setupContent() {
 			.geoToken = map[u"geo"_q],
 		};
 		const auto applyGeo = [=](float64 lat, float64 lon) {
-			const auto point = Data::LocationPoint(
+			const auto point = Data::LocationPoint::FromCoordinates(
 				lat,
-				lon,
-				Data::LocationPoint::NoAccessHash);
+				lon);
+			if (!point) {
+				return;
+			}
 			auto pollMedia = PollMedia();
 			pollMedia.geo = point;
-			const auto cloudImage = session->data().location(point);
+			const auto cloudImage = session->data().location(*point);
 			auto thumbnail = Ui::MakeGeoThumbnailWithPin(
 				cloudImage,
 				session,
@@ -2627,9 +2620,10 @@ object_ptr<Ui::RpWidget> CreatePollBox::setupContent() {
 			.parent = _controller->widget().get(),
 			.config = config,
 			.chooseLabel = tr::lng_maps_point_send(),
-			.session = session,
-			.callback = crl::guard(this, [=](Data::InputVenue venue) {
-				applyGeo(venue.lat, venue.lon);
+			.callback = crl::guard(this, [=](
+					Data::LocationPoint point,
+					Core::GeoAddress) {
+				applyGeo(point.lat(), point.lon());
 			}),
 			.quit = [] { Shortcuts::Launch(Shortcuts::Command::Quit); },
 			.storageId = session->local().resolveStorageIdBots(),
@@ -3013,13 +3007,11 @@ object_ptr<Ui::RpWidget> CreatePollBox::setupContent() {
 			auto item = base::make_unique_q<DurationIconAction>(
 				state->durationMenu->menu(),
 				menuSt,
-				Ui::Menu::CreateAction(
-					state->durationMenu->menu().get(),
-					text,
-					[=] {
-						state->closePeriod = seconds;
-						state->closeDate = TimeId(0);
-					}),
+				text,
+				[=] {
+					state->closePeriod = seconds;
+					state->closeDate = TimeId(0);
+				},
 				Ui::FormatTTLTiny(seconds));
 			state->durationMenu->addAction(std::move(item));
 		}
@@ -3067,6 +3059,11 @@ object_ptr<Ui::RpWidget> CreatePollBox::setupContent() {
 			tr::lng_polls_create_hide_results(),
 			st::settingsButtonNoIcon)
 	)->toggleOn(rpl::single(false));
+
+	Ui::AddSkip(durationInner);
+	Ui::AddDividerText(
+		durationInner,
+		tr::lng_polls_create_hide_results_about());
 
 	const auto solution = setupSolution(
 		container,
@@ -3310,7 +3307,8 @@ object_ptr<Ui::RpWidget> CreatePollBox::setupContent() {
 		const auto forceRefresh = [](
 				const std::shared_ptr<PollMediaState> &m) {
 			if (m->media && m->reupload) {
-				m->reupload();
+				const auto reupload = m->reupload;
+				reupload();
 			}
 		};
 		forceRefresh(state->descriptionMedia);
@@ -3326,7 +3324,8 @@ object_ptr<Ui::RpWidget> CreatePollBox::setupContent() {
 				&& m->uploadedAt > 0
 				&& (crl::now() - m->uploadedAt > kStaleTimeout)
 				&& m->reupload) {
-				m->reupload();
+				const auto reupload = m->reupload;
+				reupload();
 				refreshedAny = true;
 			}
 		};

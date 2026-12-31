@@ -7,16 +7,16 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "api/api_unread_things.h"
 
-#include "data/data_peer.h"
+#include "apiwrap.h"
 #include "data/data_channel.h"
 #include "data/data_forum_topic.h"
+#include "data/data_peer.h"
 #include "data/data_saved_sublist.h"
 #include "data/data_session.h"
-#include "main/main_session.h"
 #include "history/history.h"
 #include "history/history_item.h"
 #include "history/history_unread_things.h"
-#include "apiwrap.h"
+#include "main/main_session.h"
 
 // AxGram includes
 #include "ax/ax_settings.h"
@@ -47,7 +47,9 @@ bool UnreadThings::trackReactions(Data::Thread *thread) const {
 		return false;
 	}
 	const auto &settings = AxSettings::getInstance();
-	if (peer->isChannel() && !peer->isMegagroup() && !settings.showChannelReactions()) {
+	if (peer->isChannel()
+		&& !peer->isMegagroup()
+		&& !settings.showChannelReactions()) {
 		return false;
 	}
 	if (peer->isMegagroup() && !settings.showGroupReactions()) {

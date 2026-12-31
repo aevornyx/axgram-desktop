@@ -21,10 +21,11 @@ class SessionController;
 
 namespace Settings {
 
-class AxFiltersList : public Section<AxFiltersList>
-{
+class AxFiltersList : public Section<AxFiltersList> {
 public:
-	AxFiltersList(QWidget *parent, not_null<Window::SessionController*> controller);
+	AxFiltersList(
+		QWidget *parent,
+		not_null<Window::SessionController*> controller);
 
 	[[nodiscard]] rpl::producer<QString> title() override;
 
@@ -47,7 +48,8 @@ private:
 	Ui::FlatLabel *excludedTitle = nullptr;
 
 	std::optional<long long> dialogId;
-	bool shadowBan;
+	bool shadowBan = false;
+
 };
 
 } // namespace Settings

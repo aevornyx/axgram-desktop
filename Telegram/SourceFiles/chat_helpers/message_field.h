@@ -10,12 +10,11 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "base/qt/qt_compare.h"
 #include "base/timer.h"
 #include "chat_helpers/compose/compose_features.h"
+#include "ui/text/text.h"
 #include "ui/widgets/fields/input_field.h"
 
-#ifndef TDESKTOP_DISABLE_SPELLCHECK
 #include "boxes/dictionaries_manager.h"
 #include "spellcheck/spelling_highlighter.h"
-#endif // TDESKTOP_DISABLE_SPELLCHECK
 
 #include <QtGui/QClipboard>
 
@@ -80,10 +79,13 @@ struct MessageFieldHandlersArgs {
 	not_null<Ui::InputField*> field;
 	Fn<bool()> customEmojiPaused;
 	Fn<bool(not_null<DocumentData*>)> allowPremiumEmoji;
+	Fn<bool(QStringView)> keepCustomEmojiData;
+	Ui::Text::CustomEmojiFactory customEmojiFactory;
 	const style::InputField *fieldStyle = nullptr;
 	Fn<QString(QString)> linkValidator;
 	base::flat_set<QString> allowMarkdownTags;
 	bool allowTypedMarkdown = true;
+	bool instantMarkdown = false;
 };
 auto InitMessageFieldHandlers(MessageFieldHandlersArgs &&args)
 -> std::shared_ptr<Ui::ChatStyle>;
@@ -111,6 +113,7 @@ void InitSpellchecker(
 	std::shared_ptr<Main::SessionShow> show);
 
 bool HasSendText(not_null<const Ui::InputField*> field);
+[[nodiscard]] bool HasSendText(const QString &text);
 
 void InitMessageFieldFade(
 	not_null<Ui::InputField*> field,
@@ -125,6 +128,17 @@ struct InlineBotQuery {
 InlineBotQuery ParseInlineBotQuery(
 	not_null<Main::Session*> session,
 	not_null<const Ui::InputField*> field);
+[[nodiscard]] TextWithEntities PreventInlineBotQuery(TextWithEntities text);
+[[nodiscard]] TextWithTags JoinDraftTexts(
+	const TextWithTags &first,
+	const TextWithTags &second);
+bool RestoreFieldText(
+	not_null<Ui::InputField*> field,
+	const TextWithTags &text,
+	int anchor,
+	int position,
+	const QString &insertOnCancel,
+	const TextWithTags &arrived);
 
 struct AutocompleteQuery {
 	QString query;
@@ -153,6 +167,7 @@ public:
 
 	void parseNow();
 	void setDisabled(bool disabled);
+	[[nodiscard]] bool disabled() const;
 
 	[[nodiscard]] const rpl::variable<QStringList> &list() const {
 		return _list;
@@ -179,7 +194,8 @@ private:
 
 [[nodiscard]] base::unique_qptr<Ui::RpWidget> CreateDisabledFieldView(
 	QWidget *parent,
-	not_null<PeerData*> peer);
+	not_null<PeerData*> peer,
+	QWidget *toastParent = nullptr);
 [[nodiscard]] std::unique_ptr<Ui::RpWidget> TextErrorSendRestriction(
 	QWidget *parent,
 	const QString &text);
@@ -204,7 +220,6 @@ struct FreezeInfoStyleOverride {
 	const style::FlatLabel *infoTitle = nullptr;
 	const style::FlatLabel *infoAbout = nullptr;
 };
-[[nodiscard]] FreezeInfoStyleOverride DarkFreezeInfoStyle();
 
 enum class FrozenWriteRestrictionType {
 	MessageField,
@@ -215,13 +230,18 @@ enum class FrozenWriteRestrictionType {
 	std::shared_ptr<ChatHelpers::Show> show,
 	FrozenWriteRestrictionType type,
 	FreezeInfoStyleOverride st = {});
-std::unique_ptr<Ui::AbstractButton> AxForwardWriteRestriction(
-	not_null<QWidget *> parent,
+[[nodiscard]] std::unique_ptr<Ui::AbstractButton> AxForwardWriteRestriction(
+	not_null<QWidget*> parent,
 	const PeerId &peer,
 	const Main::Session &session);
+
 void SelectTextInFieldWithMargins(
 	not_null<Ui::InputField*> field,
 	const TextSelection &selection);
+
+[[nodiscard]] TextSelection EditFieldSelection(
+	const TextWithTags &text,
+	TextSelection selection);
 
 [[nodiscard]] TextWithEntities PaidSendButtonText(tr::now_t, int stars);
 [[nodiscard]] rpl::producer<TextWithEntities> PaidSendButtonText(
@@ -236,3 +256,5 @@ void FrozenInfoBox(
 [[nodiscard]] Ui::InputField::MimeDataHook WrappedMessageFieldMimeHook(
 	Ui::InputField::MimeDataHook original,
 	not_null<Ui::InputField*> field);
+
+[[nodiscard]] bool PasteAsPlainTextRequested();

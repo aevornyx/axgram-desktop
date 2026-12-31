@@ -12,9 +12,10 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "lang/lang_keys.h"
 #include "ui/effects/ripple_animation.h"
 #include "ui/layers/generic_box.h"
-#include "ui/painter.h"
 #include "ui/widgets/color_editor.h"
 #include "ui/widgets/shadow.h"
+#include "ui/painter.h"
+
 #include "styles/style_widgets.h"
 #include "styles/style_window.h"
 
@@ -63,15 +64,15 @@ public:
 	}
 	bool searchWordsContain(const QString &needle) const {
 		for (const auto &word : _searchWords) {
-			if (word.startsWith(needle)) {
+			if (word.contains(needle)) {
 				return true;
 			}
 		}
 		return false;
 	}
 
-	const base::flat_set<QChar> &searchStartChars() const {
-		return _searchStartChars;
+	const base::flat_set<QChar> &searchChars() const {
+		return _searchChars;
 	}
 
 	void setTop(int top) {
@@ -110,7 +111,7 @@ private:
 	Ui::Text::String _description = { st::windowMinWidth / 2 };
 
 	base::flat_set<QString> _searchWords;
-	base::flat_set<QChar> _searchStartChars;
+	base::flat_set<QChar> _searchChars;
 
 	int _top = 0;
 	int _height = 0;
@@ -156,7 +157,7 @@ void EditorBlock::Row::fillValueString() {
 
 void EditorBlock::Row::fillSearchIndex() {
 	_searchWords.clear();
-	_searchStartChars.clear();
+	_searchChars.clear();
 	const auto toIndex = _name
 		+ ' ' + _copyOf
 		+ ' ' + TextUtilities::RemoveAccents(_description.toString())
@@ -166,7 +167,9 @@ void EditorBlock::Row::fillSearchIndex() {
 		Qt::SkipEmptyParts);
 	for (const auto &word : words) {
 		_searchWords.emplace(word);
-		_searchStartChars.emplace(word[0]);
+		for (const auto &ch : word) {
+			_searchChars.emplace(ch);
+		}
 	}
 }
 
@@ -274,7 +277,7 @@ void EditorBlock::addToSearch(const Row &row) {
 	if (!query.isEmpty()) resetSearch();
 
 	auto index = findRowIndex(&row);
-	for (const auto &ch : row.searchStartChars()) {
+	for (const auto &ch : row.searchChars()) {
 		_searchIndex[ch].insert(index);
 	}
 
@@ -286,7 +289,7 @@ void EditorBlock::removeFromSearch(const Row &row) {
 	if (!query.isEmpty()) resetSearch();
 
 	auto index = findRowIndex(&row);
-	for (const auto &ch : row.searchStartChars()) {
+	for (const auto &ch : row.searchChars()) {
 		const auto i = _searchIndex.find(ch);
 		if (i != end(_searchIndex)) {
 			i->second.remove(index);
@@ -687,7 +690,7 @@ void EditorBlock::leaveEventHook(QEvent *e) {
 }
 
 void EditorBlock::paintEvent(QPaintEvent *e) {
-	Painter p(this);
+	auto p = QPainter(this);
 
 	auto clip = e->rect();
 	if (_data.empty()) {
@@ -708,7 +711,7 @@ void EditorBlock::paintEvent(QPaintEvent *e) {
 	});
 }
 
-void EditorBlock::paintRow(Painter &p, int index, const Row &row) {
+void EditorBlock::paintRow(QPainter &p, int index, const Row &row) {
 	auto rowTop = row.top() + st::themeEditorMargin.top();
 
 	auto rect = QRect(0, row.top(), width(), row.height());
@@ -734,12 +737,25 @@ void EditorBlock::paintRow(Painter &p, int index, const Row &row) {
 
 	p.setFont(st::themeEditorNameFont);
 	p.setPen(active ? st::dialogsNameFgActive : selected ? st::dialogsNameFgOver : st::dialogsNameFg);
-	p.drawTextLeft(st::themeEditorMargin.left(), rowTop, width(), st::themeEditorNameFont->elided(row.name(), nameWidth));
+	Ui::DrawTextLeft(
+		p,
+		st::themeEditorMargin.left(),
+		rowTop,
+		width(),
+		st::themeEditorNameFont->elided(row.name(), nameWidth));
 
 	if (!row.copyOf().isEmpty()) {
 		auto copyTop = rowTop + st::themeEditorNameFont->height;
 		p.setFont(st::themeEditorCopyNameFont);
-		p.drawTextLeft(st::themeEditorMargin.left(), copyTop, width(), st::themeEditorCopyNameFont->elided("= " + row.copyOf(), nameWidth));
+		const auto copyName = st::themeEditorCopyNameFont->elided(
+			"= " + row.copyOf(),
+			nameWidth);
+		Ui::DrawTextLeft(
+			p,
+			st::themeEditorMargin.left(),
+			copyTop,
+			width(),
+			copyName);
 	}
 
 	if (!row.descriptionText().isEmpty()) {
@@ -797,7 +813,7 @@ void EditorBlock::addRowRipple(int index) {
 }
 
 void EditorBlock::stopLastRipple(int index) {
-	auto &row = rowAtIndex(index);
+	const auto &row = rowAtIndex(index);
 	if (row.ripple()) {
 		row.ripple()->lastStop();
 	}

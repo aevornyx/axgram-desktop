@@ -115,7 +115,9 @@ struct EntryState {
 		SavedSublist,
 		ContextMenu,
 		SubsectionTabsMenu,
+		SearchResultMenu,
 		ShortcutMessages,
+		WelcomeMessages,
 	};
 
 	Key key;

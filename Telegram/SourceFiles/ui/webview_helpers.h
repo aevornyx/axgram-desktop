@@ -9,24 +9,17 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 
 #include "base/flat_map.h"
 
-namespace tr {
-template <typename ...Tags>
-struct phrase;
-} // namespace tr
-
 namespace Ui {
 
 [[nodiscard]] QByteArray ComputeStyles(
 	const base::flat_map<QByteArray, const style::color*> &colors,
-	const base::flat_map<QByteArray, tr::phrase<>> &phrases,
 	int zoom,
 	bool nightTheme = false);
-[[nodiscard]] QByteArray ComputeSemiTransparentOverStyle(
-	const QByteArray &name,
-	const style::color &over,
-	const style::color &bg);
 
 [[nodiscard]] QByteArray EscapeForAttribute(QByteArray value);
 [[nodiscard]] QByteArray EscapeForScriptString(QByteArray value);
+
+void MarkWebview(not_null<QWidget*> widget);
+[[nodiscard]] bool IsWebview(not_null<const QWidget*> widget);
 
 } // namespace Ui

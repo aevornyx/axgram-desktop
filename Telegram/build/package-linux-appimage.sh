@@ -9,7 +9,7 @@ fi
 source_dir=$(realpath -e -- "$1")
 binary=$(realpath -e -- "$2")
 linuxdeploy=$(realpath -e -- "$3")
-version=$(awk '$1 == "AppVersionStrSmall" { sub(/\r$/, "", $2); print $2 }' "$source_dir/Telegram/build/version")
+version=$(awk '$1 == "AppVersionStr" { sub(/\r$/, "", $2); print $2 }' "$source_dir/Telegram/build/version")
 [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
 test -x "$binary"
 LC_ALL=C readelf -h "$binary" | grep -E 'Machine:.*X86-64' >/dev/null

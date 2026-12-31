@@ -7,61 +7,59 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "settings/settings_experimental.h"
 
-#include "settings/settings_common.h"
-#include "data/components/passkeys.h"
-#include "ui/layers/generic_box.h"
-#include "main/main_session.h"
-#include "ui/boxes/confirm_box.h"
-#include "ui/search_field_controller.h"
-#include "ui/text/text_entity.h"
-#include "ui/toast/toast.h"
-#include "ui/widgets/menu/menu_add_action_callback.h"
-#include "ui/widgets/fields/input_field.h"
-#include "ui/wrap/padding_wrap.h"
-#include "ui/wrap/vertical_layout.h"
-#include "ui/wrap/slide_wrap.h"
-#include "ui/widgets/buttons.h"
-#include "ui/widgets/labels.h"
-#include "ui/widgets/popup_menu.h"
-#include "ui/vertical_list.h"
-#include "ui/gl/gl_detection.h"
-#include "ui/chat/chat_style_radius.h"
-#include "ui/controls/compose_ai_button_factory.h"
 #include "base/options.h"
 #include "boxes/moderate_messages_box.h"
+#include "chat_helpers/stickers_list_widget.h"
+#include "chat_helpers/tabbed_panel.h"
 #include "core/application.h"
 #include "core/launcher.h"
 #include "core/sandbox.h"
-#include "chat_helpers/tabbed_panel.h"
+#include "dialogs/ui/dialogs_layout.h"
 #include "dialogs/dialogs_entry.h"
 #include "dialogs/dialogs_widget.h"
-#include "dialogs/ui/dialogs_layout.h"
 #include "ffmpeg/ffmpeg_utility.h"
-#include "history/history_item_components.h"
 #include "history/view/controls/compose_controls_common.h"
 #include "history/view/history_view_message.h"
-#include "info/profile/info_profile_actions.h"
+#include "history/history_item_components.h"
 #include "info/profile/tabs/adapters/info_profile_tab_media.h"
 #include "info/profile/tabs/info_profile_tabs_host.h"
+#include "info/profile/info_profile_actions.h"
 #include "lang/lang_keys.h"
-#include "mainwindow.h"
+#include "main/main_session.h"
 #include "mainwidget.h"
+#include "mainwindow.h"
 #include "media/player/media_player_instance.h"
 #include "mtproto/session_private.h"
+#include "settings/settings_common.h"
+#include "ui/boxes/confirm_box.h"
+#include "ui/chat/chat_style_radius.h"
+#include "ui/controls/compose_ai_button_factory.h"
+#include "ui/gl/gl_detection.h"
+#include "ui/layers/generic_box.h"
+#include "ui/text/text_entity.h"
+#include "ui/toast/toast.h"
+#include "ui/widgets/fields/input_field.h"
+#include "ui/widgets/menu/menu_add_action_callback.h"
+#include "ui/widgets/buttons.h"
+#include "ui/widgets/kinetic_scroller.h"
+#include "ui/widgets/labels.h"
+#include "ui/widgets/popup_menu.h"
+#include "ui/wrap/slide_wrap.h"
+#include "ui/wrap/vertical_layout.h"
+#include "ui/search_field_controller.h"
+#include "ui/vertical_list.h"
 #include "webview/webview_embed.h"
 #include "window/main_window.h"
+#include "window/notifications_manager.h"
+#include "window/window_controller.h"
 #include "window/window_filters_favorite.h"
 #include "window/window_peer_menu.h"
 #include "window/window_session_controller.h"
-#include "window/window_controller.h"
-#include "window/notifications_manager.h"
-#include "info/info_flexible_scroll.h"
-#include "chat_helpers/stickers_list_widget.h"
+
 #include "styles/style_chat_helpers.h"
-#include "styles/style_info.h"
-#include "styles/style_settings.h"
 #include "styles/style_layers.h"
 #include "styles/style_menu_icons.h"
+#include "styles/style_settings.h"
 
 #include <QtCore/QJsonDocument>
 #include <QtGui/QGuiApplication>
@@ -131,13 +129,7 @@ struct ResolvedReferrer {
 		if (!entry.section) {
 			continue;
 		}
-		if (entry.id == controlId) {
-			return {
-				.controlId = entry.id,
-				.section = entry.section,
-			};
-		}
-		if (entry.altIds.contains(controlId)) {
+		if (entry.id == controlId || entry.altIds.contains(controlId)) {
 			return {
 				.controlId = entry.id,
 				.section = entry.section,
@@ -149,22 +141,79 @@ struct ResolvedReferrer {
 	};
 }
 
-[[nodiscard]] QString OptionReferrer(const base::options::option<bool> &option) {
+[[nodiscard]] QString OptionReferrer(
+		const base::options::option<bool> &option) {
+	static const auto kReferrers = std::array<std::pair<QString, QString>, 6>{{
+		{ u"tabbed-panel-show-on-click"_q, u"ax/showEmojiPopup"_q },
+		{ u"show-peer-id-below-about"_q, u"ax/showPeerId"_q },
+		{ u"use-small-msg-bubble-radius"_q, u"ax/messageBubbleRadius"_q },
+		{ u"unlimited-recent-stickers"_q, u"ax/unlimitedRecentStickers"_q },
+		{ u"hide-ai-button"_q, u"ax/showAiEditorButtonInMessageField"_q },
+		{ u"unlimited-message-width"_q, u"ax/wideMultiplier"_q },
+	}};
 	const auto &id = option.id();
-	if (id == u"tabbed-panel-show-on-click"_q) {
-		return u"ax/showEmojiPopup"_q;
-	} else if (id == u"show-peer-id-below-about"_q) {
-		return u"ax/showPeerId"_q;
-	} else if (id == u"use-small-msg-bubble-radius"_q) {
-		return u"ax/messageBubbleRadius"_q;
-	} else if (id == u"unlimited-recent-stickers"_q) {
-		return u"ax/unlimitedRecentStickers"_q;
-	} else if (id == u"hide-ai-button"_q) {
-		return u"ax/showAiEditorButtonInMessageField"_q;
-	} else if (id == u"unlimited-message-width"_q) {
-		return u"ax/wideMultiplier"_q;
+	for (const auto &[optionId, referrer] : kReferrers) {
+		if (id == optionId) {
+			return referrer;
+		}
 	}
 	return QString();
+}
+
+enum class ImportResult {
+	Done,
+	Invalid,
+	Unsupported,
+};
+
+[[nodiscard]] ImportResult ImportOptions(const QString &text) {
+	const auto decoded = DecodeOptionsFromText(text.trimmed());
+	if (!decoded.ok) {
+		return ImportResult::Invalid;
+	}
+	return base::options::deserialize(decoded.json)
+		? ImportResult::Done
+		: ImportResult::Unsupported;
+}
+
+void ImportOptionsBox(
+		not_null<Ui::GenericBox*> box,
+		not_null<Window::Controller*> window,
+		Fn<void()> imported) {
+	box->setTitle(rpl::single(u"Import experimental settings"_q));
+
+	const auto field = box->addRow(object_ptr<Ui::InputField>(
+		box,
+		st::defaultInputField,
+		Ui::InputField::Mode::NoNewlines,
+		rpl::single(u"Experimental settings code"_q)));
+
+	const auto save = [=] {
+		const auto result = ImportOptions(field->getLastText());
+		if (result == ImportResult::Invalid) {
+			field->showError();
+			box->showToast(u"This is not a valid "
+				"experimental settings code."_q);
+			return;
+		} else if (result == ImportResult::Unsupported) {
+			field->showError();
+			box->showToast(u"Experimental settings code is valid"
+				", but data format is not supported."_q);
+			return;
+		}
+		imported();
+		box->closeBox();
+		window->showToast(u"Experimental settings imported."_q);
+	};
+	field->submits() | rpl::on_next(save, field->lifetime());
+
+	box->addButton(tr::lng_settings_save(), save);
+	box->addButton(tr::lng_cancel(), [=] {
+		box->closeBox();
+	});
+	box->setFocusCallback([=] {
+		field->setFocusFast();
+	});
 }
 
 void SetupCopyDeepLink(
@@ -198,12 +247,15 @@ void SetupCopyDeepLink(
 		not_null<Ui::VerticalLayout*> container,
 		const QString &name,
 		const QString &description,
-		const style::SettingsButton &st) {
+		bool relevant) {
+	const auto &st = relevant
+		? st::settingsButtonNoIcon
+		: st::settingsOptionDisabled;
 	if (description.isEmpty()) {
-		return container->add(object_ptr<Button>(
-			container,
-			rpl::single(name),
-			st));
+		const auto button = container->add(
+			object_ptr<Button>(container, rpl::single(name), st));
+		button->setAllowTextLines();
+		return button;
 	}
 	const auto &titlePadding = st::settingsExperimentalTitlePadding;
 	const auto &aboutPadding = st::settingsExperimentalAboutPadding;
@@ -215,7 +267,9 @@ void SetupCopyDeepLink(
 		object_ptr<Ui::FlatLabel>(
 			container,
 			name,
-			st::settingsExperimentalTitle),
+			(relevant
+				? st::settingsExperimentalTitle
+				: st::settingsExperimentalTitleDisabled)),
 		titlePadding);
 	const auto about = container->add(
 		object_ptr<Ui::FlatLabel>(
@@ -245,7 +299,12 @@ void SetupCopyDeepLink(
 	return button;
 }
 
-QString AddOption(
+struct OptionRow {
+	not_null<Ui::VerticalLayout*> widget;
+	QString searchable;
+};
+
+OptionRow AddOption(
 		not_null<Window::Controller*> window,
 		not_null<Window::SessionController*> controller,
 		not_null<Ui::VerticalLayout*> container,
@@ -281,9 +340,7 @@ QString AddOption(
 		inner,
 		name,
 		description,
-		(!referrer.isEmpty() || option.relevant())
-			? st::settingsButtonNoIcon
-			: st::settingsOptionDisabled);
+		!referrer.isEmpty() || option.relevant());
 	if (!referrer.isEmpty()) {
 		button->addClickHandler([=] {
 			const auto resolved = ResolveReferrer(
@@ -335,19 +392,19 @@ QString AddOption(
 	}
 
 	const auto searchable = name + ' ' + description;
+	const auto terms = SearchWords(searchable);
 	std::move(
 		query
 	) | rpl::on_next([=](const QString &text) {
-		const auto trimmed = text.trimmed();
-		const auto matches = trimmed.isEmpty()
-			|| searchable.contains(trimmed, Qt::CaseInsensitive);
-		wrap->toggle(matches, anim::type::instant);
+		wrap->toggle(
+			MatchesWords(terms, SearchWords(text)),
+			anim::type::instant);
 	}, wrap->lifetime());
 
-	return searchable;
+	return { inner, searchable };
 }
 
-QString AddFavoriteLinkButton(
+OptionRow AddFavoriteLinkButton(
 		not_null<Window::Controller*> window,
 		not_null<Ui::VerticalLayout*> container,
 		rpl::producer<QString> query,
@@ -390,25 +447,21 @@ QString AddFavoriteLinkButton(
 	SetupCopyDeepLink(window, button, option->id());
 
 	const auto searchable = name + ' ' + description;
+	const auto terms = SearchWords(searchable);
 	std::move(
 		query
 	) | rpl::on_next([=](const QString &text) {
-		const auto trimmed = text.trimmed();
-		const auto matches = trimmed.isEmpty()
-			|| searchable.contains(trimmed, Qt::CaseInsensitive);
-		wrap->toggle(matches, anim::type::instant);
+		wrap->toggle(
+			MatchesWords(terms, SearchWords(text)),
+			anim::type::instant);
 	}, wrap->lifetime());
 
-	return searchable;
+	return { inner, searchable };
 }
 
-void SetupExperimental(
-		not_null<Window::Controller*> window,
-		not_null<Window::SessionController*> controller,
+Button *AddExperimentalHeader(
 		not_null<Ui::VerticalLayout*> container,
-		rpl::producer<> reloadOptionsRequests,
-		rpl::producer<QString> query,
-		Fn<void(const QString&, not_null<QWidget*>)> registerHighlight) {
+		rpl::producer<QString> query) {
 	const auto headerWrap = container->add(
 		object_ptr<Ui::SlideWrap<Ui::VerticalLayout>>(
 			container,
@@ -452,20 +505,34 @@ void SetupExperimental(
 		headerWrap->toggle(text.trimmed().isEmpty(), anim::type::instant);
 	}, headerWrap->lifetime());
 
+	return reset;
+}
+
+PreviewRow SetupExperimental(
+		not_null<Window::Controller*> window,
+		not_null<Window::SessionController*> controller,
+		not_null<Ui::VerticalLayout*> container,
+		rpl::producer<> reloadOptionsRequests,
+		rpl::producer<QString> query,
+		Fn<void(const QString&, not_null<QWidget*>)> highlight,
+		QString previewId = {}) {
+	const auto reset = previewId.isEmpty()
+		? AddExperimentalHeader(container, rpl::duplicate(query))
+		: nullptr;
 	struct Category {
 		QString title;
 		std::vector<const char*> options;
 	};
-	const auto categories = std::vector<Category>{
+	auto categories = std::vector<Category>{
 		{
 			u"Chats"_q,
 			{
 				Dialogs::kOptionForumHideChatsList,
 				Dialogs::kOptionDialogsUnreadOnTop,
 				Dialogs::Ui::kOptionDialogsMuteIcon,
+				kOptionUseNewChatView,
 				kOptionAutoScrollInactiveChat,
 				kModerateCommonGroups,
-				Info::kClassicProfileScroll,
 			}
 		},
 		{
@@ -518,9 +585,12 @@ void SetupExperimental(
 				Core::kOptionFractionalScalingEnabled,
 				Core::kOptionHighDpiDownscale,
 				Ui::GL::kOptionUseQtRhi,
+				Ui::GL::kOptionForceANGLE,
 				Ui::GL::kOptionEnableVulkanRhi,
 				Core::kOptionFreeType,
-				Ui::kOptionQScroller,
+#if QT_VERSION >= QT_VERSION_CHECK(6, 0, 0) && !defined DESKTOP_APP_DISABLE_PRIVATE_QT_API
+				Ui::kOptionKineticScroller,
+#endif
 				Window::kOptionDisableTouchbar,
 				Window::kOptionNewWindowsSizeAsFirst,
 			}
@@ -537,9 +607,22 @@ void SetupExperimental(
 		},
 	};
 
+	auto &other = categories.emplace_back(u"Other"_q).options;
+	if (base::options::lookup<bool>(kOptionFastButtonsMode).value()) {
+		other.push_back(kOptionFastButtonsMode);
+	}
+	other.push_back(Window::kOptionFolderFavoriteLink);
+
 	const auto addOption = [&](
 			not_null<Ui::VerticalLayout*> inner,
 			const char name[]) {
+		if (name == Window::kOptionFolderFavoriteLink) {
+			return AddFavoriteLinkButton(
+				window,
+				inner,
+				rpl::duplicate(query),
+				highlight);
+		}
 		return AddOption(
 			window,
 			controller,
@@ -550,8 +633,20 @@ void SetupExperimental(
 				: rpl::producer<>()),
 			rpl::duplicate(reloadOptionsRequests),
 			rpl::duplicate(query),
-			registerHighlight);
+			highlight);
 	};
+	if (!previewId.isEmpty()) {
+		const auto key = previewId.toLatin1();
+		for (const auto &category : categories) {
+			for (const auto name : category.options) {
+				if (key == name) {
+					const auto row = addOption(container, name);
+					return { row.widget.get(), category.title };
+				}
+			}
+		}
+		return {};
+	}
 	const auto addCategory = [&](
 			const QString &title,
 			auto &&fill) {
@@ -567,40 +662,33 @@ void SetupExperimental(
 		Ui::AddSkip(inner);
 		Ui::AddDivider(inner);
 
+		auto terms = std::vector<QStringList>();
+		for (const auto &entry : searchable) {
+			terms.push_back(SearchWords(entry));
+		}
 		rpl::duplicate(
 			query
 		) | rpl::on_next([=](const QString &text) {
-			const auto trimmed = text.trimmed();
-			const auto matches = trimmed.isEmpty()
-				|| ranges::any_of(searchable, [&](const QString &entry) {
-					return entry.contains(trimmed, Qt::CaseInsensitive);
+			const auto words = SearchWords(text);
+			const auto matches = words.isEmpty()
+				|| ranges::any_of(terms, [&](const QStringList &entry) {
+					return MatchesWords(entry, words);
 				});
 			wrap->toggle(matches, anim::type::instant);
 		}, wrap->lifetime());
 	};
 
 	for (const auto &category : categories) {
-		addCategory(category.title, [&](
+		const auto fill = [&](
 				not_null<Ui::VerticalLayout*> inner,
 				std::vector<QString> &searchable) {
 			for (const auto name : category.options) {
-				searchable.push_back(addOption(inner, name));
+				searchable.push_back(addOption(inner, name).searchable);
 			}
-		});
+		};
+		addCategory(category.title, fill);
 	}
-
-	addCategory(u"Other"_q, [&](
-			not_null<Ui::VerticalLayout*> inner,
-			std::vector<QString> &searchable) {
-		if (base::options::lookup<bool>(kOptionFastButtonsMode).value()) {
-			searchable.push_back(addOption(inner, kOptionFastButtonsMode));
-		}
-		searchable.push_back(AddFavoriteLinkButton(
-			window,
-			inner,
-			rpl::duplicate(query),
-			registerHighlight));
-	});
+	return {};
 }
 
 } // namespace
@@ -613,6 +701,25 @@ Experimental::Experimental(
 }
 
 Experimental::~Experimental() = default;
+
+PreviewRow Experimental::BuildPreview(
+		not_null<Ui::VerticalLayout*> container,
+		not_null<Window::SessionController*> controller,
+		const QString &controlId) {
+	const auto prefix = u"experimental/"_q;
+	if (!controlId.startsWith(prefix)
+		|| controlId.size() == prefix.size()) {
+		return {};
+	}
+	return SetupExperimental(
+		&controller->window(),
+		controller,
+		container,
+		rpl::never<>(),
+		rpl::single(QString()),
+		nullptr,
+		controlId.mid(prefix.size()));
+}
 
 rpl::producer<QString> Experimental::title() {
 	return tr::lng_settings_experimental();
@@ -632,25 +739,23 @@ void Experimental::fillTopBarMenu(const Ui::Menu::MenuCallback &addAction) {
 			});
 		},
 		&st::menuIconCopy);
-	if (!DecodeOptionsFromText(QGuiApplication::clipboard()->text()).ok) {
-		return;
-	}
+	const auto reload = [=] {
+		_reloadOptionsRequests.fire({});
+	};
 	addAction(
 		u"Import"_q,
 		[=] {
-			const auto decoded = DecodeOptionsFromText(
+			const auto result = ImportOptions(
 				QGuiApplication::clipboard()->text());
-			if (!decoded.ok) {
-				window->showToast(u"Clipboard does not contain "
-					"a valid experimental settings code."_q);
+			if (result == ImportResult::Invalid) {
+				window->show(Box(ImportOptionsBox, window, reload));
 				return;
-			}
-			if (!base::options::deserialize(decoded.json)) {
+			} else if (result == ImportResult::Unsupported) {
 				window->showToast(u"Experimental settings code is valid"
 					", but data format is not supported."_q);
 				return;
 			}
-			_reloadOptionsRequests.fire({});
+			reload();
 			window->showToast(u"Experimental settings imported "
 				"from code in clipboard."_q);
 		},
@@ -676,32 +781,17 @@ void Experimental::showFinished() {
 
 base::weak_qptr<Ui::RpWidget> Experimental::createPinnedToTop(
 		not_null<QWidget*> parent) {
-	_searchController = std::make_unique<Ui::SearchFieldController>(
-		_query.current());
-	auto rowView = _searchController->createRowView(
-		parent,
-		st::infoLayerMediaSearch);
-	_searchField = rowView.field;
-
-	const auto searchContainer = Ui::CreateChild<Ui::FixedHeightWidget>(
-		parent.get(),
-		st::infoLayerMediaSearch.height);
-	const auto wrap = rowView.wrap.release();
-	wrap->setParent(searchContainer);
-	wrap->show();
-
-	searchContainer->widthValue(
-	) | rpl::on_next([=](int width) {
-		wrap->resizeToWidth(width);
-		wrap->moveToLeft(0, 0);
-	}, searchContainer->lifetime());
+	auto search = CreateSectionSearchRow(parent, _query.current());
+	_searchController = std::move(search.controller);
+	const auto row = search.row;
+	_searchField = search.field;
 
 	_searchController->queryValue(
 	) | rpl::on_next([=](QString text) {
 		_query = std::move(text);
-	}, searchContainer->lifetime());
+	}, row->lifetime());
 
-	return base::make_weak(not_null<Ui::RpWidget*>{ searchContainer });
+	return base::make_weak(row);
 }
 
 void Experimental::setupContent() {

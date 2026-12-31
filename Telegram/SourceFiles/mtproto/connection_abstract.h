@@ -13,6 +13,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 
 #include <QtCore/QObject>
 #include <QtCore/QThread>
+#include <QtCore/QtEndian>
 
 #include <deque>
 
@@ -85,8 +86,7 @@ public:
 		const QString &ip,
 		int port,
 		const bytes::vector &protocolSecret,
-		int16 protocolDcId,
-		bool protocolForFiles) = 0;
+		int16 protocolDcId) = 0;
 	virtual void timedOut() {
 	}
 	[[nodiscard]] virtual bool isConnected() const = 0;
@@ -112,6 +112,13 @@ public:
 	using BuffersQueue = std::deque<mtpBuffer>;
 	[[nodiscard]] BuffersQueue &received() {
 		return _receivedQueue;
+	}
+
+	void setCheckForKeyCreation(bool enabled) {
+		_checkForKeyCreation = enabled;
+	}
+	[[nodiscard]] std::optional<MTPResPQ> takeCheckAnswer() {
+		return base::take(_checkAnswer);
 	}
 
 	template <typename Request>
@@ -141,6 +148,7 @@ Q_SIGNALS:
 	void receivedSome(); // to stop restart timer
 
 	void error(qint32 errorCodebool);
+	void floodReceived();
 
 	void connected();
 	void disconnected();
@@ -150,12 +158,13 @@ Q_SIGNALS:
 protected:
 	BuffersQueue _receivedQueue; // list of received packets, not processed yet
 	int _pingTime = 0;
+	bool _checkForKeyCreation = false;
+	std::optional<MTPResPQ> _checkAnswer;
 	ProxyData _proxy;
 
 	QString _debugId;
 
-	// first we always send fake MTPReq_pq to see if connection works at all
-	// we send them simultaneously through TCP/HTTP/IPv4/IPv6 to choose the working one
+	// fake MTPReq_pq (MTPReq_pq_multi to create a key) via TCP/HTTP/IPv4/IPv6 chooses a working connection
 	[[nodiscard]] mtpBuffer preparePQFake(const MTPint128 &nonce) const;
 	[[nodiscard]] std::optional<MTPResPQ> readPQFakeReply(
 		const mtpBuffer &buffer) const;
@@ -189,7 +198,7 @@ mtpBuffer AbstractConnection::prepareNotSecurePacket(
 	result.resize(kPrefixInts);
 
 	const auto messageId = &result[kTcpPrefixInts + kAuthKeyIdInts];
-	*reinterpret_cast<mtpMsgId*>(messageId) = newId;
+	qToUnaligned(newId, messageId);
 
 	request.write(result);
 

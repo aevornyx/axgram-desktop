@@ -9,15 +9,14 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 
 #include "apiwrap.h"
 #include "base/random.h"
-#include "base/weak_qptr.h"
 #include "chat_helpers/stickers_lottie.h"
+#include "data/stickers/data_stickers.h"
+#include "data/stickers/data_stickers_set.h"
 #include "data/data_birthday.h"
 #include "data/data_document.h"
 #include "data/data_document_media.h"
 #include "data/data_session.h"
 #include "data/data_user.h"
-#include "data/stickers/data_stickers.h"
-#include "data/stickers/data_stickers_set.h"
 #include "history/view/media/history_view_sticker_player.h"
 #include "lottie/lottie_common.h"
 #include "main/main_session.h"
@@ -29,6 +28,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "ui/qt_object_factory.h"
 #include "ui/rect.h"
 #include "ui/rp_widget.h"
+
 #include "styles/style_info.h"
 
 namespace Info::Profile {
@@ -192,7 +192,7 @@ void BirthdayEffect::resolveSet(
 		}
 		return byEmoji;
 	};
-	auto &stickers = _session->data().stickers();
+	const auto &stickers = _session->data().stickers();
 	for (const auto &[id, set] : stickers.sets()) {
 		if (!set->emoji.empty()
 			&& !set->shortName.compare(shortName, Qt::CaseInsensitive)) {
@@ -428,7 +428,7 @@ void BirthdayEffect::paintDigits(QPainter &p) {
 	const auto t = _progress;
 
 	for (auto i = count - 1; i >= 0; --i) {
-		auto &digit = _digits[i];
+		const auto &digit = _digits[i];
 		if (!digit.player || !digit.player->ready()) {
 			continue;
 		}

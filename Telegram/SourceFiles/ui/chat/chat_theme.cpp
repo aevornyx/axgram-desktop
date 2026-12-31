@@ -7,17 +7,18 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "ui/chat/chat_theme.h"
 
+#include "ui/chat/chat_style.h"
+#include "ui/chat/chat_theme_readability.h"
+#include "ui/chat/message_bubble.h"
+#include "ui/image/image_prepare.h"
+#include "ui/style/style_core_palette.h"
+#include "ui/style/style_palette_colorizer.h"
+#include "ui/text/text_custom_emoji.h"
 #include "ui/color_contrast.h"
 #include "ui/emoji_config.h"
 #include "ui/painter.h"
 #include "ui/power_saving.h"
 #include "ui/ui_utility.h"
-#include "ui/chat/message_bubble.h"
-#include "ui/chat/chat_style.h"
-#include "ui/image/image_prepare.h"
-#include "ui/text/text_custom_emoji.h"
-#include "ui/style/style_core_palette.h"
-#include "ui/style/style_palette_colorizer.h"
 
 #include <crl/crl_async.h>
 #include <QtGui/QGuiApplication>
@@ -30,6 +31,7 @@ constexpr auto kCacheBackgroundFastTimeout = crl::time(200);
 constexpr auto kBackgroundFadeDuration = crl::time(200);
 constexpr auto kMinimumTiledSize = 512;
 constexpr auto kMaxSize = 2960;
+constexpr auto kBackgroundAverageSize = 512;
 constexpr auto kMaxContrastValue = 21.;
 constexpr auto kMinAcceptableContrast = 1.14;// 4.5;
 
@@ -102,6 +104,9 @@ constexpr auto kMinAcceptableContrast = 1.14;// 4.5;
 				request.area * ratio,
 				Qt::IgnoreAspectRatio,
 				Qt::SmoothTransformation);
+		if (gradient.isNull()) {
+			result.fill(Qt::transparent);
+		}
 		result.setDevicePixelRatio(ratio);
 		auto giftArea = QRect();
 		float64 giftRotation = 0.;
@@ -247,14 +252,88 @@ constexpr auto kMinAcceptableContrast = 1.14;// 4.5;
 	}
 }
 
+[[nodiscard]] QColor CountStraightAverageColor(const QImage &image) {
+	const auto premultiplied = image.convertToFormat(
+		QImage::Format_ARGB32_Premultiplied);
+	auto red = uint64();
+	auto green = uint64();
+	auto blue = uint64();
+	auto alpha = uint64();
+	const auto width = premultiplied.width();
+	const auto height = premultiplied.height();
+	for (auto y = 0; y != height; ++y) {
+		const auto line = reinterpret_cast<const QRgb*>(
+			premultiplied.constScanLine(y));
+		for (auto x = 0; x != width; ++x) {
+			const auto pixel = line[x];
+			red += qRed(pixel);
+			green += qGreen(pixel);
+			blue += qBlue(pixel);
+			alpha += qAlpha(pixel);
+		}
+	}
+	if (!alpha) {
+		return QColor(0, 0, 0, 0);
+	}
+	const auto straight = [&](uint64 sum) {
+		return int((sum * 255 + alpha / 2) / alpha);
+	};
+	const auto count = uint64(width) * height;
+	return QColor(
+		straight(red),
+		straight(green),
+		straight(blue),
+		int((alpha + count / 2) / count));
+}
+
+[[nodiscard]] std::optional<QColor> CountBackgroundAverage(
+		const ChatThemeBackground &background) {
+	if (background.colorForFill) {
+		return background.colorForFill;
+	}
+	const auto &source = background.prepared.isNull()
+		? background.gradientForFill
+		: background.prepared;
+	if (source.isNull()) {
+		return std::nullopt;
+	}
+	const auto large = (source.width() > kBackgroundAverageSize)
+		|| (source.height() > kBackgroundAverageSize);
+	const auto tiled = background.tile && !background.isPattern;
+	const auto pixels = (large && !tiled)
+		? source.size().scaled(
+			kBackgroundAverageSize,
+			kBackgroundAverageSize,
+			Qt::KeepAspectRatio)
+		: source.size();
+	const auto ratio = style::DevicePixelRatio();
+	const auto cached = CacheBackground({
+		.background = background,
+		.area = QSize(
+			std::max(pixels.width() / ratio, 1),
+			std::max(pixels.height() / ratio, 1)),
+	});
+	return cached.waitingForNegativePattern
+		? QColor(0, 0, 0)
+		: CountStraightAverageColor(cached.image);
+}
+
 } // namespace
+
+std::vector<QColor> BubblesGradientColors(const ChatThemeBubblesData &data) {
+	return (data.dark && data.colors.size() > 1)
+		? DarkenUnderWhiteText(data.colors)
+		: data.colors;
+}
 
 QImage PrepareBubblesBackground(const ChatThemeBubblesData &data) {
 	if (data.colors.size() < 2) {
 		return QImage();
 	}
 	constexpr auto kSize = 512;
-	return Images::GenerateLinearGradient(QSize(kSize, kSize), data.colors);
+	return Images::GenerateLinearGradient(
+		QSize(kSize, kSize),
+		BubblesGradientColors(data));
 }
 
 bool operator==(const ChatThemeBackground &a, const ChatThemeBackground &b) {
@@ -315,7 +394,7 @@ ChatTheme::ChatTheme(ChatThemeDescriptor &&descriptor)
 ChatTheme::~ChatTheme() = default;
 
 void ChatTheme::adjustPalette(const ChatThemeDescriptor &descriptor) {
-	auto &p = *_palette;
+	const auto &p = *_palette;
 	const auto overrideOutBg = (descriptor.bubblesData.colors.size() == 1);
 	if (overrideOutBg) {
 		set(p.msgOutBg(), descriptor.bubblesData.colors.front());
@@ -323,7 +402,7 @@ void ChatTheme::adjustPalette(const ChatThemeDescriptor &descriptor) {
 	const auto &data = descriptor.backgroundData;
 	const auto &background = data.colors;
 	const auto useImage = !data.isPattern
-		&& (!data.path.isEmpty() || !data.bytes.isEmpty());
+		&& !_mutableBackground.prepared.isNull();
 	if (useImage || !background.empty()) {
 		const auto average = useImage
 			? Ui::CountAverageColor(_mutableBackground.prepared)
@@ -464,6 +543,15 @@ void ChatTheme::adjustPalette(const ChatThemeDescriptor &descriptor) {
 			set(color, now);
 		}
 	}
+	const auto &bubbles = descriptor.bubblesData;
+	if (!bubbles.colors.empty() || bubbles.accent) {
+		EnsureBubblesReadable(p, {
+			.dark = descriptor.basedOnDark,
+			.outgoingGradient = BubblesGradientColors(bubbles),
+			.deriveOutgoingSelection = descriptor.basedOnDark
+				&& !bubbles.colors.empty(),
+		});
+	}
 }
 
 style::colorizer ChatTheme::bubblesAccentColorizer(
@@ -500,6 +588,7 @@ void ChatTheme::adjust(const style::color &my, const style::colorizer &by) {
 
 void ChatTheme::setBackground(ChatThemeBackground &&background) {
 	_mutableBackground = std::move(background);
+	_backgroundAverage = CountBackgroundAverage(_mutableBackground);
 	_backgroundState = {};
 	_backgroundNext = {};
 	_backgroundFade.stop();
@@ -516,6 +605,7 @@ void ChatTheme::updateBackgroundImageFrom(ChatThemeBackground &&background) {
 	_mutableBackground.giftId = background.giftId;
 	_mutableBackground.preparedForTiled = std::move(
 		background.preparedForTiled);
+	_backgroundAverage = CountBackgroundAverage(_mutableBackground);
 	if (!_backgroundState.now.pixmap.isNull()) {
 		if (_cacheBackgroundTimer) {
 			_cacheBackgroundTimer->cancel();
@@ -537,10 +627,13 @@ void ChatTheme::setBubblesBackground(QImage image) {
 	_bubblesBackgroundPrepared = std::move(image);
 	if (_bubblesBackgroundPrepared.isNull()) {
 		_bubblesBackgroundPattern = nullptr;
+		_bubblesBackgroundAverage = std::nullopt;
 		// setBubblesBackground called only from background thread.
 		//_repaintBackgroundRequests.fire({});
 		return;
 	}
+	_bubblesBackgroundAverage = CountStraightAverageColor(
+		_bubblesBackgroundPrepared);
 	_bubblesBackground = CacheBackground({
 		.background = {
 			.prepared = _bubblesBackgroundPrepared,
@@ -564,6 +657,7 @@ void ChatTheme::finishCreateOnMain() {
 	if (_bubblesBackgroundPattern) {
 		FinishBubblePatternOnMain(_bubblesBackgroundPattern.get());
 	}
+	_repaintBackgroundRequests.fire({});
 }
 
 ChatPaintContext ChatTheme::preparePaintContext(
@@ -591,6 +685,10 @@ ChatPaintContext ChatTheme::preparePaintContext(
 	return {
 		.st = st,
 		.bubblesPattern = _bubblesBackgroundPattern.get(),
+		.bubblesPatternAverage = _bubblesBackgroundAverage,
+		.backgroundAverage = (st->surface() == ChatSurface::Page)
+			? PageSurfaceColor(*st)
+			: _backgroundAverage,
 		.viewport = viewport,
 		.area = area,
 		.clip = clip,
@@ -721,12 +819,14 @@ void ChatTheme::cacheBackgroundAsync(
 		crl::on_main(weak, [=, result = CacheBackground(request)]() mutable {
 			if (done) {
 				done(std::move(result));
-			} else if (const auto request = cacheBackgroundRequest(
+				return;
+			}
+			const auto was = base::take(_backgroundCachingRequest);
+			if (const auto request = cacheBackgroundRequest(
 					_cacheBackgroundArea)) {
-				if (_backgroundCachingRequest != request) {
+				if (was != request) {
 					cacheBackgroundAsync(request);
 				} else {
-					_backgroundCachingRequest = {};
 					setCachedBackground(std::move(result));
 				}
 			}
@@ -790,7 +890,7 @@ void ChatTheme::cacheBubbles() {
 
 void ChatTheme::cacheBubblesNow() {
 	if (!_bubblesCachingRequest) {
-		if (const auto request = cacheBackgroundRequest(
+		if (const auto request = cacheBubblesRequest(
 				_cacheBubblesArea)) {
 			cacheBubblesAsync(request);
 		}
@@ -806,12 +906,12 @@ void ChatTheme::cacheBubblesAsync(
 			return;
 		}
 		crl::on_main(weak, [=, result = CacheBackground(request)]() mutable {
+			const auto was = base::take(_bubblesCachingRequest);
 			if (const auto request = cacheBubblesRequest(
 					_cacheBubblesArea)) {
-				if (_bubblesCachingRequest != request) {
+				if (was != request) {
 					cacheBubblesAsync(request);
 				} else {
-					_bubblesCachingRequest = {};
 					_bubblesBackground = std::move(result);
 					_bubblesBackgroundPattern->pixmap
 						= _bubblesBackground.pixmap;
@@ -1001,6 +1101,9 @@ QImage PrepareImageForTiled(const QImage &prepared) {
 		width * repeatTimesX,
 		height * repeatTimesY,
 		QImage::Format_ARGB32_Premultiplied);
+	if (result.isNull()) {
+		return prepared;
+	}
 	result.setDevicePixelRatio(prepared.devicePixelRatio());
 	auto imageForTiledBytes = result.bits();
 	auto bytesInLine = width * sizeof(uint32);

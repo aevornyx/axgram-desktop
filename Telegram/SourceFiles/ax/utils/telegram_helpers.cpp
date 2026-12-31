@@ -6,73 +6,86 @@
 // Распространяется по GNU GPL v3 — см. LICENSE и NOTICE.md.
 #include "ax/utils/telegram_helpers.h"
 
-#include "apiwrap.h"
-#include "lang_auto.h"
 #include "api/api_common.h"
-#include "ax/ax_settings.h"
-#include "ax/ax_state.h"
-#include "ax/ax_worker.h"
 #include "ax/data/entities.h"
 #include "ax/data/messages_storage.h"
 #include "ax/features/filters/filters_controller.h"
 #include "ax/ui/toasts.h"
 #include "ax/utils/rc_manager.h"
-#include "core/core_settings.h"
-#include "core/application.h"
+#include "ax/ax_settings.h"
+#include "ax/ax_state.h"
+#include "ax/ax_worker.h"
+#include "base/call_delayed.h"
 #include "base/unixtime.h"
+#include "core/application.h"
+#include "core/core_settings.h"
 #include "core/mime_type.h"
+#include "data/components/ephemeral_messages.h"
+#include "data/stickers/data_custom_emoji.h"
+#include "data/stickers/data_stickers.h"
 #include "data/data_channel.h"
 #include "data/data_chat.h"
 #include "data/data_document.h"
+#include "data/data_document_media.h"
 #include "data/data_forum.h"
 #include "data/data_forum_topic.h"
 #include "data/data_histories.h"
 #include "data/data_peer_id.h"
 #include "data/data_photo.h"
+#include "data/data_photo_media.h"
 #include "data/data_poll.h"
 #include "data/data_saved_sublist.h"
 #include "data/data_session.h"
+#include "data/data_streaming.h"
 #include "data/data_user.h"
-#include "data/stickers/data_custom_emoji.h"
-#include "data/stickers/data_stickers.h"
 #include "history/history.h"
 #include "history/history_item.h"
 #include "history/history_item_components.h"
 #include "history/history_unread_things.h"
+#include "iv/iv_rich_page.h"
 #include "lang/lang_keys.h"
 #include "main/main_account.h"
 #include "main/main_domain.h"
 #include "main/main_session.h"
-#include "styles/style_ax_styles.h"
-#include "styles/style_info.h"
-#include "ui/emoji_config.h"
+#include "media/streaming/media_streaming_loader.h"
+#include "media/streaming/media_streaming_reader.h"
+#include "storage/streamed_file_downloader.h"
+#include "ui/chat/attach/attach_prepare.h"
 #include "ui/layers/generic_box.h"
 #include "ui/text/format_values.h"
 #include "ui/text/text_entity.h"
 #include "ui/toast/toast.h"
+#include "ui/emoji_config.h"
+#include "ui/rp_widget.h"
 #include "window/window_controller.h"
+#include "apiwrap.h"
+#include "lang_auto.h"
+
+#include "styles/style_ax_styles.h"
+#include "styles/style_info.h"
 
 #include <atomic>
 #include <functional>
 #include <latch>
-#include <QTimer>
+#include <QtCore/QFile>
 #include <QtCore/QJsonDocument>
 #include <QtCore/QJsonObject>
 
 namespace {
 
-constexpr auto usernameResolverBotId = 7424190611L;
-const auto usernameResolverBotUsername = QString("tgdb_search_bot");
-const auto usernameResolverEmpty = QString("Error, username or id invalid/not found.");
+constexpr auto kUsernameResolverBotId = 7424190611LL;
+const auto kUsernameResolverBotUsername = u"tgdb_search_bot"_q;
+const auto kUsernameResolverEmpty
+	= u"Error, username or id invalid/not found."_q;
 
-constexpr auto regDateBotId = 8083294286L;
-const auto regDateBotUsername = QString("exteraAuthBot");
+constexpr auto kRegDateBotId = 8083294286LL;
+const auto kRegDateBotUsername = u"exteraAuthBot"_q;
 
-constexpr auto regDateBotFallbackId = 6247153446L;
-const auto regDateBotFallbackUsername = QString("ayugrambot");
+constexpr auto kRegDateBotFallbackId = 6247153446LL;
+const auto kRegDateBotFallbackUsername = u"ayugrambot"_q;
 
-const auto kZalgoPattern = QStringLiteral(
-	"\\p{Mn}{3,}|[\\x{202A}-\\x{202E}\\x{2066}-\\x{2069}\\x{200E}\\x{200F}\\x{061C}]");
+const auto kZalgoPattern = u"\\p{Mn}{3,}"
+	u"|[\\x{202A}-\\x{202E}\\x{2066}-\\x{2069}\\x{200E}\\x{200F}\\x{061C}]"_q;
 
 class BadgeToastIcon final : public Ui::RpWidget {
 public:
@@ -129,7 +142,44 @@ void BadgeToastIcon::updateInnerGeometry() {
 		: object_ptr<BadgeToastIcon>(nullptr, peer, content);
 }
 
+[[nodiscard]] QByteArray StreamedPrefix(const QByteArray &slice, int64 size) {
+	if (slice.size() == size
+		|| !(slice.size() % Media::Streaming::Loader::kPartSize)) {
+		return slice;
+	}
+	const auto read = [&](qsizetype at) {
+		auto result = uint32(0);
+		if (at >= 0 && at + 4 <= slice.size()) {
+			memcpy(&result, slice.constData() + at, 4);
+		}
+		return result;
+	};
+	auto result = QByteArray();
+	for (auto at = qsizetype(4), i = qsizetype(0); i != read(0); ++i) {
+		const auto offset = read(at);
+		const auto length = qsizetype(read(at + 4));
+		at += 8;
+		if (offset != result.size() || !length || length > slice.size() - at) {
+			break;
+		}
+		result.append(slice.constData() + at, length);
+		at += length;
+	}
+	return result;
 }
+
+[[nodiscard]] QString BotResultText(const MTPBotInlineResult &result) {
+	const auto message = result.match([](const auto &data) {
+		return &data.vsend_message();
+	});
+	return message->match([](const MTPDbotInlineMessageText &data) {
+		return qs(data.vmessage());
+	}, [](const auto &) {
+		return QString();
+	});
+}
+
+} // namespace
 
 Main::Session *getSession(ID userId) {
 	if (!userId) {
@@ -147,26 +197,18 @@ Main::Session *getSession(ID userId) {
 }
 
 void dispatchToMainThread(const std::function<void()> &callback, int delay) {
-	auto timer = new QTimer();
-	timer->moveToThread(qApp->thread());
-	timer->setSingleShot(true);
-	QObject::connect(timer,
-					 &QTimer::timeout,
-					 [=]()
-					 {
-						 callback();
-						 timer->deleteLater();
-					 });
-	QMetaObject::invokeMethod(timer, "start", Qt::QueuedConnection, Q_ARG(int, delay));
+	crl::on_main([=] {
+		if (delay > 0) {
+			base::call_delayed(crl::time(delay), callback);
+		} else {
+			callback();
+		}
+	});
 }
 
 ID getDialogIdFromPeer(not_null<PeerData*> peer) {
-	ID peerId = peer->id.value & PeerId::kChatTypeMask;
-	if (peer->isChannel() || peer->isChat()) {
-		peerId = -peerId;
-	}
-
-	return peerId;
+	const auto peerId = getBareID(peer);
+	return (peer->isChannel() || peer->isChat()) ? -peerId : peerId;
 }
 
 ID getBareID(not_null<PeerData*> peer) {
@@ -179,8 +221,9 @@ bool isAxPeer(ID peerId) {
 }
 
 bool isSupporterPeer(ID peerId) {
-	return RCManager::getInstance().supporters().contains(peerId) || RCManager::getInstance().supporterChannels().
-		contains(peerId);
+	const auto &manager = RCManager::getInstance();
+	return manager.supporters().contains(peerId)
+		|| manager.supporterChannels().contains(peerId);
 }
 
 bool isCustomBadgePeer(ID peerId) {
@@ -189,10 +232,8 @@ bool isCustomBadgePeer(ID peerId) {
 
 CustomBadge getCustomBadge(ID peerId) {
 	const auto &badges = RCManager::getInstance().supporterCustomBadges();
-	if (const auto it = badges.find(peerId); it != badges.end()) {
-		return it->second;
-	}
-	return {};
+	const auto it = badges.find(peerId);
+	return (it != badges.end()) ? it->second : CustomBadge();
 }
 
 [[nodiscard]] Info::Profile::Badge::Content ComputeAxBadgeContent(
@@ -225,8 +266,9 @@ Fn<void()> badgeClickHandler(not_null<PeerData*> peer) {
 		const auto isCustomBadge = isCustomBadgePeer(getBareID(peer));
 		const auto isAx = isAxPeer(getBareID(peer));
 		const auto isSupporter = isSupporterPeer(getBareID(peer));
+		const auto name = tr::marked(peer->name());
 
-		TextWithEntities text;
+		auto text = tr::marked();
 		if (isCustomBadge) {
 			const auto custom = getCustomBadge(getBareID(peer));
 			text = custom.text.isEmpty()
@@ -244,22 +286,14 @@ Fn<void()> badgeClickHandler(not_null<PeerData*> peer) {
 					   : tr::rich(custom.text);
 		} else if (isAx) {
 			text = peer->isUser()
-					   ? tr::ax_DeveloperPopup(
-						   tr::now,
-						   lt_item,
-						   TextWithEntities{peer->name()},
-						   tr::rich)
-					   : tr::ax_OfficialResourcePopup(
-						   tr::now,
-						   lt_item,
-						   TextWithEntities{peer->name()},
-						   tr::rich);
+				? tr::ax_DeveloperPopup(tr::now, lt_item, name, tr::rich)
+				: tr::ax_OfficialResourcePopup(
+					tr::now,
+					lt_item,
+					name,
+					tr::rich);
 		} else if (isSupporter) {
-			text = tr::ax_SupporterPopup(
-				tr::now,
-				lt_item,
-				TextWithEntities{peer->name()},
-				tr::rich);
+			text = tr::ax_SupporterPopup(tr::now, lt_item, name, tr::rich);
 		} else {
 			return;
 		}
@@ -308,8 +342,7 @@ void readMentions(base::weak_ptr<Data::Thread> weakThread) {
 		MTP_flags(rootId ? Flag::f_top_msg_id : Flag()),
 		peer->input(),
 		MTP_int(rootId)
-	)).done([=](const MTPmessages_AffectedHistory &result)
-	{
+	)).done([=](const MTPmessages_AffectedHistory &result) {
 		const auto offset = peer->session().api().applyAffectedHistory(
 			peer,
 			result);
@@ -332,46 +365,35 @@ void readReactions(base::weak_ptr<Data::Thread> weakThread) {
 	const auto rootId = topic ? topic->rootId() : 0;
 	using Flag = MTPmessages_ReadReactions::Flag;
 	peer->session().api().request(MTPmessages_ReadReactions(
-		MTP_flags(rootId ? Flag::f_top_msg_id : Flag(0)),
+		MTP_flags((rootId ? Flag::f_top_msg_id : Flag(0))
+			| (sublist ? Flag::f_saved_peer_id : Flag(0))),
 		peer->input(),
 		MTP_int(rootId),
 		sublist ? sublist->sublistPeer()->input() : MTPInputPeer()
-	)).done([=](const MTPmessages_AffectedHistory &result)
-	{
+	)).done([=](const MTPmessages_AffectedHistory &result) {
 		const auto offset = peer->session().api().applyAffectedHistory(
 			peer,
 			result);
 		if (offset > 0) {
 			readReactions(weakThread);
 		} else {
-			peer->owner().history(peer)->clearUnreadReactionsFor(rootId, sublist);
+			peer->owner().history(peer)->clearUnreadReactionsFor(
+				rootId,
+				sublist);
 		}
 	}).send();
 }
 
 void MarkAsReadThread(not_null<Data::Thread*> thread) {
-	const auto readHistoryNative = [&](const not_null<History*> history)
-	{
+	const auto readHistoryNative = [&](not_null<History*> history) {
 		history->owner().histories().readInbox(history);
-	};
-	const auto sendReadMentions = [=](
-		const not_null<Data::Thread*> threadInner)
-	{
-		readMentions(base::make_weak(threadInner));
-	};
-	const auto sendReadReactions = [=](
-		const not_null<Data::Thread*> threadInner)
-	{
-		readReactions(base::make_weak(threadInner));
 	};
 
 	if (thread->chatListBadgesState().unread) {
 		if (const auto forum = thread->asForum()) {
-			forum->enumerateTopics([](
-				not_null<Data::ForumTopic*> topic)
-				{
-					MarkAsReadThread(topic);
-				});
+			forum->enumerateTopics([](not_null<Data::ForumTopic*> topic) {
+				MarkAsReadThread(topic);
+			});
 		} else if (const auto topic = thread->asTopic()) {
 			topic->readTillEnd();
 		} else if (const auto history = thread->asHistory()) {
@@ -383,11 +405,11 @@ void MarkAsReadThread(not_null<Data::Thread*> thread) {
 	}
 
 	if (thread->unreadMentions().has()) {
-		sendReadMentions(thread);
+		readMentions(base::make_weak(thread));
 	}
 
 	if (thread->unreadReactions().has()) {
-		sendReadReactions(thread);
+		readReactions(base::make_weak(thread));
 	}
 
 	AxWorker::markAsOnline(&thread->session());
@@ -397,29 +419,32 @@ void readHistory(not_null<HistoryItem*> message) {
 	const auto history = message->history();
 	const auto tillId = message->id;
 
-	history->session().data().histories()
-		.sendRequest(history,
-					 Data::Histories::RequestType::ReadInbox,
-					 [=](Fn<void()> finish)
-					 {
-						 if (const auto channel = history->peer->asChannel()) {
-							 return history->session().api().request(MTPchannels_ReadHistory(
-								 channel->inputChannel(),
-								 MTP_int(tillId)
-							 )).done([=] { AxWorker::markAsOnline(&history->session()); }).send();
-						 }
+	history->session().data().histories().sendRequest(
+		history,
+		Data::Histories::RequestType::ReadInbox,
+		[=](Fn<void()> finish) {
+			auto &api = history->session().api();
+			if (const auto channel = history->peer->asChannel()) {
+				return api.request(MTPchannels_ReadHistory(
+					channel->inputChannel(),
+					MTP_int(tillId)
+				)).done([=] {
+					AxWorker::markAsOnline(&history->session());
+					finish();
+				}).fail(finish).send();
+			}
 
-						 return history->session().api().request(MTPmessages_ReadHistory(
-							 history->peer->input(),
-							 MTP_int(tillId)
-						 )).done([=](const MTPmessages_AffectedMessages &result)
-						 {
-							 history->session().api().applyAffectedMessages(history->peer, result);
-							 AxWorker::markAsOnline(&history->session());
-						 }).fail([=]
-						 {
-						 }).send();
-					 });
+			return api.request(MTPmessages_ReadHistory(
+				history->peer->input(),
+				MTP_int(tillId)
+			)).done([=](const MTPmessages_AffectedMessages &result) {
+				history->session().api().applyAffectedMessages(
+					history->peer,
+					result);
+				AxWorker::markAsOnline(&history->session());
+				finish();
+			}).fail(finish).send();
+		});
 
 	if (history->unreadMentions().has()) {
 		readMentions(history->asThread());
@@ -440,48 +465,38 @@ void markReadAfterAction(not_null<History*> history) {
 	}
 }
 
-QString formatTTL(int time, bool isDoc) {
-	if (time == 0x7FFFFFFF) {
-		return isDoc ? tr::ax_OnePlayTTL(tr::now) : tr::ax_OneViewTTL(tr::now);
-	}
-
-	return QString("%1s").arg(time);
-}
-
 QString getDCName(int dc) {
-	const auto getName = [=]
-	{
+	const auto name = [&] {
 		switch (dc) {
-			case 1:
-			case 3: return "Miami FL, USA";
-			case 2:
-			case 4: return "Amsterdam, NL";
-			case 5: return "Singapore, SG";
-			default: return "UNKNOWN";
+		case 1:
+		case 3: return u"Miami FL, USA"_q;
+		case 2:
+		case 4: return u"Amsterdam, NL"_q;
+		case 5: return u"Singapore, SG"_q;
 		}
+		return u"UNKNOWN"_q;
 	};
 
 	if (dc < 1) {
-		return {"DC_UNKNOWN"};
+		return u"DC_UNKNOWN"_q;
 	}
 
-	return QString("DC%1, %2").arg(dc).arg(getName());
+	return u"DC%1, %2"_q.arg(dc).arg(name());
 }
 
 QString getLocalizedAt() {
-	static const auto val = tr::lng_mediaview_date_time(
+	return tr::lng_mediaview_date_time(
 		tr::now,
 		lt_date,
-		"",
+		QString(),
 		lt_time,
-		"");
-	return val;
+		QString());
 }
 
 QString formatDateTime(const QDateTime &date) {
 	const auto locale = QLocale::system();
 	const auto datePart = locale.toString(date.date(), QLocale::ShortFormat);
-	const auto timePart = locale.toString(date, "HH:mm:ss");
+	const auto timePart = locale.toString(date, u"HH:mm:ss"_q);
 
 	return datePart + getLocalizedAt() + timePart;
 }
@@ -489,20 +504,17 @@ QString formatDateTime(const QDateTime &date) {
 QString formatMessageTime(const QTime &time) {
 	const auto &settings = AxSettings::getInstance();
 
-	const auto format =
-		settings.showMessageSeconds()
-			? (QLocale().timeFormat(QLocale::ShortFormat).contains("AP")
-				   ? "h:mm:ss AP"
-				   : "HH:mm:ss")
-			: QLocale().timeFormat(QLocale::ShortFormat);
+	const auto shortFormat = QLocale().timeFormat(QLocale::ShortFormat);
+	const auto format = !settings.showMessageSeconds()
+		? shortFormat
+		: shortFormat.contains(u"AP"_q)
+		? u"h:mm:ss AP"_q
+		: u"HH:mm:ss"_q;
 
-	return QLocale().toString(
-		time,
-		format
-	);
+	return QLocale().toString(time, format);
 }
 
-int getMediaSizeBytes(not_null<HistoryItem*> message) {
+int64 getMediaSizeBytes(not_null<HistoryItem*> message) {
 	if (!message->media()) {
 		return -1;
 	}
@@ -512,7 +524,7 @@ int getMediaSizeBytes(not_null<HistoryItem*> message) {
 	const auto document = media->document();
 	const auto photo = media->photo();
 
-	int64 size = -1;
+	auto size = int64(-1);
 	if (document) {
 		// any file
 		size = document->size;
@@ -564,10 +576,10 @@ QString getMediaMime(not_null<HistoryItem*> message) {
 		return document->mimeString();
 	} else if (photo && photo->hasVideo()) {
 		// video
-		return "video/mp4";
+		return u"video/mp4"_q;
 	} else if (photo && !photo->hasVideo()) {
 		// photo
-		return "image/jpeg";
+		return u"image/jpeg"_q;
 	}
 
 	return {};
@@ -597,13 +609,12 @@ QString getMediaResolution(not_null<HistoryItem*> message) {
 	const auto document = media->document();
 	const auto photo = media->photo();
 
-	const auto formatQSize = [=](QSize size)
-	{
+	const auto formatQSize = [=](QSize size) {
 		if (size.isNull() || size.isEmpty() || !size.isValid()) {
 			return QString();
 		}
 
-		return QString("%1x%2").arg(size.width()).arg(size.height());
+		return u"%1x%2"_q.arg(size.width()).arg(size.height());
 	};
 
 	if (document) {
@@ -616,7 +627,7 @@ QString getMediaResolution(not_null<HistoryItem*> message) {
 		if (!result.has_value()) {
 			result = photo->size(Data::PhotoSize::Thumbnail);
 		}
-		return result.has_value() ? formatQSize(result.value()) : QString();
+		return result ? formatQSize(*result) : QString();
 	}
 
 	return {};
@@ -641,6 +652,127 @@ QString getMediaDC(not_null<HistoryItem*> message) {
 	return {};
 }
 
+QString getMediaBitrate(not_null<HistoryItem*> message) {
+	const auto document = message->media()
+		? message->media()->document()
+		: nullptr;
+	const auto duration = document ? document->duration() : crl::time(0);
+	if (duration <= 0 || document->size <= 0) {
+		return {};
+	}
+	return u"%1 kbps"_q.arg(document->size * 8 / duration);
+}
+
+void requestMediaDetails(
+		not_null<HistoryItem*> message,
+		not_null<Ui::RpWidget*> owner,
+		Fn<void(AxMetadata::MediaDetails)> done) {
+	using Parser = AxMetadata::MediaDetails(*)(const QByteArray&);
+	const auto guard = QPointer<QObject>(owner.get());
+	const auto finish = [=](AxMetadata::MediaDetails details) {
+		crl::on_main(guard, [=] { done(details); });
+	};
+	const auto media = message->media();
+	const auto photo = media ? media->photo() : nullptr;
+	const auto document = media ? media->document() : nullptr;
+	if (photo) {
+		const auto view = photo->activeMediaView();
+		const auto bytes = view
+			? view->imageBytes(Data::PhotoSize::Large)
+			: QByteArray();
+		if (!bytes.isEmpty()) {
+			crl::async([=] {
+				finish({ .platform = AxMetadata::ParsePhoto(bytes).platform });
+			});
+		}
+		return;
+	}
+	const auto parse = !document
+		? Parser(nullptr)
+		: document->isVoiceMessage()
+		? &AxMetadata::ParseVoice
+		: document->isVideoMessage()
+		? &AxMetadata::ParseRoundVideo
+		: document->isImage()
+		? &AxMetadata::ParsePhoto
+		: nullptr;
+	if (!parse) {
+		return;
+	}
+	const auto view = document->activeMediaView();
+	const auto bytes = view ? view->bytes() : QByteArray();
+	const auto path = bytes.isEmpty() ? document->filepath(true) : QString();
+	if (!bytes.isEmpty()) {
+		crl::async([=] { finish(parse(bytes)); });
+	} else if (!path.isEmpty()) {
+		crl::async([=] {
+			auto file = QFile(path);
+			const auto size = file.size();
+			const auto mapped = file.open(QIODevice::ReadOnly)
+				? file.map(0, size)
+				: nullptr;
+			if (mapped) {
+				finish(parse(QByteArray::fromRawData(
+					reinterpret_cast<const char*>(mapped),
+					size)));
+			}
+		});
+	} else {
+		const auto size = document->size;
+		const auto found = std::make_shared<std::atomic<bool>>(false);
+		const auto first = [=](AxMetadata::MediaDetails details) {
+			if ((!details.platform.isEmpty() || details.location)
+				&& !found->exchange(true)) {
+				finish(std::move(details));
+			}
+		};
+		document->owner().cache().get(
+			document->cacheKey(),
+			[=](QByteArray &&data) { first(parse(data)); });
+		const auto key = document->bigFileBaseCacheKey();
+		if (key.valid()) {
+			document->owner().cacheBigFile().get(key, [=](QByteArray &&slice) {
+				first(parse(StreamedPrefix(slice, size)));
+			});
+		}
+		auto reader = document->owner().streaming().sharedReader(
+			document,
+			message->fullId(),
+			true);
+		if (!reader || !reader->fullInCache()) {
+			return;
+		}
+		const auto loader = owner->lifetime().make_state<
+			Storage::StreamedFileDownloader>(
+				&document->session(),
+				document->id,
+				document->getDC(),
+				Data::FileOrigin(message->fullId()),
+				document->cacheKey(),
+				document->mediaKey(),
+				std::move(reader),
+				QString(),
+				size,
+				(document->isVoiceMessage()
+					? AudioFileLocation
+					: VideoFileLocation),
+				(document->saveToCache()
+					? LoadToCacheAsWell
+					: LoadToFileOnly),
+				LoadFromCloudOrLocal,
+				false,
+				document->cacheTag());
+		loader->updates(
+		) | rpl::on_next_error_done([] {
+		}, [](FileLoader::Error) {
+		}, [=] {
+			const auto data = loader->bytes();
+			crl::async([=] { first(parse(data)); });
+		}, owner->lifetime());
+		loader->start();
+	}
+}
+
 QString getPeerDC(not_null<PeerData*> peer) {
 	if (const auto statsDcId = peer->owner().statsDcId(peer)) {
 		return getDCName(statsDcId);
@@ -649,34 +781,28 @@ QString getPeerDC(not_null<PeerData*> peer) {
 	if (peer->hasUserpic()) {
 		const auto dc = v::match(
 			peer->userpicLocation().file().data,
-			[&](const StorageFileLocation &data)
-			{
+			[&](const StorageFileLocation &data) {
 				return data.dcId();
 			},
-			[&](const WebFileLocation &)
-			{
+			[&](const WebFileLocation &) {
 				// should't happen, but still
 				// all webpages are on DC4
 				return 4;
 			},
-			[&](const GeoPointLocation &)
-			{
+			[&](const GeoPointLocation &) {
 				// shouldn't happen naturally
 				return 0;
 			},
-			[&](const AudioAlbumThumbLocation &)
-			{
+			[&](const AudioAlbumThumbLocation &) {
 				// shouldn't happen naturally
 				return 0;
 			},
-			[&](const PlainUrlLocation &)
-			{
+			[&](const PlainUrlLocation &) {
 				// should't happen, but still
 				// all webpages are on DC4
 				return 4;
 			},
-			[&](const InMemoryLocation &)
-			{
+			[&](const InMemoryLocation &) {
 				// shouldn't happen naturally
 				return 0;
 			});
@@ -690,9 +816,8 @@ QString getPeerDC(not_null<PeerData*> peer) {
 }
 
 int getScheduleTime(int64 sumSize) {
-	auto time = 12;
-	time += (int) std::ceil(std::max(6.0, std::ceil(sumSize / 1024.0 / 1024.0 * 0.7))) + 1;
-	return time;
+	const auto megabytes = sumSize / 1024.0 / 1024.0;
+	return 12 + int(std::max(6.0, std::ceil(megabytes * 0.7))) + 1;
 }
 
 bool isMessageSavable(const not_null<HistoryItem*> item) {
@@ -703,21 +828,21 @@ bool isMessageSavable(const not_null<HistoryItem*> item) {
 	}
 
 	if (const auto possiblyBot = item->history()->peer->asUser()) {
-		return !possiblyBot->isBot() || (settings.saveForBots() && possiblyBot->isBot());
+		return !possiblyBot->isBot() || settings.saveForBots();
 	}
 	return true;
 }
 
-void processMessageDelete(not_null<HistoryItem*> item) {
+bool SaveDeletedMessage(not_null<HistoryItem*> item) {
 	if (!isMessageSavable(item)) {
-		item->destroy();
-	} else {
-		if (item->ttlDestroyAt() > 0) {
-			item->applyTTL(0);
-		}
-		item->setDeleted();
-		AxMessages::addDeletedMessage(item);
+		return false;
 	}
+	if (item->ttlDestroyAt() > 0) {
+		item->applyTTL(0);
+	}
+	item->setDeleted();
+	AxMessages::addDeletedMessage(item);
+	return true;
 }
 
 void resolvePeer(
@@ -730,7 +855,9 @@ void resolvePeer(
 		callback(QString(), nullptr);
 		return;
 	}
-	normalized = normalized.startsWith("@") ? normalized.mid(1) : normalized;
+	if (normalized.startsWith(u'@')) {
+		normalized = normalized.mid(1);
+	}
 
 	if (normalized.isEmpty()) {
 		callback(QString(), nullptr);
@@ -741,34 +868,33 @@ void resolvePeer(
 		MTP_flags(0),
 		MTP_string(normalized),
 		MTP_string()
-	)).done([=](const MTPcontacts_ResolvedPeer &result)
-	{
-		Expects(result.type() == mtpc_contacts_resolvedPeer);
-
-		auto &data = result.c_contacts_resolvedPeer();
+	)).done([=](const MTPcontacts_ResolvedPeer &result) {
+		const auto &data = result.data();
 		session->data().processUsers(data.vusers());
 		session->data().processChats(data.vchats());
-		if (const auto peer = session->data().peerLoaded(peerFromMTP(data.vpeer()))) {
-			if (QString::number(peer->id.value & PeerId::kChatTypeMask) == peerId) {
-				callback(normalized, peer);
-				return;
-			}
+		const auto peer = session->data().peerLoaded(
+			peerFromMTP(data.vpeer()));
+		if (peer && QString::number(getBareID(peer)) == peerId) {
+			callback(normalized, peer);
+			return;
 		}
 
 		callback(normalized, nullptr);
-	}).fail([=]
-	{
+	}).fail([=] {
 		callback(QString(), nullptr);
 	}).send();
 }
 
-void searchPeerInner(const QString &peerId, Main::Session *session, const UsernameResolverCallback &callback) {
+void searchPeerInner(
+		const QString &peerId,
+		Main::Session *session,
+		const UsernameResolverCallback &callback) {
 	if (!session) {
 		callback(QString(), nullptr);
 		return;
 	}
 
-	const auto bot = session->data().userLoaded(usernameResolverBotId);
+	const auto bot = session->data().userLoaded(kUsernameResolverBotId);
 	if (!bot) {
 		callback(QString(), nullptr);
 		return;
@@ -780,78 +906,29 @@ void searchPeerInner(const QString &peerId, Main::Session *session, const Userna
 		MTP_inputPeerEmpty(),
 		MTPInputGeoPoint(),
 		MTP_string(peerId),
-		MTP_string("")
-	)).done([=](const MTPmessages_BotResults &result)
-	{
-		if (result.type() != mtpc_messages_botResults) {
-			callback(QString(), nullptr);
-			return;
-		}
-		auto &d = result.c_messages_botResults();
-		session->data().processUsers(d.vusers());
+		MTP_string()
+	)).done([=](const MTPmessages_BotResults &result) {
+		const auto &data = result.data();
+		session->data().processUsers(data.vusers());
 
-		auto &v = d.vresults().v;
-
-		for (const auto &res : v) {
-			const auto message = res.match(
-				[&](const MTPDbotInlineResult &data)
-				{
-					return &data.vsend_message();
-				},
-				[&](const MTPDbotInlineMediaResult &data)
-				{
-					return &data.vsend_message();
-				});
-
-			const auto text = message->match(
-				[&](const MTPDbotInlineMessageMediaAuto &data)
-				{
-					return QString();
-				},
-				[&](const MTPDbotInlineMessageText &data)
-				{
-					return qs(data.vmessage());
-				},
-				[&](const MTPDbotInlineMessageMediaGeo &data)
-				{
-					return QString();
-				},
-				[&](const MTPDbotInlineMessageMediaVenue &data)
-				{
-					return QString();
-				},
-				[&](const MTPDbotInlineMessageMediaContact &data)
-				{
-					return QString();
-				},
-				[&](const MTPDbotInlineMessageMediaInvoice &data)
-				{
-					return QString();
-				},
-				[&](const MTPDbotInlineMessageMediaWebPage &data)
-				{
-					return QString();
-				},
-				[&](const MTPDbotInlineMessageRichMessage &data)
-				{
-					return QString();
-				});
-
-			if (text.isEmpty() || text.contains(usernameResolverEmpty)) {
+		for (const auto &item : data.vresults().v) {
+			const auto text = BotResultText(item);
+			if (text.isEmpty() || text.contains(kUsernameResolverEmpty)) {
 				continue;
 			}
 
-			QString id; // 🆔
-			QString title; // 🏷
-			QString username; // 📧
+			auto id = QString(); // 🆔
+			auto title = QString(); // 🏷
+			auto username = QString(); // 📧
 
-			for (auto &line : text.split('\n')) {
-				if (line.startsWith("🆔")) {
-					id = line.mid(line.indexOf(": ") + 2).trimmed();
-				} else if (line.startsWith("🏷")) {
-					title = line.mid(line.indexOf(": ") + 2);
-				} else if (line.startsWith("📧")) {
-					username = line.mid(line.indexOf(": ") + 2);
+			for (const auto &line : text.split('\n')) {
+				const auto value = line.mid(line.indexOf(u": "_q) + 2);
+				if (line.startsWith(u"🆔"_q)) {
+					id = value.trimmed();
+				} else if (line.startsWith(u"🏷"_q)) {
+					title = value;
+				} else if (line.startsWith(u"📧"_q)) {
+					username = value;
 				}
 			}
 
@@ -859,7 +936,7 @@ void searchPeerInner(const QString &peerId, Main::Session *session, const Userna
 				continue;
 			}
 
-			if (id.startsWith("-100")) {
+			if (id.startsWith(u"-100"_q)) {
 				id = id.mid(4);
 			}
 
@@ -868,10 +945,9 @@ void searchPeerInner(const QString &peerId, Main::Session *session, const Userna
 					id,
 					username,
 					session,
-					[=](const QString &titleInner, PeerData *data)
-					{
-						if (data) {
-							callback(titleInner, data);
+					[=](const QString &titleInner, PeerData *peer) {
+						if (peer) {
+							callback(titleInner, peer);
 						} else {
 							callback(title, nullptr);
 						}
@@ -886,8 +962,7 @@ void searchPeerInner(const QString &peerId, Main::Session *session, const Userna
 		}
 
 		callback(QString(), nullptr);
-	}).fail([=]
-	{
+	}).fail([=] {
 		callback(QString(), nullptr);
 	}).handleAllErrors().send();
 }
@@ -899,12 +974,12 @@ void searchPeer(const QString &peerId, Main::Session *session, const UsernameRes
 		return;
 	}
 
-	if (session->data().userLoaded(usernameResolverBotId)) {
+	if (session->data().userLoaded(kUsernameResolverBotId)) {
 		searchPeerInner(peerId, session, callback);
 	} else {
 		resolvePeer(
-			QString::number(usernameResolverBotId),
-			usernameResolverBotUsername,
+			QString::number(kUsernameResolverBotId),
+			kUsernameResolverBotUsername,
 			session,
 			[=](const QString &title, PeerData *data)
 			{
@@ -913,7 +988,10 @@ void searchPeer(const QString &peerId, Main::Session *session, const UsernameRes
 	}*/
 }
 
-void searchUserById(ID userId, Main::Session *session, const UsernameResolverCallback &callback) {
+void searchUserById(
+		ID userId,
+		Main::Session *session,
+		const UsernameResolverCallback &callback) {
 	if (userId == 0 || !session) {
 		callback(QString(), nullptr);
 		return;
@@ -927,10 +1005,9 @@ void searchUserById(ID userId, Main::Session *session, const UsernameResolverCal
 	searchPeer(
 		QString::number(userId),
 		session,
-		[=](const QString &title, PeerData *data)
-		{
-			if (data) {
-				if (const auto user = data->asUser(); user->accessHash()) {
+		[=](const QString &title, PeerData *data) {
+			if (const auto user = data ? data->asUser() : nullptr) {
+				if (user->accessHash()) {
 					callback(title, user);
 					return;
 				}
@@ -939,7 +1016,10 @@ void searchUserById(ID userId, Main::Session *session, const UsernameResolverCal
 		});
 }
 
-void searchChatById(ID chatId, Main::Session *session, const UsernameResolverCallback &callback) {
+void searchChatById(
+		ID chatId,
+		Main::Session *session,
+		const UsernameResolverCallback &callback) {
 	if (chatId == 0 || !session) {
 		callback(QString(), nullptr);
 		return;
@@ -956,10 +1036,9 @@ void searchChatById(ID chatId, Main::Session *session, const UsernameResolverCal
 	}
 
 	searchPeer(
-		QString("-100") + QString::number(chatId),
+		u"-100"_q + QString::number(chatId),
 		session,
-		[=](const QString &title, PeerData *data)
-		{
+		[=](const QString &title, PeerData *data) {
 			if (data && (data->isChat() || data->isChannel())) {
 				callback(title, data);
 			} else {
@@ -982,9 +1061,9 @@ ID getUserIdFromPackId(uint64 id) {
 }
 
 TextWithTags extractText(not_null<HistoryItem*> item) {
-	TextWithTags result;
+	auto result = TextWithTags();
 
-	QString text;
+	auto text = QString();
 	if (const auto media = item->media()) {
 		if (const auto poll = media->poll()) {
 			text.append("\xF0\x9F\x93\x8A ") // 📊
@@ -995,21 +1074,24 @@ TextWithTags extractText(not_null<HistoryItem*> item) {
 		}
 	}
 
-	result.tags = TextUtilities::ConvertEntitiesToTextTags(item->originalText().entities);
+	result.tags = TextUtilities::ConvertEntitiesToTextTags(
+		item->originalText().entities);
 	result.text = text.isEmpty() ? item->originalText().text : text;
 	return result;
 }
 
 bool mediaDownloadable(const Data::Media *media) {
-	if (!media
-		|| media->webpage() || media->poll() || media->game()
-		|| media->invoice() || media->location() || media->paper()
-		|| media->giveawayStart() || media->giveawayResults()
-		|| media->sharedContact() || media->call()
-	) {
-		return false;
-	}
-	return true;
+	return media
+		&& !media->webpage()
+		&& !media->poll()
+		&& !media->game()
+		&& !media->invoice()
+		&& !media->location()
+		&& !media->paper()
+		&& !media->giveawayStart()
+		&& !media->giveawayResults()
+		&& !media->sharedContact()
+		&& !media->call();
 }
 
 static bool prependPseudoReplyImpl(
@@ -1030,7 +1112,9 @@ static bool prependPseudoReplyImpl(
 		}
 		return text.left(maxLength - 1) + QChar(8230); // …
 	};
-	const auto shiftEntities = [&](QVector<TextWithTags::Tag> &tags, int offset) {
+	const auto shiftEntities = [&](
+			QVector<TextWithTags::Tag> &tags,
+			int offset) {
 		if (tags.isEmpty() || !offset) {
 			return;
 		}
@@ -1041,12 +1125,15 @@ static bool prependPseudoReplyImpl(
 
 	const auto from = replyItem->from();
 	auto name = QString();
-	if (!history->peer->isUser() || replyItem->history()->peer != history->peer) {
+	if (!history->peer->isUser()
+		|| replyItem->history()->peer != history->peer) {
 		name = from->name();
 	}
 
 	auto msgText = !replyTo.quote.empty()
 		? replyTo.quote.text
+		: (replyTo.richQuote && !replyTo.richQuote->text.empty())
+		? replyTo.richQuote->text.text
 		: replyItem->originalText().text;
 	if (msgText.isEmpty()) {
 		msgText = replyItem->notificationText().text;
@@ -1055,18 +1142,19 @@ static bool prependPseudoReplyImpl(
 
 	const auto prefix = name.isEmpty()
 		? shortifiedText
-		: (name + "\n" + shortifiedText);
+		: (name + u'\n' + shortifiedText);
 
 	if (textWithTags.empty()) {
 		textWithTags.text = prefix;
 	} else {
-		textWithTags.text.prepend(prefix + "\n");
+		textWithTags.text.prepend(prefix + u'\n');
 	}
-	const auto prefixLength = prefix.length() + (textWithTags.text.length() > prefix.length() ? 1 : 0);
+	const auto prefixLength = prefix.length()
+		+ ((textWithTags.text.length() > prefix.length()) ? 1 : 0);
 
 	shiftEntities(textWithTags.tags, prefixLength);
 
-	EntitiesInText newEntities;
+	auto newEntities = EntitiesInText();
 	const auto nameLength = int(name.length());
 
 	newEntities.push_back(EntityInText{
@@ -1086,7 +1174,7 @@ static bool prependPseudoReplyImpl(
 
 		if (const auto user = from->asUser()) {
 			if (const auto accessHash = user->accessHash()) {
-				const auto mentionData = QStringLiteral("%1.%2:%3")
+				const auto mentionData = u"%1.%2:%3"_q
 					.arg(user->id.value)
 					.arg(accessHash)
 					.arg(session->userId().bare);
@@ -1126,13 +1214,36 @@ bool prependPseudoReply(
 	return prependPseudoReplyImpl(session, history, caption, replyTo);
 }
 
-TextWithEntities reverseLocalPremiumEmoji(const TextWithEntities &text, not_null<History *> history, bool isForQuote) {
+void prependAlbumPseudoReply(
+		not_null<History*> history,
+		Ui::PreparedList &list,
+		FullReplyTo replyTo) {
+	if (list.files.empty()) {
+		return;
+	}
+	const auto i = ranges::find_if(list.files, [](const auto &file) {
+		return !file.caption.empty();
+	});
+	auto &carrier = (i != end(list.files)) ? *i : list.files.front();
+	prependPseudoReplyImpl(
+		&history->session(),
+		history,
+		carrier.caption,
+		replyTo);
+}
+
+TextWithEntities reverseLocalPremiumEmoji(
+		const TextWithEntities &text,
+		not_null<History*> history,
+		bool isForQuote) {
 	if (text.empty()) {
 		return text;
 	}
 
 	const auto channel = history->peer->asChannel();
-	const auto hasCustomEmoji = channel && channel->mgInfo && channel->mgInfo->emojiSet.id;
+	const auto hasCustomEmoji = channel
+		&& channel->mgInfo
+		&& channel->mgInfo->emojiSet.id;
 	const auto sets = hasCustomEmoji && channel
 		? &channel->owner().stickers().sets()
 		: nullptr;
@@ -1141,8 +1252,7 @@ TextWithEntities reverseLocalPremiumEmoji(const TextWithEntities &text, not_null
 		: decltype(sets->cend()){};
 	const auto premium = (history->owner().session().user()->flags()
 		& UserDataFlag::Premium);
-	const auto emojiAllowed = [=](const EntityInText& entity)
-	{
+	const auto emojiAllowed = [=](const EntityInText &entity) {
 		if (!sets || set == sets->cend()) {
 			return false;
 		}
@@ -1168,7 +1278,9 @@ TextWithEntities reverseLocalPremiumEmoji(const TextWithEntities &text, not_null
 		}
 		const auto shouldConvert = entity.isLocal()
 			? (isForQuote
-				|| (!history->peer->isSelf() && !premium && !emojiAllowed(entity)))
+				|| (!history->peer->isSelf()
+					&& !premium
+					&& !emojiAllowed(entity)))
 			: (!isForQuote
 				&& !history->peer->isSelf()
 				&& !premium
@@ -1186,7 +1298,7 @@ TextWithEntities reverseLocalPremiumEmoji(const TextWithEntities &text, not_null
 
 void applyLocalPremiumEmoji(TextWithEntities &text) {
 	static const auto kLocalPremiumEmojiRegex = QRegularExpression(
-		QStringLiteral("^tg://emoji\\?id=(\\d+)$"));
+		u"^tg://emoji\\?id=(\\d+)$"_q);
 
 	for (auto &entity : text.entities) {
 		if (entity.type() == EntityType::CustomUrl) {
@@ -1223,16 +1335,13 @@ template<typename T>
 PeerData *getPeerFromDialogId(T id) {
 	for (const auto &[index, account] : Core::App().domain().accounts()) {
 		if (const auto session = account->maybeSession()) {
-			PeerData *from = session->data().userLoaded(id);
-			if (!from) {
-				from = session->data().channelLoaded(id);
-			}
-			if (!from) {
-				from = reinterpret_cast<PeerData*>(session->data().chatLoaded(id));
-			}
-
-			if (from) {
-				return from;
+			const auto &data = session->data();
+			if (const auto user = data.userLoaded(id)) {
+				return user;
+			} else if (const auto channel = data.channelLoaded(id)) {
+				return channel;
+			} else if (const auto chat = data.chatLoaded(id)) {
+				return chat;
 			}
 		}
 	}
@@ -1258,18 +1367,15 @@ QString filterZalgo(const QString &text) {
 		return text;
 	}
 
-	QString output;
+	auto output = QString();
 	output.reserve(text.length());
-	int lastEnd = 0;
+	auto lastEnd = qsizetype(0);
 
 	auto it = regex.globalMatch(text);
 	while (it.hasNext()) {
 		match = it.next();
 		output.append(text.mid(lastEnd, match.capturedStart() - lastEnd));
-		const int matchLength = match.capturedLength();
-		for (int i = 0; i < matchLength; i++) {
-			output.append(QChar(0x2060));
-		}
+		output.append(QString(match.capturedLength(), QChar(0x2060)));
 		lastEnd = match.capturedEnd();
 	}
 	output.append(text.mid(lastEnd));
@@ -1277,18 +1383,71 @@ QString filterZalgo(const QString &text) {
 	return output;
 }
 
+namespace {
+
+[[nodiscard]] TextWithEntities RegistrationDateText(
+		const QString &flag,
+		bool isSelf,
+		const TextWithEntities &name,
+		const TextWithEntities &date) {
+	if (flag == u"EXACT"_q || flag == u"INTERPOLATED"_q) {
+		return isSelf
+			? tr::ax_CreationDateSelfApproximately(
+				tr::now,
+				lt_item,
+				date,
+				tr::rich)
+			: tr::ax_CreationDateUserApproximately(
+				tr::now,
+				lt_item1,
+				name,
+				lt_item2,
+				date,
+				tr::rich);
+	} else if (flag == u"LT"_q) {
+		return isSelf
+			? tr::ax_CreationDateSelfEarlier(
+				tr::now,
+				lt_item,
+				date,
+				tr::rich)
+			: tr::ax_CreationDateUserEarlier(
+				tr::now,
+				lt_item1,
+				name,
+				lt_item2,
+				date,
+				tr::rich);
+	} else if (flag == u"ET"_q) {
+		return isSelf
+			? tr::ax_CreationDateSelfLater(
+				tr::now,
+				lt_item,
+				date,
+				tr::rich)
+			: tr::ax_CreationDateUserLater(
+				tr::now,
+				lt_item1,
+				name,
+				lt_item2,
+				date,
+				tr::rich);
+	}
+	return tr::marked();
+}
+
 void getUserRegistrationDateInner(
-	not_null<UserData*> user,
-	ID botId,
-	Fn<void(TextWithEntities)> callback) {
+		not_null<UserData*> user,
+		ID botId,
+		Fn<void(TextWithEntities)> callback) {
 	const auto session = &user->session();
 	const auto userId = getBareID(user);
-	const auto userName = user->name();
+	const auto userName = tr::marked(user->name());
 	const auto isSelf = user->isSelf();
 
 	const auto bot = session->data().userLoaded(botId);
 	if (!bot) {
-		callback(TextWithEntities{});
+		callback(tr::marked());
 		return;
 	}
 
@@ -1297,68 +1456,15 @@ void getUserRegistrationDateInner(
 		bot->inputUser(),
 		MTP_inputPeerEmpty(),
 		MTPInputGeoPoint(),
-		MTP_string(qsl("regdate ") + QString::number(userId)),
-		MTP_string("")
-	)).done([=](const MTPmessages_BotResults &result)
-	{
-		TextWithEntities resultText;
+		MTP_string(u"regdate "_q + QString::number(userId)),
+		MTP_string()
+	)).done([=](const MTPmessages_BotResults &result) {
+		const auto &data = result.data();
+		session->data().processUsers(data.vusers());
 
-		if (result.type() != mtpc_messages_botResults) {
-			callback(resultText);
-			return;
-		}
-
-		auto &d = result.c_messages_botResults();
-		session->data().processUsers(d.vusers());
-
-		auto &v = d.vresults().v;
-
-		for (const auto &res : v) {
-			const auto message = res.match(
-				[&](const MTPDbotInlineResult &data)
-				{
-					return &data.vsend_message();
-				},
-				[&](const MTPDbotInlineMediaResult &data)
-				{
-					return &data.vsend_message();
-				});
-
-			const auto text = message->match(
-				[&](const MTPDbotInlineMessageMediaAuto &data)
-				{
-					return QString();
-				},
-				[&](const MTPDbotInlineMessageText &data)
-				{
-					return qs(data.vmessage());
-				},
-				[&](const MTPDbotInlineMessageMediaGeo &data)
-				{
-					return QString();
-				},
-				[&](const MTPDbotInlineMessageMediaVenue &data)
-				{
-					return QString();
-				},
-				[&](const MTPDbotInlineMessageMediaContact &data)
-				{
-					return QString();
-				},
-				[&](const MTPDbotInlineMessageMediaInvoice &data)
-				{
-					return QString();
-				},
-				[&](const MTPDbotInlineMessageMediaWebPage &data)
-				{
-					return QString();
-				},
-				[&](const MTPDbotInlineMessageRichMessage &data)
-				{
-					return QString();
-				});
-
-			if (text.isEmpty() || text == "failed") {
+		for (const auto &item : data.vresults().v) {
+			const auto text = BotResultText(item);
+			if (text.isEmpty() || text == u"failed"_q) {
 				continue;
 			}
 
@@ -1367,85 +1473,33 @@ void getUserRegistrationDateInner(
 				continue;
 			}
 
-			const auto obj = json.object();
-			const auto flag = obj["flag"].toString();
-			const auto date = obj["date"].toString();
-
-			const auto parsedDate = QDate::fromString(date, "dd.MM.yyyy");
-			const auto formattedDate = langDayOfMonthFull(parsedDate);
-
-			if (flag == "EXACT" || flag == "INTERPOLATED") {
-				if (!isSelf) {
-					resultText = tr::ax_CreationDateUserApproximately(
-						tr::now,
-						lt_item1,
-						TextWithEntities{userName},
-						lt_item2,
-						TextWithEntities{formattedDate},
-						tr::rich
-					);
-				} else {
-					resultText = tr::ax_CreationDateSelfApproximately(
-						tr::now,
-						lt_item,
-						TextWithEntities{formattedDate},
-						tr::rich
-					);
-				}
-			} else if (flag == "LT") {
-				if (!isSelf) {
-					resultText = tr::ax_CreationDateUserEarlier(
-						tr::now,
-						lt_item1,
-						TextWithEntities{userName},
-						lt_item2,
-						TextWithEntities{formattedDate},
-						tr::rich
-					);
-				} else {
-					resultText = tr::ax_CreationDateSelfEarlier(
-						tr::now,
-						lt_item,
-						TextWithEntities{formattedDate},
-						tr::rich
-					);
-				}
-			} else if (flag == "ET") {
-				if (!isSelf) {
-					resultText = tr::ax_CreationDateUserLater(
-						tr::now,
-						lt_item1,
-						TextWithEntities{userName},
-						lt_item2,
-						TextWithEntities{formattedDate},
-						tr::rich
-					);
-				} else {
-					resultText = tr::ax_CreationDateSelfLater(
-						tr::now,
-						lt_item,
-						TextWithEntities{formattedDate},
-						tr::rich
-					);
-				}
-			}
-			break;
+			const auto object = json.object();
+			const auto flag = object.value(u"flag"_q).toString();
+			const auto parsedDate = QDate::fromString(
+				object.value(u"date"_q).toString(),
+				u"dd.MM.yyyy"_q);
+			const auto date = tr::marked(langDayOfMonthFull(parsedDate));
+			callback(RegistrationDateText(flag, isSelf, userName, date));
+			return;
 		}
 
-		callback(resultText);
-	}).fail([=]
-	{
-		callback(TextWithEntities{});
+		callback(tr::marked());
+	}).fail([=] {
+		callback(tr::marked());
 	}).handleAllErrors().send();
 }
 
-void getUserRegistrationDate(not_null<UserData*> user, Fn<void(TextWithEntities)> callback) {
+void getUserRegistrationDate(
+		not_null<UserData*> user,
+		Fn<void(TextWithEntities)> callback) {
 	const auto session = &user->session();
 	const auto selfId = getDialogIdFromPeer(session->user());
 	const auto isSupporter = isSupporterPeer(selfId) || isAxPeer(selfId);
 
-	const auto botId = isSupporter ? regDateBotId : regDateBotFallbackId;
-	const auto botUsername = isSupporter ? regDateBotUsername : regDateBotFallbackUsername;
+	const auto botId = isSupporter ? kRegDateBotId : kRegDateBotFallbackId;
+	const auto botUsername = isSupporter
+		? kRegDateBotUsername
+		: kRegDateBotFallbackUsername;
 
 	if (session->data().userLoaded(botId)) {
 		getUserRegistrationDateInner(user, botId, callback);
@@ -1454,74 +1508,60 @@ void getUserRegistrationDate(not_null<UserData*> user, Fn<void(TextWithEntities)
 			QString::number(botId),
 			botUsername,
 			session,
-			[=](const QString &title, PeerData *data)
-			{
+			[=](const QString &, PeerData *) {
 				getUserRegistrationDateInner(user, botId, callback);
 			});
 	}
 }
 
-void getChannelJoinOrCreateDate(not_null<ChannelData*> channel, Fn<void(TextWithEntities)> callback) {
-	TextWithEntities result;
-
-	if (channel->inviteDate) {
-		const auto formattedDate = langDayOfMonthFull(base::unixtime::parse(channel->inviteDate).date());
-		result = tr::ax_JoinDateChat(
+[[nodiscard]] TextWithEntities ChatDateText(
+		not_null<PeerData*> peer,
+		TimeId date,
+		bool joined) {
+	if (!date) {
+		return tr::marked();
+	}
+	const auto name = tr::marked(peer->name());
+	const auto formatted = tr::marked(
+		langDayOfMonthFull(base::unixtime::parse(date).date()));
+	return joined
+		? tr::ax_JoinDateChat(
 			tr::now,
 			lt_item1,
-			TextWithEntities{channel->name()},
+			name,
 			lt_item2,
-			TextWithEntities{formattedDate},
-			tr::rich
-		);
-	} else if (channel->date) {
-		const auto formattedDate = langDayOfMonthFull(base::unixtime::parse(channel->date).date());
-		result = tr::ax_CreationDateChat(
+			formatted,
+			tr::rich)
+		: tr::ax_CreationDateChat(
 			tr::now,
 			lt_item1,
-			TextWithEntities{channel->name()},
+			name,
 			lt_item2,
-			TextWithEntities{formattedDate},
-			tr::rich
-		);
-	}
-
-	if (callback) {
-		callback(result);
-	}
+			formatted,
+			tr::rich);
 }
 
-void getChatCreateDate(not_null<ChatData*> chat, Fn<void(TextWithEntities)> callback) {
-	TextWithEntities result;
+} // namespace
 
-	if (chat->date) {
-		const auto formattedDate = langDayOfMonthFull(base::unixtime::parse(chat->date).date());
-		result = tr::ax_CreationDateChat(
-			tr::now,
-			lt_item1,
-			TextWithEntities{chat->name()},
-			lt_item2,
-			TextWithEntities{formattedDate},
-			tr::rich
-		);
-	}
-
-	if (callback) {
-		callback(result);
-	}
-}
-
-void getRegistrationDate(not_null<PeerData*> peer, Fn<void(TextWithEntities)> callback) {
-	if (const auto user = peer->asUser()) {
+void getRegistrationDate(
+		not_null<PeerData*> peer,
+		Fn<void(TextWithEntities)> callback) {
+	if (!callback) {
+		return;
+	} else if (const auto user = peer->asUser()) {
+		if (AxSettings::getInstance().reduceNetworkActivity()) {
+			callback(tr::marked());
+			return;
+		}
 		getUserRegistrationDate(user, callback);
 	} else if (const auto channel = peer->asChannel()) {
-		getChannelJoinOrCreateDate(channel, callback);
+		callback(channel->inviteDate
+			? ChatDateText(channel, channel->inviteDate, true)
+			: ChatDateText(channel, channel->date, false));
 	} else if (const auto chat = peer->asChat()) {
-		getChatCreateDate(chat, callback);
+		callback(ChatDateText(chat, chat->date, false));
 	} else {
-		if (callback) {
-			callback(TextWithEntities{});
-		}
+		callback(tr::marked());
 	}
 }
 
@@ -1560,6 +1600,9 @@ void applyGhostScheduling(
 		not_null<Main::Session*> session,
 		Api::SendOptions &options,
 		int delaySeconds) {
+	if (options.welcomeTemplate) {
+		return;
+	}
 	const auto &ghost = AxSettings::ghost(session);
 	if (ghost.isUseScheduledMessages() && !options.scheduled) {
 		const auto delay = Core::App().settings().proxy().isEnabled()
@@ -1567,4 +1610,22 @@ void applyGhostScheduling(
 			: delaySeconds;
 		options.scheduled = base::unixtime::now() + delay;
 	}
+}
+
+void applyGhostScheduling(
+		Api::SendAction &action,
+		const QString &text,
+		int delaySeconds) {
+	const auto history = action.history;
+	const auto session = &history->session();
+	const auto replyTo = action.replyTo.messageId
+		? session->data().message(action.replyTo.messageId)
+		: nullptr;
+	if ((replyTo && replyTo->isEphemeral())
+		|| session->ephemeralMessages().hasEphemeralCommand(
+			history->peer,
+			text)) {
+		return;
+	}
+	applyGhostScheduling(session, action.options, delaySeconds);
 }

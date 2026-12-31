@@ -13,6 +13,7 @@ infoProfilePersonalChannelPadding: margins(79px, 9px, 20px, 7px);
 infoProfileLabeledButtonQrRightSkip: 0px;
 infoIconInformation: icon {{ "info/info_information", infoIconFg }};
 infoIconAddMember: icon {{ "info/info_add_member", infoIconFg }};
+infoIconInviteToBot: icon {{ "info/info_add_member", lightButtonFg }};
 infoIconEmojiStatusAccess: icon {{ "menu/read_reactions", infoIconFg, point(4px, 4px) }};
 infoIconShare: icon {{ "info/info_share", infoIconFg }};
 infoIconEdit: icon {{ "info/info_edit", infoIconFg }};
@@ -44,6 +45,10 @@ infoMainButtonAttention: SettingsButton(infoMainButton) {
 	textFg: attentionButtonFg;
 	textFgOver: attentionButtonFgOver;
 }
+infoInviteToBotButton: SettingsButton(infoSharedMediaButton) {
+	textFg: lightButtonFg;
+	textFgOver: lightButtonFgOver;
+}
 infoBlockButtonSkip: 8px;
 infoSharedMediaCountButton: SettingsCountButton(managePeerButton) {
 	button: infoSharedMediaButton;
@@ -67,3 +72,35 @@ infoHoursOuter: RoundButton(defaultActiveButton) {
 infoHoursOuterMargin: margins(8px, 4px, 8px, 4px);
 infoHoursDaySkip: 6px;
 infoHoursArrowSize: 4px;
+
+infoAgentProviderIconSize: 24px;
+infoAgentProviderIconLeft: 24px;
+infoAgentProviderCheck: icon {{ "player/player_check", infoIconFg }};
+infoAgentAddProviderIcon: icon {{ "menu/edit_stars_add", infoIconFg, point(4px, 4px) }};
+infoAgentConnectBack: IconButton(boxTitleClose) {
+	icon: icon {{ "box_button_back", boxTitleCloseFg }};
+	iconOver: icon {{ "box_button_back", boxTitleCloseFgOver }};
+}
+infoAgentProviderBox: Box(defaultBox) {
+	buttonHeight: 0px;
+}
+infoAgentKeyBox: collectionEditBox;
+infoAgentKeyField: InputField(defaultInputField) {
+	textMargins: margins(0px, 10px, 0px, 2px);
+	placeholderFg: placeholderFg;
+	placeholderFgActive: placeholderFgActive;
+	placeholderFgError: placeholderFgActive;
+	placeholderScale: 0.;
+	placeholderFont: boxTextFont;
+	heightMin: 36px;
+}
+infoAgentKeyError: FlatLabel(defaultFlatLabel) {
+	textFg: attentionButtonFg;
+	style: boxTextStyle;
+}
+infoAgentConnectingLabel: FlatLabel(defaultFlatLabel) {
+	textFg: activeButtonFg;
+	style: semiboldTextStyle;
+}
+infoAgentConnectingSpinnerSize: 14px;
+infoAgentConnectingSkip: 6px;

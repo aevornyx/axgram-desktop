@@ -6,7 +6,6 @@
 // Распространяется по GNU GPL v3 — см. LICENSE и NOTICE.md.
 #include "ax/ui/message_history/history_item.h"
 
-#include "history/history_item.h"
 #include "api/api_text_entities.h"
 #include "ax/data/entities.h"
 #include "ax/data/media_storage.h"
@@ -16,14 +15,17 @@
 #include "core/application.h"
 #include "core/click_handler_types.h"
 #include "data/data_channel.h"
+#include "data/data_chat.h"
 #include "data/data_file_origin.h"
 #include "data/data_forum_topic.h"
 #include "data/data_session.h"
 #include "data/data_user.h"
-#include "history/history.h"
 #include "history/view/history_view_element.h"
-#include "ui/basic_click_handlers.h"
+#include "history/history.h"
+#include "history/history_item.h"
+#include "lang/lang_keys.h"
 #include "ui/text/text_utilities.h"
+#include "ui/basic_click_handlers.h"
 
 namespace MessageHistory {
 
@@ -68,15 +70,17 @@ void OwnedItem::clearView() {
 void GenerateItems(
 	not_null<HistoryView::ElementDelegate*> delegate,
 	not_null<History*> history,
-	AxMessageBase message,
+	const AxMessageBase &message,
 	Fn<void(OwnedItem item, TimeId sentDate, MsgId)> callback) {
-	PeerData *from = history->owner().userLoaded(message.fromId);
-	if (!from) {
-		from = history->owner().channelLoaded(message.fromId);
-	}
-	if (!from) {
-		from = reinterpret_cast<PeerData*>(history->owner().chatLoaded(message.fromId));
-	}
+	const auto owner = &history->owner();
+	const auto from = [&]() -> PeerData* {
+		if (const auto user = owner->userLoaded(message.fromId)) {
+			return user;
+		} else if (const auto channel = owner->channelLoaded(message.fromId)) {
+			return channel;
+		}
+		return owner->chatLoaded(message.fromId);
+	}();
 	const auto date = message.entityCreateDate;
 	const auto addPart = [&](
 		not_null<HistoryItem*> item,
@@ -86,9 +90,8 @@ void GenerateItems(
 		return callback(OwnedItem(delegate, item, message), sentDate, realId);
 	};
 
-	const auto makeSimpleTextMessage = [&](TextWithEntities &&text)
-	{
-		base::flags<MessageFlag> flags = MessageFlag::AdminLogEntry;
+	const auto makeSimpleTextMessage = [&](TextWithEntities &&text) {
+		auto flags = MessageFlags(MessageFlag::AdminLogEntry);
 		if (from) {
 			flags |= MessageFlag::HasFromId;
 		} else {
@@ -126,10 +129,12 @@ void GenerateItems(
 		addPart(makeSimpleTextMessage(std::move(text)), message.date);
 	};
 
-	const auto text = QString::fromStdString(message.text);
-	auto textAndEntities = Ui::Text::WithEntities(text);
-	const auto entities = AxMapper::deserializeTextWithEntities(message.textEntities);
-	textAndEntities.entities = Api::EntitiesFromMTP(&history->session(), entities.v);
+	auto textAndEntities = tr::marked(QString::fromStdString(message.text));
+	const auto entities = AxMapper::deserializeTextWithEntities(
+		message.textEntities);
+	textAndEntities.entities = Api::EntitiesFromMTP(
+		&history->session(),
+		entities.v);
 	addSimpleTextMessage(std::move(textAndEntities));
 }
 

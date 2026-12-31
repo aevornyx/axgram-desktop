@@ -7,10 +7,10 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #pragma once
 
+#include "statistics/view/abstract_chart_view.h"
 #include "statistics/segment_tree.h"
 #include "statistics/statistics_common.h"
 #include "statistics/statistics_types.h"
-#include "statistics/view/abstract_chart_view.h"
 #include "ui/effects/animation_value.h"
 
 namespace Data {
@@ -49,7 +49,7 @@ private:
 
 	struct {
 		Limits full;
-		std::vector<ChartValue> ySum;
+		std::vector<int> enabled;
 		SegmentTree ySumSegmentTree;
 	} _cachedHeightLimits;
 

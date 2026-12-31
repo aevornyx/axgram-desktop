@@ -7,34 +7,35 @@
 #include "ax/ui/settings/settings_filters.h"
 
 #include "lang_auto.h"
-#include "ax/ax_settings.h"
 #include "ax/data/ax_database.h"
 #include "ax/features/filters/filters_cache_controller.h"
 #include "ax/ui/boxes/import_filters_box.h"
+#include "ax/ui/settings/filters/per_dialog_filter.h"
+#include "ax/ui/settings/filters/settings_filters_list.h"
 #include "ax/ui/settings/ax_builder.h"
 #include "ax/ui/settings/settings_main.h"
 #include "ax/utils/telegram_helpers.h"
+#include "ax/ax_settings.h"
 #include "boxes/abstract_box.h"
 #include "boxes/peer_list_box.h"
 #include "core/application.h"
-#include "filters/per_dialog_filter.h"
-#include "filters/settings_filters_list.h"
 #include "inline_bots/bot_attach_web_view.h"
 #include "settings/settings_builder.h"
 #include "settings/settings_common.h"
+#include "ui/boxes/confirm_box.h"
+#include "ui/widgets/menu/menu_add_action_callback.h"
+#include "ui/widgets/buttons.h"
+#include "ui/wrap/vertical_layout.h"
+#include "ui/vertical_list.h"
+#include "window/window_controller.h"
+#include "window/window_peer_menu.h"
+#include "window/window_session_controller.h"
+
 #include "styles/style_ax_icons.h"
 #include "styles/style_boxes.h"
 #include "styles/style_layers.h"
 #include "styles/style_menu_icons.h"
 #include "styles/style_settings.h"
-#include "ui/vertical_list.h"
-#include "ui/boxes/confirm_box.h"
-#include "ui/widgets/buttons.h"
-#include "ui/widgets/menu/menu_add_action_callback.h"
-#include "ui/wrap/vertical_layout.h"
-#include "window/window_controller.h"
-#include "window/window_peer_menu.h"
-#include "window/window_session_controller.h"
 
 namespace Settings {
 
@@ -44,7 +45,7 @@ using namespace AxBuilder;
 namespace {
 
 void BuildFiltersSettings(SectionBuilder &builder) {
-	auto *settings = &AxSettings::getInstance();
+	const auto settings = &AxSettings::getInstance();
 
 	builder.addSkip();
 	builder.addSubsectionTitle(tr::ax_RegexFilters());
@@ -116,6 +117,7 @@ void BuildShared(SectionBuilder &builder) {
 		.onClick = [=] {
 			controller->dialogId = std::nullopt;
 			controller->showExclude = false;
+			controller->shadowBan = false;
 			controller->showSettings(AxFiltersList::Id());
 		},
 	});
@@ -151,7 +153,8 @@ void BuildPerDialog(SectionBuilder &builder) {
 			AddSkip(container);
 			AddDivider(container);
 
-			auto ctrl = container->lifetime().make_state<PerDialogFiltersListController>(
+			const auto ctrl = container->lifetime(
+			).make_state<PerDialogFiltersListController>(
 				&controller->session(),
 				controller);
 
@@ -160,11 +163,16 @@ void BuildPerDialog(SectionBuilder &builder) {
 				object_ptr<PeerListContent>(
 					container,
 					ctrl),
-				QMargins(0, -st::peerListBox.padding.top(), 0, -st::peerListBox.padding.bottom()));
+				QMargins(
+					0,
+					-st::peerListBox.padding.top(),
+					0,
+					-st::peerListBox.padding.bottom()));
 			AddSkip(container);
 			const auto content = container->add(std::move(list));
 			AddSkip(container);
-			auto delegate = container->lifetime().make_state<PeerListContentDelegateSimple>();
+			const auto delegate = container->lifetime(
+			).make_state<PeerListContentDelegateSimple>();
 			delegate->setContent(content->entity());
 			ctrl->setDelegate(delegate);
 		}, [&](const SearchContext &) {
@@ -191,46 +199,42 @@ rpl::producer<QString> AxFilters::title() {
 }
 
 void AxFilters::fillTopBarMenu(const Ui::Menu::MenuCallback &addAction) {
+	const auto controller = this->controller();
 	addAction(
 		tr::ax_FiltersMenuSelectChat(tr::now),
 		[=] {
-			if (const auto window = Core::App().activeWindow()) {
-				if (const auto controller = window->sessionController()) {
-					auto types = InlineBots::PeerTypes();
-					types |= InlineBots::PeerType::Bot;
-					types |= InlineBots::PeerType::Group;
-					types |= InlineBots::PeerType::Broadcast;
+			auto types = InlineBots::PeerTypes();
+			types |= InlineBots::PeerType::Bot;
+			types |= InlineBots::PeerType::Group;
+			types |= InlineBots::PeerType::Broadcast;
 
-					Window::ShowChooseRecipientBox(
-						controller,
-						[=](not_null<Data::Thread*> thread) {
-							const auto peer = thread->peer();
-							controller->dialogId = getDialogIdFromPeer(peer);
-							controller->showExclude = true;
-							controller->showSettings(AxFiltersList::Id());
-							return true;
-						},
-						tr::ax_FiltersMenuSelectChat(),
-						nullptr,
-						types);
-				}
-			}
+			Window::ShowChooseRecipientBox(
+				controller,
+				[=](not_null<Data::Thread*> thread) {
+					const auto peer = thread->peer();
+					controller->dialogId = getDialogIdFromPeer(peer);
+					controller->showExclude = true;
+					controller->shadowBan = false;
+					controller->showSettings(AxFiltersList::Id());
+					return true;
+				},
+				tr::ax_FiltersMenuSelectChat(),
+				nullptr,
+				types);
 		},
 		&st::menuIconSearch);
 	addAction({ .isSeparator = true });
 	addAction(
 		tr::ax_FiltersMenuImport(tr::now),
 		[=] {
-			auto box = Box(Ui::FillImportFiltersBox, true);
-			Ui::show(std::move(box));
+			controller->show(Box(Ui::FillImportFiltersBox, true));
 		},
 		&st::menuIconArchive);
 	if (AxDatabase::hasFilters()) {
 		addAction(
 			tr::ax_FiltersMenuExport(tr::now),
 			[=] {
-				auto box = Box(Ui::FillImportFiltersBox, false);
-				Ui::show(std::move(box));
+				controller->show(Box(Ui::FillImportFiltersBox, false));
 			},
 			&st::menuIconUnarchive);
 	}
@@ -238,20 +242,19 @@ void AxFilters::fillTopBarMenu(const Ui::Menu::MenuCallback &addAction) {
 	addAction({
 		.text = tr::ax_FiltersMenuClear(tr::now),
 		.handler = [=] {
-			auto callback = [=](Fn<void()> &&close) {
+			const auto callback = [=](Fn<void()> &&close) {
 				AxDatabase::deleteAllFilters();
 				AxDatabase::deleteAllExclusions();
 				FiltersCacheController::rebuildCache();
 				FiltersCacheController::fireUpdate();
 				close();
 			};
-			auto box = Ui::MakeConfirmBox({
+			controller->show(Ui::MakeConfirmBox({
 				.text = tr::ax_FiltersClearPopupText(),
 				.confirmed = callback,
 				.confirmText = tr::ax_FiltersClearPopupActionText(),
 				.confirmStyle = &st::attentionBoxButton,
-			});
-			Ui::show(std::move(box));
+			}));
 		},
 		.icon = &st::menuIconClearAttention,
 		.isAttention = true,
@@ -259,8 +262,8 @@ void AxFilters::fillTopBarMenu(const Ui::Menu::MenuCallback &addAction) {
 }
 
 AxFilters::AxFilters(
-	QWidget *parent,
-	not_null<Window::SessionController*> controller)
+		QWidget *parent,
+		not_null<Window::SessionController*> controller)
 : Section(parent, controller) {
 	setupContent();
 }

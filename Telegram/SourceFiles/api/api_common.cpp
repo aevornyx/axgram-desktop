@@ -8,6 +8,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "api/api_common.h"
 
 #include "base/qt/qt_key_modifiers.h"
+#include "core/application.h"
+#include "core/core_settings.h"
 #include "data/data_histories.h"
 #include "data/data_thread.h"
 #include "history/history.h"
@@ -25,6 +27,10 @@ MTPSuggestedPost SuggestToMTP(SuggestOptions suggest) {
 		: MTPSuggestedPost();
 }
 
+bool SendOptions::sendSilent() const {
+	return silent ? *silent : Core::App().settings().sendSilentByDefault();
+}
+
 SendAction::SendAction(
 	not_null<Data::Thread*> thread,
 	SendOptions options)
@@ -34,11 +40,22 @@ SendAction::SendAction(
 	replyTo.topicRootId = replyTo.messageId.msg;
 }
 
+SendAction SendAction::FromOutsideChat(
+		not_null<Data::Thread*> thread,
+		SendOptions options) {
+	auto result = SendAction(thread, options);
+	result.replyTo.monoforumPeerId = thread->monoforumPeerId();
+	result.clearDraft = false;
+	result.fromOutsideChat = true;
+	return result;
+}
+
 SendOptions DefaultSendWhenOnlineOptions() {
-	return {
-		.scheduled = kScheduledUntilOnlineTimestamp,
-		.silent = base::IsCtrlPressed(),
-	};
+	auto result = SendOptions{ .scheduled = kScheduledUntilOnlineTimestamp };
+	if (base::IsCtrlPressed()) {
+		result.silent = true;
+	}
+	return result;
 }
 
 MTPInputReplyTo SendAction::mtpReplyTo() const {

@@ -13,15 +13,16 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "boxes/url_auth_box.h"
 
 #include "api/api_text_entities.h"
-#include "history/history.h"
-#include "data/data_peer.h"
-#include "data/data_user.h"
-#include "data/data_chat.h"
+#include "apiwrap.h"
 #include "data/data_channel.h"
-#include "data/data_session.h"
+#include "data/data_chat.h"
 #include "data/data_folder.h"
 #include "data/data_histories.h"
+#include "data/data_peer.h"
+#include "data/data_session.h"
+#include "data/data_user.h"
 #include "dialogs/dialogs_main_list.h"
+#include "history/history.h"
 #include "history/history.h"
 #include "history/history_unread_things.h"
 #include "ui/ui_utility.h"
@@ -29,7 +30,9 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "main/main_session.h"
 #include "storage/storage_account.h"
 #include "main/main_app_config.h"
-#include "apiwrap.h"
+#include "main/main_session.h"
+#include "ui/chat/more_chats_bar.h"
+#include "ui/ui_utility.h"
 
 // AxGram includes
 #include "ax/ax_settings.h"
@@ -253,6 +256,7 @@ ChatFilter ChatFilter::withoutAlways(not_null<History*> history) const {
 	auto result = *this;
 	if (CanRemoveFromChatFilter(result, history)) {
 		result._always.remove(history);
+		std::erase(result._pinned, history);
 	}
 	return result;
 }
@@ -356,6 +360,10 @@ bool ChatFilter::hasMyLinks() const {
 	return _flags & Flag::HasMyLinks;
 }
 
+bool ChatFilter::chosenChatsOnly() const {
+	return _never.empty() && !(_flags & Flag::RulesMask);
+}
+
 const base::flat_set<not_null<History*>> &ChatFilter::always() const {
 	return _always;
 }
@@ -437,7 +445,10 @@ ChatFilters::ChatFilters(not_null<Session*> owner)
 			if (_list.size() <= 1) {
 				return;
 			}
-			const auto it = ranges::find(_list, FilterId(0), &ChatFilter::id);
+			const auto it = ranges::find(
+				_list,
+				FilterId(0),
+				&ChatFilter::id);
 			if (it != end(_list)) {
 				_list.erase(it);
 				_listChanged.fire({});
@@ -580,7 +591,13 @@ void ChatFilters::received(const QVector<MTPDialogFilter> &list) {
 
 	auto position = 0;
 	auto changed = false;
+	auto removed = base::take(_removed);
 	for (auto &parsed : incoming) {
+		auto pending = removed.take(parsed.id());
+		if (pending && **pending == parsed) {
+			_removed.emplace(parsed.id(), std::move(*pending));
+			continue;
+		}
 		if (settings.hideAllChatsFolder() && parsed.id() == 0 && incoming.size() > 1) {
 			continue;
 		}
@@ -601,11 +618,13 @@ void ChatFilters::received(const QVector<MTPDialogFilter> &list) {
 		}
 		++position;
 	}
+	removed.clear();
 	while (position < _list.size()) {
 		applyRemove(position);
 		changed = true;
 	}
-	if (!settings.hideAllChatsFolder() && !ranges::contains(begin(_list), end(_list), 0, &ChatFilter::id)) {
+	if (!settings.hideAllChatsFolder()
+		&& !ranges::contains(begin(_list), end(_list), 0, &ChatFilter::id)) {
 		_list.insert(begin(_list), ChatFilter());
 	}
 	if (changed || !_loaded || _reloading) {
@@ -765,6 +784,12 @@ void ChatFilters::set(ChatFilter filter) {
 		}
 		return;
 	}
+	if (const auto i = _removed.find(filter.id()); i != end(_removed)) {
+		if (*i->second == filter) {
+			return;
+		}
+		_removed.erase(i);
+	}
 	const auto i = ranges::find(_list, filter.id(), &ChatFilter::id);
 	if (i == end(_list)) {
 		applyInsert(std::move(filter), _list.size());
@@ -790,6 +815,7 @@ void ChatFilters::remove(FilterId id) {
 		}
 		return;
 	}
+	_removed.remove(id);
 	const auto i = ranges::find(_list, id, &ChatFilter::id);
 	if (i == end(_list)) {
 		return;
@@ -1081,6 +1107,30 @@ void ChatFilters::projectLocalReplica(const std::vector<ChatFilter> &filters) {
 	_listChanged.fire({});
 }
 
+std::weak_ptr<const ChatFilter> ChatFilters::removeTemporarily(FilterId id) {
+	const auto i = ranges::find(_list, id, &ChatFilter::id);
+	if (!id || i == end(_list)) {
+		return {};
+	}
+	const auto removed = std::make_shared<ChatFilter>(*i);
+	_removed.emplace(id, removed);
+	applyRemove(i - begin(_list));
+	_listChanged.fire({});
+	return removed;
+}
+
+void ChatFilters::finishRemoval(
+		const std::weak_ptr<const ChatFilter> &removed,
+		std::optional<int> restoreAt) {
+	if (const auto filter = removed.lock()) {
+		_removed.remove(filter->id());
+		if (restoreAt) {
+			applyInsert(*filter, std::min(*restoreAt, int(_list.size())));
+			_listChanged.fire({});
+		}
+	}
+}
+
 void ChatFilters::moveAllToFront() {
 	const auto i = ranges::find(_list, FilterId(), &ChatFilter::id);
 	if (!_list.empty() && i == begin(_list)) {
@@ -1153,15 +1203,15 @@ bool ChatFilters::applyChange(ChatFilter &filter, ChatFilter &&updated) {
 			}
 		};
 		const auto feedList = [&](not_null<const Dialogs::MainList*> list) {
-			for (const auto &entry : *list->indexed()) {
-				if (const auto history = entry->history()) {
-					const auto wasTags = tagsExistence(entry);
+			list->indexed()->all().forEachRow([&](auto row) {
+				if (const auto history = row->history()) {
+					const auto wasTags = tagsExistence(row);
 					feedHistory(history);
-					if (wasTags != tagsExistence(entry)) {
-						entryToRefreshHeight = entry->entry();
+					if (wasTags != tagsExistence(row)) {
+						entryToRefreshHeight = row->entry();
 					}
 				}
-			}
+			});
 		};
 		feedList(_owner->chatsList());
 		if (const auto folder = _owner->folderLoaded(Data::Folder::kId)) {
@@ -1331,14 +1381,15 @@ FilterId ChatFilters::defaultId() const {
 }
 
 FilterId ChatFilters::lookupId(int index) const {
-	// Expects(index >= 0 && index < _list.size());
 	if (!(index >= 0 && index < _list.size())) {
 		return FilterId(); // AxGram: fix crash when using `hideAllChatsFolder`
 	}
 
 	const auto &settings = AxSettings::getInstance();
 
-	if (_owner->session().user()->isPremium() || !_list.front().id() || settings.hideAllChatsFolder()) {
+	if (_owner->session().user()->isPremium()
+		|| !_list.front().id()
+		|| settings.hideAllChatsFolder()) {
 		return _list[index].id();
 	}
 	const auto i = ranges::find(_list, FilterId(0), &ChatFilter::id);

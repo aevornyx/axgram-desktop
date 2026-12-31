@@ -6,35 +6,43 @@ For license and copyright information please follow this link:
 https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "history/view/media/history_view_media.h"
-#include "ui/basic_click_handlers.h"
 
 #include "boxes/send_credits_box.h" // CreditsEmoji.
-#include "history/history.h"
-#include "history/history_item.h"
-#include "history/view/history_view_element.h"
-#include "history/view/history_view_cursor_state.h"
-#include "history/view/history_view_text_helper.h"
+#include "core/ui_integration.h"
+#include "data/data_document.h"
+#include "data/data_document_media.h"
+#include "data/data_file_click_handler.h"
+#include "data/data_session.h"
+#include "data/data_web_page.h"
 #include "history/view/media/history_view_media_common.h"
 #include "history/view/media/history_view_media_spoiler.h"
 #include "history/view/media/history_view_sticker.h"
-#include "storage/storage_shared_media.h"
-#include "data/data_document.h"
-#include "data/data_session.h"
-#include "data/data_web_page.h"
+#include "history/view/history_view_cursor_state.h"
+#include "history/view/history_view_element.h"
+#include "history/view/history_view_text_helper.h"
+#include "history/history.h"
+#include "history/history_item.h"
 #include "lang/lang_keys.h"
-#include "ui/item_text_options.h"
+#include "storage/storage_shared_media.h"
 #include "ui/chat/chat_style.h"
 #include "ui/chat/message_bubble.h"
 #include "ui/effects/spoiler_mess.h"
 #include "ui/image/image_prepare.h"
+#include "ui/text/text_utilities.h"
+#include "ui/basic_click_handlers.h"
 #include "ui/cached_round_corners.h"
+#include "ui/item_text_options.h"
 #include "ui/painter.h"
 #include "ui/power_saving.h"
-#include "ui/text/text_utilities.h"
-#include "core/ui_integration.h"
+#include "ui/rect.h"
+
 #include "styles/style_chat.h"
 #include "styles/style_chat_helpers.h"
 #include "styles/style_menu_icons.h" // mediaMenuIconStealth.
+
+// AxGram includes
+#include "ax/ax_settings.h"
+
 
 namespace HistoryView {
 namespace {
@@ -72,6 +80,13 @@ TimeId DurationForTimestampLinks(not_null<DocumentData*> document) {
 QString TimestampLinkBase(
 		not_null<DocumentData*> document,
 		FullMsgId context) {
+	if (document->isVoiceMessage()) {
+		const auto item = document->owner().message(context);
+		const auto media = item ? item->media() : nullptr;
+		if (!item || (!item->out() && media && media->ttlSeconds())) {
+			return QString();
+		}
+	}
 	return QString(
 		"internal:media_timestamp?base=doc%1_%2_%3&t="
 	).arg(document->id).arg(context.peer.value).arg(context.msg.bare);
@@ -201,7 +216,8 @@ Storage::SharedMediaTypesMask Media::sharedMediaTypes() const {
 }
 
 bool Media::allowTextSelectionByHandler(
-		const ClickHandlerPtr &handler) const {
+		const ClickHandlerPtr &handler,
+		bool fromTouch) const {
 	return false;
 }
 
@@ -218,7 +234,7 @@ SelectedQuote Media::selectedQuote(TextSelection selection) const {
 }
 
 QSize Media::countCurrentSize(int newWidth) {
-	return QSize(qMin(newWidth, maxWidth()), minHeight());
+	return QSize(std::min(newWidth, maxWidth()), minHeight());
 }
 
 bool Media::hasPurchasedTag() const {
@@ -234,7 +250,7 @@ bool Media::hasPurchasedTag() const {
 }
 
 void Media::drawPurchasedTag(
-		Painter &p,
+		QPainter &p,
 		QRect outer,
 		const PaintContext &context) const {
 	const auto purchased = parent()->enforcePurchasedTag();
@@ -287,11 +303,18 @@ void Media::drawPurchasedTag(
 	});
 }
 
+bool Media::tooNarrowToPaint() const {
+	return width() < rect::m::sum::h(_parent->bubblePadding()) + 1;
+}
+
 void Media::fillImageShadow(
 		QPainter &p,
 		QRect rect,
 		Ui::BubbleRounding rounding,
 		const PaintContext &context) const {
+	if (_parent->bubbleless()) {
+		return;
+	}
 	const auto sti = context.imageStyle();
 	auto corners = Ui::CornersPixmaps();
 	const auto choose = [&](int index) -> QPixmap {
@@ -365,7 +388,7 @@ void Media::fillImageSpoiler(
 }
 
 void Media::drawSpoilerTag(
-		Painter &p,
+		QPainter &p,
 		not_null<MediaSpoiler*> spoiler,
 		std::unique_ptr<MediaSpoilerTag> &tag,
 		QRect rthumb,
@@ -427,7 +450,7 @@ void Media::drawSpoilerTag(
 			QImage::Format_ARGB32_Premultiplied);
 		cache.setDevicePixelRatio(ratio);
 		cache.fill(Qt::black);
-		auto p = Painter(&cache);
+		auto p = QPainter(&cache);
 		auto hq = PainterHighQualityEnabler(p);
 		p.drawImage(
 			QRect(
@@ -438,7 +461,6 @@ void Media::drawSpoilerTag(
 			bg);
 		p.fillRect(QRect(QPoint(), size), darken);
 		p.setPen(fg);
-		p.setTextPalette(st->priceTagTextPalette());
 		if (iconSkip) {
 			st::mediaMenuIconStealth.paint(
 				p,
@@ -447,7 +469,13 @@ void Media::drawSpoilerTag(
 				size.width(),
 				fg);
 		}
-		text.draw(p, iconSkip - outer.x(), -outer.y(), width);
+		text.draw(
+			p,
+			{
+				.position = { iconSkip - outer.x(), -outer.y() },
+				.availableWidth = width,
+				.palette = &st->priceTagTextPalette(),
+			});
 		p.end();
 
 		tag->darken = darken;
@@ -521,6 +549,25 @@ void Media::createSpoilerLink(not_null<MediaSpoiler*> spoiler) {
 			return;
 		}
 		const auto view = media->parent();
+		const auto item = view->data();
+		if (item->isTtlCoveredMedia()) {
+			if (const auto photo = media->getPhoto()) {
+				view->delegate()->elementOpenPhoto(photo, item->fullId());
+			} else if (const auto document = media->getDocument()) {
+				if (document->createMediaView()->canBePlayed()) {
+					view->delegate()->elementOpenDocument(
+						document,
+						item->fullId(),
+						true);
+				} else if (!document->loading()) {
+					DocumentSaveClickHandler::Save(
+						item->fullId(),
+						document,
+						DocumentSaveClickHandler::Mode::ToCacheOrFile);
+				}
+			}
+			return;
+		}
 		spoiler->revealed = true;
 		spoiler->revealAnimation.start([=] {
 			view->repaint();
@@ -539,8 +586,7 @@ Ui::Text::String Media::createCaption(not_null<HistoryItem*> item) const {
 		return {};
 	}
 	const auto minResizeWidth = st::minPhotoSize
-		- st::msgPadding.left()
-		- st::msgPadding.right();
+		- rect::m::sum::h(_parent->bubblePadding());
 	auto result = Ui::Text::String(minResizeWidth);
 	const auto context = Core::TextContext({
 		.session = &history()->session(),
@@ -606,7 +652,18 @@ TextState Media::getStateGrouped(
 
 Ui::BubbleRounding Media::adjustedBubbleRounding(RectParts square) const {
 	auto result = bubbleRounding();
+	if (_parent->bubbleless()) {
+		return result;
+	}
 	using Corner = Ui::BubbleCornerRounding;
+	if (AxSettings::getInstance().removeMessageTail()) {
+		if (result.bottomLeft == Corner::Tail) {
+			result.bottomLeft = Corner::Large;
+		}
+		if (result.bottomRight == Corner::Tail) {
+			result.bottomRight = Corner::Large;
+		}
+	}
 	const auto adjust = [&](bool round, Corner already, RectPart corner) {
 		return (already == Corner::Tail || !round || (square & corner))
 			? Corner::None
@@ -632,9 +689,7 @@ HistoryItem *Media::itemForText() const {
 }
 
 bool Media::isRoundedInBubbleBottom() const {
-	return isBubbleBottom()
-		&& !_parent->data()->repliesAreComments()
-		&& !_parent->data()->externalReply();
+	return isBubbleBottom() && !_parent->hasCommentsButton();
 }
 
 Images::CornersMaskRef MediaRoundingMask(

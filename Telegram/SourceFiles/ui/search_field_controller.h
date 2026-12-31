@@ -8,8 +8,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #pragma once
 
 #include <rpl/variable.h>
-#include "ui/rp_widget.h"
 #include "base/unique_qptr.h"
+#include "ui/rp_widget.h"
 
 namespace style {
 struct SearchFieldRow;
@@ -20,6 +20,10 @@ namespace Ui {
 
 class CrossButton;
 class InputField;
+
+[[nodiscard]] base::unique_qptr<RpWidget> CreateSearchFieldRow(
+	QWidget *parent,
+	const style::SearchFieldRow &st);
 
 class SearchFieldController {
 public:

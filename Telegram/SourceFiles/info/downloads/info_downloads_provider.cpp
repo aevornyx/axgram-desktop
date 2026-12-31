@@ -7,24 +7,24 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "info/downloads/info_downloads_provider.h"
 
-#include "info/media/info_media_widget.h"
-#include "info/media/info_media_list_section.h"
-#include "info/info_controller.h"
-#include "ui/text/format_song_document_name.h"
-#include "ui/ui_utility.h"
-#include "data/data_download_manager.h"
+#include "core/application.h"
 #include "data/data_document.h"
+#include "data/data_download_manager.h"
 #include "data/data_media_types.h"
 #include "data/data_session.h"
+#include "history/history.h"
+#include "history/history_item.h"
+#include "history/history_item_helpers.h"
+#include "info/media/info_media_list_section.h"
+#include "info/media/info_media_widget.h"
+#include "info/info_controller.h"
+#include "layout/layout_selection.h"
 #include "main/main_account.h"
 #include "main/main_app_config.h"
 #include "main/main_session.h"
-#include "history/history_item.h"
-#include "history/history_item_helpers.h"
-#include "history/history.h"
-#include "core/application.h"
-#include "storage/storage_shared_media.h"
-#include "layout/layout_selection.h"
+#include "ui/text/format_song_document_name.h"
+#include "ui/ui_utility.h"
+
 #include "styles/style_overview.h"
 
 namespace Info::Downloads {
@@ -166,10 +166,8 @@ void Provider::refreshViewer() {
 		if (!_downloading.contains(item)) {
 			remove(item);
 		} else {
-			_downloaded.remove(item);
-			_addPostponed.erase(
-				ranges::remove(_addPostponed, item, &Element::item),
-				end(_addPostponed));
+			_downloaded.erase(item);
+			_addPostponed.erase(item);
 		}
 	}, _lifetime);
 
@@ -189,21 +187,16 @@ void Provider::addPostponed(not_null<const Data::DownloadedId*> entry) {
 
 	const auto item = entry->object->item;
 	trackItemSession(item);
-	const auto i = ranges::find(_addPostponed, item, &Element::item);
-	if (i != end(_addPostponed)) {
-		i->path = entry->path;
-		i->started = entry->started;
-	} else {
-		_addPostponed.push_back({
+	const auto first = _addPostponed.empty();
+	_addPostponed.insert_or_assign(
+		item,
+		Element{
 			.item = item,
 			.started = entry->started,
 			.path = entry->path,
 		});
-		if (_addPostponed.size() == 1) {
-			Ui::PostponeCall(this, [=] {
-				performAdd();
-			});
-		}
+	if (first) {
+		Ui::PostponeCall(this, [=] { performAdd(); });
 	}
 }
 
@@ -211,9 +204,9 @@ void Provider::performAdd() {
 	if (_addPostponed.empty()) {
 		return;
 	}
-	for (auto &element : base::take(_addPostponed)) {
-		_downloaded.emplace(element.item);
-		if (!_downloading.remove(element.item)) {
+	for (auto &[item, element] : base::take(_addPostponed)) {
+		_downloaded.emplace(item);
+		if (!_downloading.remove(item)) {
 			addElementNow(std::move(element));
 		}
 	}
@@ -231,11 +224,9 @@ void Provider::addElementNow(Element &&element) {
 }
 
 void Provider::remove(not_null<const HistoryItem*> item) {
-	_addPostponed.erase(
-		ranges::remove(_addPostponed, item, &Element::item),
-		end(_addPostponed));
+	_addPostponed.erase(item);
 	_downloading.remove(item);
-	_downloaded.remove(item);
+	_downloaded.erase(item);
 	const auto proj = [&](const Element &element) {
 		if (element.item != item) {
 			return false;
@@ -247,9 +238,33 @@ void Provider::remove(not_null<const HistoryItem*> item) {
 	_elements.erase(ranges::remove_if(_elements, proj), end(_elements));
 	if (const auto i = _layouts.find(item); i != end(_layouts)) {
 		_layoutRemoved.fire(i->second.item.get());
-		_layouts.erase(i);
+		// The list widget handles layoutRemoved() synchronously and may
+		// refresh its height from there, which can reach refreshViewer()
+		// -> refreshRows() -> fillSections() -> clearStaleLayouts() before
+		// we get back here, erasing this very entry, so look it up again.
+		if (const auto j = _layouts.find(item); j != end(_layouts)) {
+			_layouts.erase(j);
+		}
 	}
 	refreshPostponed(false);
+}
+
+void Provider::removeSession(not_null<Main::Session*> session) {
+	auto items = std::vector<not_null<const HistoryItem*>>();
+	for (const auto &element : _elements) {
+		if (&element.item->history()->session() == session) {
+			items.push_back(element.item);
+		}
+	}
+	for (const auto &[item, element] : _addPostponed) {
+		if (&item->history()->session() == session) {
+			items.push_back(item);
+		}
+	}
+	for (const auto &item : items) {
+		remove(item);
+	}
+	_trackedSessions.remove(session);
 }
 
 void Provider::refreshPostponed(bool added) {
@@ -292,7 +307,7 @@ void Provider::trackItemSession(not_null<const HistoryItem*> item) {
 
 	session->account().sessionChanges(
 	) | rpl::take(1) | rpl::on_next([=] {
-		_trackedSessions.remove(session);
+		removeSession(session);
 	}, lifetime);
 }
 
@@ -323,6 +338,9 @@ std::vector<ListSection> Provider::fillSections(
 			section.addItem(layout);
 		}
 	}
+	if (section.empty()) {
+		return {};
+	}
 	section.finishSection();
 	return result;
 }
@@ -349,7 +367,11 @@ rpl::producer<not_null<BaseLayout*>> Provider::layoutRemoved() {
 }
 
 BaseLayout *Provider::lookupLayout(const HistoryItem *item) {
-	return nullptr;
+	if (!item) {
+		return nullptr;
+	}
+	const auto i = _layouts.find(item);
+	return (i != end(_layouts)) ? i->second.item.get() : nullptr;
 }
 
 bool Provider::isMyItem(not_null<const HistoryItem*> item) {
@@ -360,7 +382,7 @@ bool Provider::isAfter(
 		not_null<const HistoryItem*> a,
 		not_null<const HistoryItem*> b) {
 	if (a != b) {
-		for (const auto &element : _elements) {
+		for (const auto &element : ranges::views::reverse(_elements)) {
 			if (element.item == a) {
 				return false;
 			} else if (element.item == b) {
@@ -417,7 +439,7 @@ void Provider::itemRemoved(not_null<const HistoryItem*> item) {
 }
 
 BaseLayout *Provider::getLayout(
-		Element element,
+		const Element &element,
 		not_null<Overview::Layout::Delegate*> delegate) {
 	auto it = _layouts.find(element.item);
 	if (it == _layouts.end()) {
@@ -433,7 +455,7 @@ BaseLayout *Provider::getLayout(
 }
 
 std::unique_ptr<BaseLayout> Provider::createLayout(
-		Element element,
+		const Element &element,
 		not_null<Overview::Layout::Delegate*> delegate) {
 	const auto getFile = [&]() -> DocumentData* {
 		if (auto media = element.item->media()) {
@@ -443,7 +465,7 @@ std::unique_ptr<BaseLayout> Provider::createLayout(
 	};
 
 	using namespace Overview::Layout;
-	auto &songSt = st::overviewFileLayout;
+	const auto &songSt = st::overviewFileLayout;
 	if (const auto file = getFile()) {
 		auto fields = DocumentFields{
 			.document = file,
@@ -494,9 +516,11 @@ void Provider::applyDragSelection(
 		bool skipFrom,
 		not_null<const HistoryItem*> tillItem,
 		bool skipTill) {
-	auto from = ranges::find(_elements, fromItem, &Element::item);
-	auto till = ranges::find(_elements, tillItem, &Element::item);
-	if (from == end(_elements) || till == end(_elements)) {
+	selected.clear();
+	const auto elements = ranges::views::reverse(_elements);
+	auto from = ranges::find(elements, fromItem, &Element::item);
+	auto till = ranges::find(elements, tillItem, &Element::item);
+	if (from == end(elements) || till == end(elements)) {
 		return;
 	}
 	if (skipFrom) {
@@ -505,35 +529,22 @@ void Provider::applyDragSelection(
 	if (!skipTill) {
 		++till;
 	}
-	if (from >= till) {
-		selected.clear();
-		return;
-	}
-	const auto search = !_queryWords.isEmpty();
+	const auto search = searchMode();
 	const auto selectLimit = _storiesAddToAlbumId
 		? _controller->session().appConfig().storiesAlbumLimit()
 		: MaxSelectedItems;
-	auto chosen = base::flat_set<not_null<const HistoryItem*>>();
-	chosen.reserve(till - from);
-	for (auto i = from; i != till; ++i) {
+	for (auto i = from; i < till; ++i) {
 		if (search && !i->found) {
 			continue;
 		}
 		const auto item = i->item;
-		chosen.emplace(item);
 		ChangeItemSelection(
 			selected,
 			item,
 			computeSelectionData(item, FullSelection),
 			selectLimit);
-	}
-	if (selected.size() != chosen.size()) {
-		for (auto i = begin(selected); i != end(selected);) {
-			if (selected.contains(i->first)) {
-				++i;
-			} else {
-				i = selected.erase(i);
-			}
+		if (selected.size() == selectLimit) {
+			break;
 		}
 	}
 }

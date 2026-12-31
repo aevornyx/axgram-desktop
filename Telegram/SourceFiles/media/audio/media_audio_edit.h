@@ -15,6 +15,7 @@ struct AudioEditResult {
 	QByteArray content;
 	VoiceWaveform waveform;
 	crl::time duration = 0;
+	crl::time origin = 0;
 };
 
 [[nodiscard]] AudioEditResult TrimAudioToRange(
@@ -22,6 +23,7 @@ struct AudioEditResult {
 	crl::time from,
 	crl::time till);
 
+// Leaves the waveform empty: callers merge the parts' waveforms.
 [[nodiscard]] AudioEditResult ConcatAudio(
 	const QByteArray &first,
 	const QByteArray &second);

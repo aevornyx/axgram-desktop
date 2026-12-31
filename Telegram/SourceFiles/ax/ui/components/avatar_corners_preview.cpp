@@ -7,19 +7,31 @@
 #include "ax/ui/components/avatar_corners_preview.h"
 
 #include "apiwrap.h"
+#include "data/data_chat_participant_status.h"
 #include "data/data_peer.h"
 #include "data/data_peer_id.h"
 #include "data/data_session.h"
 #include "main/main_session.h"
-#include "styles/style_ax_icons.h"
-#include "styles/style_dialogs.h"
-#include "styles/style_settings.h"
+#include "ui/effects/ripple_animation.h"
 #include "ui/empty_userpic.h"
 #include "ui/painter.h"
 #include "ui/userpic_view.h"
-#include "ui/effects/ripple_animation.h"
 #include "window/window_session_controller.h"
 #include "window/window_session_controller_link_info.h"
+
+#include "styles/style_ax_icons.h"
+#include "styles/style_dialogs.h"
+#include "styles/style_settings.h"
+
+namespace {
+
+constexpr auto kChannelId = ChannelId(2331068091);
+
+const auto kChannelUsername = u"AxGramReleases"_q;
+const auto kChannelName = u"AxGram Releases"_q;
+const auto kMessageText = u"Better late than never"_q;
+
+} // namespace
 
 AvatarCornersPreview::AvatarCornersPreview(
 	QWidget *parent,
@@ -29,8 +41,8 @@ AvatarCornersPreview::AvatarCornersPreview(
 , _emptyUserpic(
 	Ui::EmptyUserpic::UserpicColor(
 		Data::DecideColorIndex(
-			peerFromChannel(ChannelId(2331068091)))),
-	u"AxGram Releases"_q) {
+			peerFromChannel(kChannelId))),
+	kChannelName) {
 	const auto &row = st::defaultDialogRow;
 	setFixedHeight(row.height);
 	setCursor(Qt::PointingHandCursor);
@@ -38,7 +50,7 @@ AvatarCornersPreview::AvatarCornersPreview(
 }
 
 void AvatarCornersPreview::paintEvent(QPaintEvent *e) {
-	auto p = Painter(this);
+	auto p = QPainter(this);
 
 	const auto &row = st::defaultDialogRow;
 	const auto photoSize = row.photoSize;
@@ -58,23 +70,38 @@ void AvatarCornersPreview::paintEvent(QPaintEvent *e) {
 
 	if (_peer) {
 		_peer->paintUserpicLeft(
-			p, _userpicView, userpicX, userpicY, width(), photoSize);
+			p,
+			_userpicView,
+			userpicX,
+			userpicY,
+			width(),
+			photoSize);
 	} else {
-		_emptyUserpic.paintCircle(p, userpicX, userpicY, width(), photoSize);
+		_emptyUserpic.paintCircle(
+			p,
+			userpicX,
+			userpicY,
+			width(),
+			photoSize);
 	}
 
-	const auto nameText = u"AxGram Releases"_q;
 	p.setPen(st::dialogsNameFg);
 	p.setFont(st::semiboldFont);
-	p.drawText(row.nameLeft + xShift, row.nameTop + st::semiboldFont->ascent, nameText);
+	p.drawText(
+		row.nameLeft + xShift,
+		row.nameTop + st::semiboldFont->ascent,
+		kChannelName);
 
-	const auto nameWidth = st::semiboldFont->width(nameText);
+	const auto nameWidth = st::semiboldFont->width(kChannelName);
 	const auto &badge = st::dialogsAxOfficialIcon.icon;
 	badge.paint(p, row.nameLeft + xShift + nameWidth, row.nameTop, width());
 
 	p.setPen(st::dialogsTextFg);
 	p.setFont(st::dialogsTextFont);
-	p.drawText(row.textLeft + xShift, row.textTop + st::dialogsTextFont->ascent, u"Better late than never"_q);
+	p.drawText(
+		row.textLeft + xShift,
+		row.textTop + st::dialogsTextFont->ascent,
+		kMessageText);
 }
 
 void AvatarCornersPreview::mousePressEvent(QMouseEvent *e) {
@@ -130,7 +157,9 @@ void AvatarCornersPreview::resolveChannel() {
 }
 
 void AvatarCornersPreview::subscribeToUpdates() {
-	if (!_peer) return;
+	if (!_peer) {
+		return;
+	}
 	_peer->session().downloaderTaskFinished(
 	) | rpl::on_next([=] {
 		update();

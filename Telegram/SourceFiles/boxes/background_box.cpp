@@ -7,33 +7,34 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "boxes/background_box.h"
 
-#include "lang/lang_keys.h"
-#include "ui/effects/round_checkbox.h"
-#include "ui/image/image.h"
-#include "ui/chat/attach/attach_extensions.h"
-#include "ui/chat/chat_theme.h"
-#include "ui/ui_utility.h"
-#include "ui/vertical_list.h"
-#include "main/main_session.h"
 #include "apiwrap.h"
-#include "mtproto/sender.h"
+#include "boxes/background_preview_box.h"
 #include "core/file_utilities.h"
-#include "data/data_peer.h"
-#include "data/data_session.h"
-#include "data/data_file_origin.h"
 #include "data/data_document.h"
 #include "data/data_document_media.h"
-#include "boxes/background_preview_box.h"
+#include "data/data_file_origin.h"
+#include "data/data_peer.h"
+#include "data/data_session.h"
 #include "info/profile/info_profile_icon.h"
+#include "lang/lang_keys.h"
+#include "main/main_session.h"
+#include "mtproto/sender.h"
 #include "ui/boxes/confirm_box.h"
+#include "ui/chat/attach/attach_extensions.h"
+#include "ui/chat/chat_theme.h"
+#include "ui/effects/round_checkbox.h"
+#include "ui/image/image.h"
 #include "ui/widgets/buttons.h"
-#include "window/window_session_controller.h"
+#include "ui/ui_utility.h"
+#include "ui/vertical_list.h"
 #include "window/themes/window_theme.h"
-#include "styles/style_overview.h"
-#include "styles/style_layers.h"
+#include "window/window_session_controller.h"
+
 #include "styles/style_boxes.h"
 #include "styles/style_chat_helpers.h"
 #include "styles/style_info.h"
+#include "styles/style_layers.h"
+#include "styles/style_overview.h"
 
 namespace {
 
@@ -139,6 +140,7 @@ private:
 	std::vector<Paper> _papers;
 	uint64 _currentId = 0;
 	uint64 _insertedResetId = 0;
+	rpl::lifetime _appPaperDocumentLifetime;
 
 	Selection _over;
 	Selection _overDown;
@@ -543,6 +545,7 @@ void BackgroundBox::Inner::updatePapers() {
 	_over = _overDown = Selection();
 
 	const auto was = base::take(_papers);
+	_appPaperDocumentLifetime.destroy();
 	if (forChannel()) {
 		const auto now = _forPeer->wallPaper();
 		const auto &list = _session->data().cloudThemes().chatThemes();
@@ -584,6 +587,20 @@ void BackgroundBox::Inner::updatePapers() {
 		}) | ranges::to_vector;
 		pushCustomPapers();
 		sortPapers();
+	}
+	const auto document = _forPeer
+		? Window::Theme::Background()->paper().document()
+		: nullptr;
+	if (document && &document->session() != _session) {
+		document->owner().sessionDataAboutToBeCleared(
+		) | rpl::take(1) | rpl::on_next([=] {
+			for (auto &paper : _papers) {
+				if (paper.data.document() == document) {
+					paper.data = paper.data.withoutDocument();
+					paper.dataMedia = nullptr;
+				}
+			}
+		}, _appPaperDocumentLifetime);
 	}
 	resizeToContentAndPreload();
 }
@@ -738,7 +755,7 @@ void BackgroundBox::Inner::mouseMoveEvent(QMouseEvent *e) {
 		} else if (result >= _papers.size()) {
 			return Selection();
 		}
-		auto &data = _papers[result].data;
+		const auto &data = _papers[result].data;
 		const auto deleteLeft = (column + 1) * (width + skip)
 			- st::stickerPanDeleteIconBg.width();
 		const auto deleteBottom = row * (height + skip) + skip

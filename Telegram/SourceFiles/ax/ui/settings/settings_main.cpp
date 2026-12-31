@@ -6,29 +6,31 @@
 // Распространяется по GNU GPL v3 — см. LICENSE и NOTICE.md.
 #include "ax/ui/settings/settings_main.h"
 
-#include "settings/sections/settings_main.h"
 #include "lang_auto.h"
-#include "ax/ax_settings.h"
-#include "ax/ui/ax_logo.h"
 #include "ax/ui/settings/settings_appearance.h"
 #include "ax/ui/settings/settings_ax.h"
 #include "ax/ui/settings/settings_chats.h"
 #include "ax/ui/settings/settings_filters.h"
 #include "ax/ui/settings/settings_general.h"
 #include "ax/ui/settings/settings_other.h"
+#include "ax/ui/ax_logo.h"
+#include "ax/ax_settings.h"
 #include "core/version.h"
+#include "data/data_chat_participant_status.h"
+#include "settings/sections/settings_main.h"
 #include "settings/settings_builder.h"
 #include "settings/settings_common.h"
+#include "ui/widgets/buttons.h"
+#include "ui/widgets/labels.h"
+#include "ui/wrap/vertical_layout.h"
+#include "ui/painter.h"
+#include "window/window_session_controller.h"
+#include "window/window_session_controller_link_info.h"
+
 #include "styles/style_ax_settings.h"
 #include "styles/style_layers.h"
 #include "styles/style_menu_icons.h"
 #include "styles/style_settings.h"
-#include "ui/painter.h"
-#include "ui/widgets/buttons.h"
-#include "ui/widgets/labels.h"
-#include "ui/wrap/vertical_layout.h"
-#include "window/window_session_controller.h"
-#include "window/window_session_controller_link_info.h"
 
 #include <QDesktopServices>
 
@@ -43,8 +45,8 @@ void BuildLogo(SectionBuilder &builder) {
 		auto logo = object_ptr<Ui::RpWidget>(ctx.container);
 		const auto logoRaw = logo.data();
 		logoRaw->resize(
-			QSize(st::settingsCloudPasswordIconSize,
-				st::settingsCloudPasswordIconSize));
+			st::settingsCloudPasswordIconSize,
+			st::settingsCloudPasswordIconSize);
 		logoRaw->setNaturalWidth(st::settingsCloudPasswordIconSize);
 		logoRaw->paintRequest(
 		) | rpl::on_next([=] {
@@ -70,8 +72,8 @@ void BuildVersionInfo(SectionBuilder &builder) {
 			.widget = object_ptr<Ui::FlatLabel>(
 				ctx.container,
 				rpl::single(
-					QString("AxGram Desktop v")
-					+ QString::fromLatin1(AppVersionStr)),
+					u"AxGram Desktop v"_q
+						+ QString::fromLatin1(AppVersionStr)),
 				st::boxTitle),
 			.align = style::al_top,
 		};
@@ -99,7 +101,7 @@ void BuildCategories(SectionBuilder &builder) {
 	builder.addSubsectionTitle(tr::ax_CategoriesHeader());
 
 	builder.addSectionButton({
-		.title = rpl::single(QString("AxGram")),
+		.title = rpl::single(u"AxGram"_q),
 		.targetSection = AxGhost::Id(),
 		.icon = { &st::menuIconGroupReactions },
 	});
@@ -145,12 +147,12 @@ const auto kMeta = BuildHelper({
 } // namespace
 
 rpl::producer<QString> AxMain::title() {
-	return rpl::single(QString(""));
+	return rpl::single(QString());
 }
 
 AxMain::AxMain(
-	QWidget *parent,
-	not_null<Window::SessionController*> controller)
+		QWidget *parent,
+		not_null<Window::SessionController*> controller)
 : Section(parent, controller) {
 	setupContent();
 }

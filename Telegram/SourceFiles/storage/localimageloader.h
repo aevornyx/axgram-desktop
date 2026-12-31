@@ -7,16 +7,32 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #pragma once
 
-#include "base/variant.h"
 #include "api/api_common.h"
+#include "api/api_media.h"
+#include "base/variant.h"
+#include "history/history_item_transcription.h"
+
+#include <memory>
 
 namespace Ui {
 struct PreparedFileInformation;
+struct PreparedFileArchive;
 } // namespace Ui
+
+namespace Media::Encode {
+struct Job;
+struct VideoSource;
+} // namespace Media::Encode
 
 namespace Main {
 class Session;
 } // namespace Main
+
+namespace Storage {
+struct ArchiveEntries;
+} // namespace Storage
+
+struct FilePrepareResult;
 
 // Load files up to 2'000 MB.
 constexpr auto kFileSizeLimit = 2'000 * int64(1024 * 1024);
@@ -34,6 +50,9 @@ enum class SendMediaType {
 	File,
 	ThemeFile,
 	Secure,
+
+	// Uploaded just to get an InputFile, without a document or a message.
+	SecondaryFile,
 };
 
 using TaskId = void*; // no interface, just id
@@ -113,9 +132,16 @@ struct SendingAlbum {
 		uint64 randomId = 0;
 		FullMsgId msgId;
 		std::optional<MTPInputSingleMedia> media;
+		std::shared_ptr<FilePrepareResult> prepared;
 	};
 
 	SendingAlbum();
+
+	[[nodiscard]] bool preparedMusicBatching() const;
+	[[nodiscard]] bool preparedMusicReady() const;
+	[[nodiscard]] std::shared_ptr<FilePrepareResult> preparedMusicSample() const;
+	[[nodiscard]] std::vector<std::shared_ptr<FilePrepareResult>>
+		takePreparedMusic();
 
 	void fillMedia(
 		not_null<HistoryItem*> item,
@@ -123,11 +149,14 @@ struct SendingAlbum {
 		uint64 randomId);
 	void refreshMediaCaption(not_null<HistoryItem*> item);
 	void removeItem(not_null<HistoryItem*> item);
+	void removeTask(TaskId taskId);
 
 	uint64 groupId = 0;
 	std::vector<Item> items;
 	Api::SendOptions options;
+	bool musicPreparedBatching = false;
 	bool sent = false;
+	bool failed = false;
 
 };
 
@@ -160,11 +189,12 @@ struct FilePrepareDescriptor {
 };
 struct FilePrepareResult {
 	explicit FilePrepareResult(FilePrepareDescriptor &&descriptor);
+	~FilePrepareResult();
 
 	TaskId taskId = kEmptyTaskId;
 	uint64 id = 0;
 	FileLoadTo to;
-	std::shared_ptr<SendingAlbum> album;
+	std::weak_ptr<SendingAlbum> album;
 	SendMediaType type = SendMediaType::File;
 	QString filepath;
 	QByteArray content;
@@ -191,8 +221,16 @@ struct FilePrepareResult {
 
 	PreparedPhotoThumbs photoThumbs;
 	TextWithTags caption;
+	HistoryTranscription transcription;
 	bool spoiler = false;
 	bool forceFile = false;
+	std::shared_ptr<Media::Encode::VideoSource> videoSource;
+	crl::time videoCoverOffset = 0;
+	std::shared_ptr<Media::Encode::Job> animationJob;
+	std::shared_ptr<Ui::PreparedFileArchive> archive;
+	std::shared_ptr<Storage::ArchiveEntries> archiveEntries;
+	QString transcodedTempPath;
+	std::shared_ptr<const QString> temporaryPath;
 
 	std::vector<MTPInputDocument> attachedStickers;
 
@@ -211,6 +249,9 @@ public:
 	static std::unique_ptr<Ui::PreparedFileInformation> ReadMediaInformation(
 		const QString &filepath,
 		const QByteArray &content,
+		const QString &filemime);
+	[[nodiscard]] static bool IsVideoFile(
+		const QString &filepath,
 		const QString &filemime);
 	static bool FillImageInformation(
 		QImage &&image,
@@ -232,8 +273,12 @@ public:
 		std::shared_ptr<SendingAlbum> album;
 		bool forceFile = false;
 		bool sendLargePhotos = false;
+		std::shared_ptr<Media::Encode::Job> animationJob;
+		bool animationAsGif = true;
+		std::shared_ptr<Ui::PreparedFileArchive> archive;
 		uint64 idOverride = 0;
 		QString displayName;
+		std::shared_ptr<const QString> temporaryPath;
 	};
 
 	struct VoiceArgs {
@@ -242,7 +287,9 @@ public:
 		crl::time duration = 0;
 		VoiceWaveform waveform;
 		bool video = false;
+		Api::RoundVideoSource videoSource;
 		FileLoadTo to;
+		HistoryTranscription transcription;
 		TextWithTags caption;
 	};
 
@@ -256,6 +303,7 @@ public:
 
 	struct ProcessArgs {
 		bool generateGoodThumbnail = true;
+		bool allowVideoTranscode = true;
 	};
 	void process(ProcessArgs &&args);
 
@@ -297,13 +345,22 @@ private:
 	QByteArray _content;
 	std::unique_ptr<FileLoadTask> _videoCover;
 	std::unique_ptr<Ui::PreparedFileInformation> _information;
+	std::vector<MTPInputDocument> _attachedStickers;
 	crl::time _duration = 0;
 	VoiceWaveform _waveform;
 	SendMediaType _type;
+	std::shared_ptr<Media::Encode::VideoSource> _videoSource;
+	std::vector<Data::VideoMessageShapeChange> _shapes;
 	TextWithTags _caption;
+	HistoryTranscription _transcription;
 	bool _spoiler = false;
 	bool _forceFile = false;
+	bool _invalidVoiceFile = false;
 	bool _sendLargePhotos = false;
+	std::shared_ptr<Media::Encode::Job> _animationJob;
+	bool _animationAsGif = true;
+	std::shared_ptr<Ui::PreparedFileArchive> _archive;
+	std::shared_ptr<const QString> _temporaryPath;
 
 	std::shared_ptr<FilePrepareResult> _result;
 

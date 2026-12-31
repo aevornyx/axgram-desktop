@@ -49,17 +49,23 @@ SignTool=sha256
 
 #if MyBuildTarget == "winarm"
   ArchitecturesAllowed="arm64"
+#ifndef SetupFileName
   OutputBaseFilename=tsetup-arm64.{#MyAppVersionFull}
+#endif
   #define ArchModulesFolder "arm64"
   AppVerName={#MyAppName} {#MyAppVersion} arm64
 #elif MyBuildTarget == "win64"
   ArchitecturesAllowed="x64compatible"
   ArchitecturesInstallIn64BitMode="x64compatible"
+#ifndef SetupFileName
   OutputBaseFilename=tsetup-x64.{#MyAppVersionFull}
+#endif
   #define ArchModulesFolder "x64"
   AppVerName={#MyAppName} {#MyAppVersion} 64bit
 #else
+#ifndef SetupFileName
   OutputBaseFilename=tsetup.{#MyAppVersionFull}
+#endif
   #define ArchModulesFolder "x86"
   AppVerName={#MyAppName} {#MyAppVersion} 32bit
 #endif
@@ -89,6 +95,9 @@ Source: "..\..\LICENSE"; DestDir: "{app}\licenses"; DestName: "GPL-3.0.txt"; Fla
 Source: "..\..\NOTICE.md"; DestDir: "{app}\licenses"; DestName: "AxGram-NOTICE.md"; Flags: ignoreversion
 Source: "..\SourceFiles\ax\libs\sqlite\SQLCIPHER-LICENSE.md"; DestDir: "{app}\licenses"; Flags: ignoreversion
 Source: "{#ReleasePath}\{#MyAppExeName}"; DestDir: "{app}"; Flags: ignoreversion
+#ifndef DebugBuild
+Source: "{#ReleasePath}\{#ModulesFolder}\TelegramWidgetHelper.exe"; DestDir: "{app}\{#ModulesFolder}"; Flags: ignoreversion
+#endif
 #ifndef WithoutUpdater
 Source: "{#ReleasePath}\Updater.exe"; DestDir: "{app}"; Flags: ignoreversion
 #endif

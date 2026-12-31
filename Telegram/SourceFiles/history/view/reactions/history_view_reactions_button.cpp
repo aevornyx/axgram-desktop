@@ -7,21 +7,22 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "history/view/reactions/history_view_reactions_button.h"
 
+#include "base/event_filter.h"
+#include "core/click_handler_types.h"
+#include "data/data_changes.h"
+#include "data/data_message_reactions.h"
+#include "data/data_peer.h"
+#include "data/data_peer_values.h"
+#include "data/data_session.h"
 #include "history/view/history_view_cursor_state.h"
-#include "history/history_item.h"
 #include "history/history.h"
+#include "history/history_item.h"
+#include "lang/lang_keys.h"
+#include "main/main_session.h"
 #include "ui/chat/chat_style.h"
 #include "ui/widgets/popup_menu.h"
 #include "ui/ui_utility.h"
-#include "data/data_session.h"
-#include "data/data_changes.h"
-#include "data/data_peer_values.h"
-#include "data/data_peer.h"
-#include "data/data_message_reactions.h"
-#include "lang/lang_keys.h"
-#include "core/click_handler_types.h"
-#include "main/main_session.h"
-#include "base/event_filter.h"
+
 #include "styles/style_chat.h"
 #include "styles/style_chat_helpers.h"
 #include "styles/style_menu_icons.h"
@@ -29,6 +30,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 // AxGram includes
 #include "ax/ui/ax_userpic.h"
 
+#include <QtGui/QPainter>
 
 namespace HistoryView::Reactions {
 namespace {
@@ -82,6 +84,11 @@ Button::~Button() = default;
 
 bool Button::isHidden() const {
 	return (_state == State::Hidden) && !_opacityAnimation.animating();
+}
+
+bool Button::isExpanded() const {
+	return (_state == State::Inside)
+		&& (_expandedHeight > _collapsed.height());
 }
 
 QRect Button::geometry() const {
@@ -155,8 +162,9 @@ void Button::applyParameters(
 	const auto active = inner.marginsAdded(
 		st::reactionCornerActiveAreaPadding
 	).contains(parameters.pointer);
-	const auto inside = inner.contains(parameters.pointer)
-		|| (active && (_state == State::Inside));
+	const auto inside = !parameters.textWins
+		&& (inner.contains(parameters.pointer)
+			|| (active && (_state == State::Inside)));
 	if (_state != State::Inside && !_heightAnimation.animating()) {
 		updateExpandDirection(parameters);
 	}
@@ -558,8 +566,8 @@ ClickHandlerPtr Manager::resolveButtonLink(const ReactionId &id) const {
 	return _reactionsLinks.emplace(id, std::move(handler)).first->second;
 }
 
-TextState Manager::buttonTextState(QPoint position) const {
-	if (overCurrentButton(position)) {
+TextState Manager::buttonTextState(QPoint position, bool textWins) const {
+	if (!textWins && overCurrentButton(position)) {
 		auto result = TextState(nullptr, computeButtonLink(position));
 		result.itemId = _buttonContext;
 		return result;
@@ -574,6 +582,10 @@ bool Manager::overCurrentButton(QPoint position) const {
 		return false;
 	}
 	return _button && buttonInner().contains(position);
+}
+
+bool Manager::overExpandedButton(QPoint position) const {
+	return overCurrentButton(position) && _button->isExpanded();
 }
 
 void Manager::remove(FullMsgId context) {

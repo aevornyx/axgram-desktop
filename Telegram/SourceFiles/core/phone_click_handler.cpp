@@ -18,7 +18,6 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "ax/utils/telegram_helpers.h"
 #include "mtproto/sender.h"
 #include "ui/effects/ripple_animation.h"
-#include "ui/painter.h"
 #include "ui/rect.h"
 #include "ui/widgets/menu/menu_item_base.h"
 #include "ui/widgets/popup_menu.h"
@@ -31,6 +30,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 // AyuGram includes
 #include "ax/utils/telegram_helpers.h"
 
+#include <QtGui/QPainter>
 
 namespace {
 
@@ -49,9 +49,6 @@ public:
 		const QString &phone,
 		not_null<Window::SessionController*> controller);
 
-	bool isEnabled() const override;
-	not_null<QAction*> action() const override;
-
 	void handleKeyPress(not_null<QKeyEvent*> e) override;
 
 	[[nodiscard]] QString firstName() const;
@@ -65,9 +62,8 @@ protected:
 
 private:
 	void prepare();
-	void paint(Painter &p);
+	void paint(QPainter &p);
 
-	const not_null<QAction*> _dummyAction;
 	const style::Menu &_st;
 	rpl::variable<PeerData*> _peer;
 	rpl::variable<bool> _loaded;
@@ -89,7 +85,6 @@ ResolvePhoneAction::ResolvePhoneAction(
 	const QString &phone,
 	not_null<Window::SessionController*> controller)
 : ItemBase(parent, st.menu)
-, _dummyAction(Ui::CreateChild<QAction>(parent))
 , _st(st.menu)
 , _api(&controller->session().mtp())
 , _height(rect::m::sum::v(st::groupCallJoinAsPadding)
@@ -123,7 +118,7 @@ ResolvePhoneAction::ResolvePhoneAction(
 			});
 		}).fail([=](const MTP::Error &error) {
 			if (error.code() == 400) {
-				bool ok = false;
+				auto ok = false;
 				const auto possibleId = formattedPhone.toLongLong(&ok);
 				if (!ok) {
 					_peer.force_assign(nullptr);
@@ -134,34 +129,25 @@ ResolvePhoneAction::ResolvePhoneAction(
 				const auto weak = base::make_weak(this);
 				const auto session = &controller->session();
 
-				searchUserById(
-					possibleId,
-					session,
-					[weak](const QString &username, PeerData *user)
-					{
-						if (!weak) {
-							return;
-						}
-
-						const auto strong = weak.get();
-						if (!strong) {
-							return;
-						}
-
-						if (user) {
-							strong->_peer = user;
-						}
-
-						strong->_loaded.force_assign(true);
+				searchUserById(possibleId, session, [=](
+						const QString &username,
+						PeerData *user) {
+					const auto strong = weak.get();
+					if (!strong) {
+						return;
 					}
-				);
+					if (user) {
+						strong->_peer = user;
+					}
+					strong->_loaded.force_assign(true);
+				});
 			}
 		}).send();
 	}
 
 	paintRequest(
 	) | rpl::on_next([=] {
-		Painter p(this);
+		auto p = QPainter(this);
 		paint(p);
 	}, lifetime());
 
@@ -181,7 +167,7 @@ QString ResolvePhoneAction::lastName() const {
 	return user ? user->lastName : QString();
 }
 
-void ResolvePhoneAction::paint(Painter &p) {
+void ResolvePhoneAction::paint(QPainter &p) {
 	const auto selected = isSelected() && _peer.current();
 	const auto height = contentHeight();
 	if (selected && _st.itemBgOver->c.alpha() < 255) {
@@ -276,7 +262,7 @@ void ResolvePhoneAction::prepare() {
 			_st.widthMin,
 			_st.widthMax);
 		if (!no.isEmpty()) {
-			_below = Ui::Text::String(w);
+			_below = Ui::Text::String(w - rect::m::sum::h(padding));
 		}
 		_above.setMarkedText(_st.itemStyle, { above }, options);
 		_below.setMarkedText(_st.itemStyle, { below }, options);
@@ -287,14 +273,6 @@ void ResolvePhoneAction::prepare() {
 			- padding.right();
 		update();
 	}, lifetime());
-}
-
-bool ResolvePhoneAction::isEnabled() const {
-	return true;
-}
-
-not_null<QAction*> ResolvePhoneAction::action() const {
-	return _dummyAction;
 }
 
 QPoint ResolvePhoneAction::prepareRippleStartPosition() const {

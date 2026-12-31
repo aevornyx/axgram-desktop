@@ -17,7 +17,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "lang/lang_keys.h"
 #include "main/main_session.h"
 #include "ui/text/text_options.h"
-#include "ui/text/text_utilities.h"
+
 #include "styles/style_dialogs.h"
 
 namespace Data {
@@ -41,9 +41,12 @@ constexpr auto kShowChatNamesCount = 20;
 	auto &&peers = ranges::views::all(list);
 	const auto wrapName = [](not_null<History*> history) {
 		const auto name = history->peer->name();
+		const auto unread = !history->pendingClear()
+			&& !history->pendingRemoval()
+			&& history->chatListBadgesState().unread;
 		return st::wrap_rtl(TextWithEntities{
 			.text = name,
-			.entities = (history->chatListBadgesState().unread
+			.entities = (unread
 				? EntitiesInText{
 					{
 						EntityType::Semibold,

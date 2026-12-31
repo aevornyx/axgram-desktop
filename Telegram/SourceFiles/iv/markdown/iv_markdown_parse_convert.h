@@ -10,23 +10,25 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "iv/markdown/iv_markdown_math.h"
 #include "iv/markdown/iv_markdown_parse.h"
 
-#include <cmark-gfm.h>
+#include <tmarkdown.h>
 
 #include <memory>
 #include <vector>
 
 namespace Iv::Markdown {
 
-struct ParserDeleter {
-	void operator()(cmark_parser *parser) const;
+struct DocumentDeleter {
+	void operator()(TMarkdownDocument *document) const;
 };
 
-struct NodeDeleter {
-	void operator()(cmark_node *node) const;
-};
+using DocumentPointer = std::unique_ptr<TMarkdownDocument, DocumentDeleter>;
 
-using ParserPointer = std::unique_ptr<cmark_parser, ParserDeleter>;
-using NodePointer = std::unique_ptr<cmark_node, NodeDeleter>;
+struct ParsedTree {
+	DocumentPointer document;
+	const TMarkdownNode *nodes = nullptr;
+	int count = 0;
+	const uint8_t *strings = nullptr;
+};
 
 struct ParserState {
 	const QByteArray &normalizedSource;
@@ -46,14 +48,25 @@ struct ParsedDetailsBlock {
 	bool ok = false;
 };
 
-[[nodiscard]] bool AttachExtensions(cmark_parser *parser, QString *error);
+struct BudgetedParseResult {
+	ParsedTree tree;
+	bool overMemoryLimit = false;
+};
+
+// tmarkdown drops a parse past the limit, so hostile input can't hold GBs.
+[[nodiscard]] BudgetedParseResult RunBudgetedParse(
+	const QByteArray &source,
+	uint32_t parserOptions);
+
 [[nodiscard]] bool CollectScanMetadata(
-	cmark_node *node,
+	const ParsedTree &tree,
+	int node,
 	ParserState *state,
 	int depth);
 [[nodiscard]] QString NormalizeParsedFragmentId(QString fragment);
 [[nodiscard]] bool ConvertNode(
-	cmark_node *node,
+	const ParsedTree &tree,
+	int node,
 	ParserState *state,
 	int depth,
 	MarkdownNode *out);

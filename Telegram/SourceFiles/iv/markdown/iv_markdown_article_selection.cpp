@@ -6,7 +6,10 @@ For license and copyright information please follow this link:
 https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "iv/markdown/iv_markdown_article_selection.h"
+
 #include "iv/markdown/iv_markdown_prepare_links.h"
+#include "iv/markdown/iv_markdown_prepare_serialize.h"
+#include "lang/lang_text_entity.h"
 #include "ui/text/text_utilities.h"
 #include "ui/widgets/fields/input_field.h"
 
@@ -106,6 +109,9 @@ void RefreshBlockSegmentRect(
 	case SelectableSegmentKind::Photo:
 	case SelectableSegmentKind::Media:
 		segment->outerRect = block.visibleMediaRect;
+		break;
+	case SelectableSegmentKind::ButtonRow:
+		segment->outerRect = block.outer;
 		break;
 	case SelectableSegmentKind::CodeBlock:
 		segment->outerRect = block.outer;
@@ -321,6 +327,21 @@ void RefreshBlockSegmentRect(
 		block.leaf);
 }
 
+[[nodiscard]] TextForMimeData CopyTextForButtonRowBlock(
+		const LaidOutBlock &block) {
+	auto result = TextForMimeData();
+	for (const auto &button : block.buttons) {
+		if (button.label.isEmpty()) {
+			continue;
+		}
+		if (!result.empty()) {
+			result.append(u" "_q);
+		}
+		result.append(button.label.toTextForMimeData());
+	}
+	return result;
+}
+
 [[nodiscard]] int AddSelectableSegment(
 		std::vector<SelectableSegment> *segments,
 		SelectableSegment segment) {
@@ -328,29 +349,6 @@ void RefreshBlockSegmentRect(
 	segment.length = std::max(segment.length, 0);
 	segments->push_back(std::move(segment));
 	return segment.index;
-}
-
-[[nodiscard]] int CompareSelectionPositions(
-		MarkdownArticleSelectionPosition a,
-		MarkdownArticleSelectionPosition b) {
-	if (a.segment != b.segment) {
-		return (a.segment < b.segment) ? -1 : 1;
-	}
-	if (a.offset != b.offset) {
-		return (a.offset < b.offset) ? -1 : 1;
-	}
-	return 0;
-}
-
-[[nodiscard]] MarkdownArticleSelection NormalizeSelection(
-		MarkdownArticleSelection selection) {
-	if (selection.empty()) {
-		return {};
-	}
-	if (CompareSelectionPositions(selection.from, selection.to) > 0) {
-		std::swap(selection.from, selection.to);
-	}
-	return selection;
 }
 
 [[nodiscard]] int LastTableCellSegmentIndex(
@@ -368,7 +366,12 @@ void RefreshBlockSegmentRect(
 	return result;
 }
 
-[[nodiscard]] std::optional<int> SingleTableCellSelection(
+struct TableEndpointCell {
+	int segment = -1;
+	bool leavesTable = false;
+};
+
+[[nodiscard]] std::optional<TableEndpointCell> SingleTableCellSelection(
 		const PaintSelectionState &selectionState,
 		int tableSegmentIndex) {
 	if (selectionState.empty()
@@ -414,7 +417,11 @@ void RefreshBlockSegmentRect(
 	if (tableHit || multipleCells || cellSegment < 0 || spansWholeTable) {
 		return std::nullopt;
 	}
-	return cellSegment;
+	return TableEndpointCell{
+		.segment = cellSegment,
+		.leavesTable = (normalized.from.segment < tableSegmentIndex)
+			|| (normalized.to.segment > lastCellSegment),
+	};
 }
 
 [[nodiscard]] std::optional<TextSelection> BaseTextSelectionForSegment(
@@ -559,18 +566,60 @@ struct RichPageSliceEndpoint {
 	return nullptr;
 }
 
-void ApplyRichPageSliceStartTrim(TextWithEntities *target, int offset) {
-	const auto from = std::clamp(offset, 0, int(target->text.size()));
-	if (from > 0) {
-		*target = Ui::Text::Mid(*target, from);
+[[nodiscard]] std::optional<TextWithEntities> RichPageSliceButtonLabel(
+		const TextWithEntities &text,
+		int position) {
+	auto result = Ui::Text::Mid(text, position, 1);
+	if (!TextHasInlineLinkButton(result)) {
+		return std::nullopt;
 	}
+	ExpandInlineLinkButtons(&result, RichButtonLabelDates::Keep, nullptr);
+	return result;
 }
 
-void ApplyRichPageSliceEndTrim(TextWithEntities *target, int offset) {
-	const auto to = std::clamp(offset, 0, int(target->text.size()));
-	if (to < int(target->text.size())) {
-		*target = Ui::Text::Mid(*target, 0, to);
+[[nodiscard]] bool CutRichPageSliceText(
+		not_null<TextWithEntities*> target,
+		const std::optional<MarkdownArticleLeafPoint> &start,
+		const std::optional<MarkdownArticleLeafPoint> &end) {
+	const auto size = int(target->text.size());
+	auto from = start ? std::clamp(start->position, 0, size) : 0;
+	auto till = end ? std::clamp(end->position, from, size) : size;
+	const auto labelFrom = start ? std::max(start->labelOffset, 0) : 0;
+	const auto labelTill = end ? end->labelOffset : -1;
+	const auto sameLabel = (labelTill >= 0) && (from == till);
+	auto head = tr::marked();
+	auto tail = tr::marked();
+	if (labelFrom > 0 && !sameLabel) {
+		const auto label = RichPageSliceButtonLabel(*target, from);
+		if (!label) {
+			return false;
+		}
+		const auto length = int(label->text.size());
+		head = Ui::Text::Mid(*label, std::min(labelFrom, length));
+		++from;
 	}
+	if (labelTill >= 0) {
+		const auto label = RichPageSliceButtonLabel(*target, till);
+		if (!label) {
+			return false;
+		}
+		const auto length = int(label->text.size());
+		const auto partFrom = sameLabel ? std::min(labelFrom, length) : 0;
+		const auto partTill = std::clamp(labelTill, partFrom, length);
+		if (partTill - partFrom == length) {
+			++till; // an end inside a label is at the start of its button
+		} else if (partFrom < partTill) {
+			tail = Ui::Text::Mid(*label, partFrom, partTill - partFrom);
+		}
+	}
+	if (from > 0 || till < size) {
+		if (from < till) {
+			head.append(Ui::Text::Mid(*target, from, till - from));
+		}
+		head.append(std::move(tail));
+		*target = std::move(head);
+	}
+	return true;
 }
 
 [[nodiscard]] bool RichPageSliceEdgeEmpty(
@@ -682,13 +731,36 @@ void ApplyRichPageSliceEndTrim(TextWithEntities *target, int offset) {
 	return false;
 }
 
+[[nodiscard]] bool LeafSourceInStructuralSelection(
+		const PreparedEditLeafSource &source,
+		const PreparedEditSelection &selection) {
+	switch (selection.kind) {
+	case PreparedEditSelectionKind::Blocks:
+		return PathInBlockRange(source.block, selection.blocks);
+	case PreparedEditSelectionKind::ListItems:
+		return (source.kind == PreparedEditLeafKind::ListItemText)
+			&& (source.block == selection.listItems.block)
+			&& IndexInRange(
+				source.listItemIndex,
+				selection.listItems.from,
+				selection.listItems.till);
+	case PreparedEditSelectionKind::TableRows:
+	case PreparedEditSelectionKind::TableCells:
+	case PreparedEditSelectionKind::None:
+		return false;
+	}
+	return false;
+}
+
 [[nodiscard]] bool BlockBelongsToStructuralSelection(
 		const LaidOutBlock &block,
 		const PreparedEditSelection &selection) {
 	return (block.editListItem
 		&& ListItemSourceInStructuralSelection(*block.editListItem, selection))
 		|| (block.editBlock
-			&& BlockSourceInStructuralSelection(*block.editBlock, selection));
+			&& BlockSourceInStructuralSelection(*block.editBlock, selection))
+		|| (block.editLeaf
+			&& LeafSourceInStructuralSelection(*block.editLeaf, selection));
 }
 
 [[nodiscard]] bool WholeSegmentStructurallySelected(
@@ -704,6 +776,7 @@ void ApplyRichPageSliceEndTrim(TextWithEntities *target, int offset) {
 	case SelectableSegmentKind::Placeholder:
 	case SelectableSegmentKind::Photo:
 	case SelectableSegmentKind::Media:
+	case SelectableSegmentKind::ButtonRow:
 		return BlockBelongsToStructuralSelection(
 			*segment.block,
 			*selectionState.structuralSelection);
@@ -745,16 +818,18 @@ void ApplyRichPageSliceEndTrim(TextWithEntities *target, int offset) {
 		return std::nullopt;
 	}
 	if (segment.tableSegmentIndex >= 0) {
-		if (const auto singleCell = SingleTableCellSelection(
-				selectionState,
-				segment.tableSegmentIndex);
-			singleCell && *singleCell != segment.index) {
+		const auto endpointCell = SingleTableCellSelection(
+			selectionState,
+			segment.tableSegmentIndex);
+		if (endpointCell
+			&& !endpointCell->leavesTable
+			&& (endpointCell->segment != segment.index)) {
 			return std::nullopt;
 		}
-	}
-	if (segment.tableSegmentIndex >= 0
-		&& TableSegmentSelected(selectionState, segment.tableSegmentIndex)) {
-		return std::nullopt;
+		if ((!endpointCell || selectionState.hasStructuralSelection())
+			&& TableSegmentSelected(selectionState, segment.tableSegmentIndex)) {
+			return std::nullopt;
+		}
 	}
 	if (const auto structural = StructuralTextSelectionForSegment(
 			segment,
@@ -843,6 +918,37 @@ void ApplyRichPageSliceEndTrim(TextWithEntities *target, int offset) {
 
 } // namespace
 
+int CompareSelectionPositions(
+		MarkdownArticleSelectionPosition a,
+		MarkdownArticleSelectionPosition b) {
+	if (a.segment != b.segment) {
+		return (a.segment < b.segment) ? -1 : 1;
+	}
+	if (a.offset != b.offset) {
+		return (a.offset < b.offset) ? -1 : 1;
+	}
+	return 0;
+}
+
+MarkdownArticleSelection NormalizeSelection(
+		MarkdownArticleSelection selection) {
+	if (selection.empty()) {
+		return {};
+	}
+	if (CompareSelectionPositions(selection.from, selection.to) > 0) {
+		std::swap(selection.from, selection.to);
+	}
+	return selection;
+}
+
+MarkdownArticleSelectionEndpoint MakeSelectionEndpoint(
+		const MarkdownArticleHitTestResult &result) {
+	return {
+		.segment = result.segmentIndex,
+		.direct = result.direct,
+	};
+}
+
 void CollectSelectableSegments(
 		std::vector<LaidOutBlock> *blocks,
 		std::vector<SelectableSegment> *segments) {
@@ -871,7 +977,7 @@ void CollectSelectableSegments(
 			segment.textRect = block.textRect;
 			segment.textWidth = block.textWidth;
 			segment.align = block.flowTextAlign;
-			segment.length = block.leaf.length();
+			segment.length = block.leaf.length() - block.skipBlockLength;
 			block.segmentIndex = AddSelectableSegment(
 				segments,
 				std::move(segment));
@@ -951,7 +1057,7 @@ void CollectSelectableSegments(
 		case PreparedBlockKind::Placeholder:
 		case PreparedBlockKind::Photo:
 		case PreparedBlockKind::Video:
-		case PreparedBlockKind::Audio:
+		case PreparedBlockKind::Document:
 		case PreparedBlockKind::Map:
 		case PreparedBlockKind::Channel:
 		case PreparedBlockKind::GroupedMedia: {
@@ -1025,6 +1131,16 @@ void CollectSelectableSegments(
 			}
 			continue;
 		}
+		case PreparedBlockKind::ButtonRow: {
+			auto segment = SelectableSegment();
+			segment.kind = SelectableSegmentKind::ButtonRow;
+			segment.block = &block;
+			segment.outerRect = block.outer;
+			segment.length = 1;
+			block.segmentIndex = AddSelectableSegment(
+				segments,
+				std::move(segment));
+		} break;
 		case PreparedBlockKind::List:
 		case PreparedBlockKind::ListItem:
 		case PreparedBlockKind::Quote:
@@ -1313,15 +1429,6 @@ std::optional<TextSelection> TextSelectionForSegment(
 		false);
 }
 
-std::optional<TextSelection> TextSelectionForSegmentIndex(
-		const PaintSelectionState &selectionState,
-		int index) {
-	const auto segment = FindSegment(selectionState.segments, index);
-	return segment
-		? TextSelectionForSegment(*segment, selectionState)
-		: std::nullopt;
-}
-
 std::optional<TextSelection> PaintTextSelectionForSegment(
 		const SelectableSegment &segment,
 		const PaintSelectionState &selectionState) {
@@ -1408,7 +1515,9 @@ TextForMimeData TextForSegment(
 	switch (segment.kind) {
 	case SelectableSegmentKind::TextLeaf:
 		return segment.leaf
-			? segment.leaf->toTextForMimeData(selection)
+			? segment.leaf->toTextForMimeData(TextSelection(
+				selection.from,
+				uint16(std::min(int(selection.to), SegmentLength(segment)))))
 			: TextForMimeData();
 	case SelectableSegmentKind::CodeBlock:
 		return segment.block
@@ -1433,6 +1542,10 @@ TextForMimeData TextForSegment(
 	case SelectableSegmentKind::Media:
 		return segment.block
 			? CopyTextForSingleMediaBlock(*segment.block)
+			: TextForMimeData();
+	case SelectableSegmentKind::ButtonRow:
+		return segment.block
+			? CopyTextForButtonRowBlock(*segment.block)
 			: TextForMimeData();
 	}
 	return TextForMimeData();
@@ -1505,16 +1618,18 @@ TextForMimeData TextForSelectedSegments(
 std::vector<RichPage::Block> RichPageBlocksForSelectedSegments(
 		const RichPage &page,
 		const std::vector<SelectableSegment> &segments,
-		MarkdownArticleSelection selection) {
+		MarkdownArticleSelection selection,
+		Fn<std::optional<MarkdownArticleLeafPoint>(
+			const PreparedEditLeafSource &source,
+			MarkdownArticleSelectionPosition position,
+			MarkdownArticleTextEdge edge)> pointForDisplay) {
 	// Each endpoint maps to a top-level page block index through the
 	// edit-source paths of the nearest contributing segment inside the
 	// selection, skipping empty-edge nodes and coarsely falling back
 	// past unresolvable segments; only directly addressable low-nesting
 	// text leaves get edge-trimmed.
 	selection = NormalizeSelection(selection);
-	if (selection.empty()
-		|| selection.from.segment == selection.to.segment
-		|| page.blocks.empty()) {
+	if (selection.empty() || page.blocks.empty()) {
 		return {};
 	}
 	auto start = std::optional<RichPageSliceEndpoint>();
@@ -1556,27 +1671,54 @@ std::vector<RichPage::Block> RichPageBlocksForSelectedSegments(
 	auto result = std::vector<RichPage::Block>(
 		page.blocks.begin() + firstTop,
 		page.blocks.begin() + lastTop + 1);
-	const auto startTarget = (startDirect
-		&& start->trimLeaf
-		&& selection.from.offset > 0)
+	const auto startTarget = (startDirect && start->trimLeaf)
 		? RichPageSliceTrimTarget(&result.front(), *start->trimLeaf)
 		: nullptr;
 	const auto endTarget = (endDirect && end->trimLeaf)
 		? RichPageSliceTrimTarget(&result.back(), *end->trimLeaf)
 		: nullptr;
-	if (startTarget && startTarget == endTarget) {
-		const auto size = int(startTarget->text.size());
-		const auto from = std::clamp(selection.from.offset, 0, size);
-		const auto to = std::clamp(selection.to.offset, from, size);
-		*startTarget = Ui::Text::Mid(*startTarget, from, to - from);
-	} else {
-		if (startTarget) {
-			ApplyRichPageSliceStartTrim(startTarget, selection.from.offset);
+	const auto pointFor = [&](
+			const PreparedEditLeafSource &source,
+			MarkdownArticleSelectionPosition position,
+			MarkdownArticleTextEdge edge) {
+		const auto segment = FindSegment(&segments, position.segment);
+		position.offset = std::clamp(
+			position.offset,
+			0,
+			SegmentLength(*segment));
+		return pointForDisplay
+			? pointForDisplay(source, position, edge)
+			: std::make_optional(MarkdownArticleLeafPoint{
+				.leaf = source,
+				.position = position.offset,
+			});
+	};
+	const auto startPoint = startTarget
+		? pointFor(
+			*start->trimLeaf,
+			selection.from,
+			MarkdownArticleTextEdge::Start)
+		: std::nullopt;
+	const auto endPoint = endTarget
+		? pointFor(
+			*end->trimLeaf,
+			selection.to,
+			MarkdownArticleTextEdge::End)
+		: std::nullopt;
+	if ((startTarget && !startPoint) || (endTarget && !endPoint)) {
+		return {};
+	} else if (startTarget && startTarget == endTarget) {
+		if (!CutRichPageSliceText(startTarget, startPoint, endPoint)) {
+			return {};
 		}
-		if (endTarget) {
-			ApplyRichPageSliceEndTrim(endTarget, selection.to.offset);
-		}
+	} else if ((startTarget
+			&& !CutRichPageSliceText(startTarget, startPoint, std::nullopt))
+		|| (endTarget
+			&& !CutRichPageSliceText(endTarget, std::nullopt, endPoint))) {
+		return {};
 	}
+	const auto startTrimmed = startPoint
+		&& (startPoint->position > 0 || startPoint->labelOffset > 0);
 	const auto trimListStart = startDirect
 		&& (start->listItem >= 0)
 		&& (result.front().kind == RichPage::BlockKind::List)
@@ -1602,7 +1744,7 @@ std::vector<RichPage::Block> RichPageBlocksForSelectedSegments(
 		}
 	}
 	if (!result.empty()
-		&& RichPageSliceEdgeEmpty(result.front(), startTarget != nullptr)) {
+		&& RichPageSliceEdgeEmpty(result.front(), startTrimmed)) {
 		result.erase(result.begin());
 	}
 	if (!result.empty()

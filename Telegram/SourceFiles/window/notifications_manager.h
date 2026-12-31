@@ -7,9 +7,9 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #pragma once
 
-#include "data/data_message_reaction_id.h"
 #include "base/timer.h"
 #include "base/type_traits.h"
+#include "data/data_message_reaction_id.h"
 #include "media/audio/media_audio_local_cache.h"
 
 class History;
@@ -55,6 +55,7 @@ enum class ManagerType {
 };
 
 enum class ChangeType {
+	AccountSelection,
 	SoundEnabled,
 	FlashBounceEnabled,
 	IncludeMuted,
@@ -111,7 +112,19 @@ public:
 	void clearFromHistory(not_null<History*> history);
 	void clearIncomingFromTopic(not_null<Data::ForumTopic*> topic);
 	void clearIncomingFromSublist(not_null<Data::SavedSublist*> sublist);
-	void clearIncomingFromHistory(not_null<History*> history);
+	void clearIncomingFromHistory(not_null<History*> history, MsgId till = 0);
+	void clearReadFromTopic(
+		not_null<Data::ForumTopic*> topic,
+		MsgId readTillId);
+	void clearReadFromSublist(
+		not_null<Data::SavedSublist*> sublist,
+		MsgId readTillId);
+	[[nodiscard]] bool accountSelected(
+		not_null<Main::Session*> session) const;
+	[[nodiscard]] bool otherAccountSelected(
+		not_null<Main::Session*> session) const;
+	void selectAccounts(not_null<Main::Session*> session, bool enabled);
+	void selectAccounts(Fn<bool(not_null<Main::Session*>)> selected);
 	void clearFromSession(not_null<Main::Session*> session);
 	void clearFromItem(not_null<HistoryItem*> item);
 	void clearAll();
@@ -120,6 +133,7 @@ public:
 
 	[[nodiscard]] rpl::producer<ChangeType> settingsChanged() const;
 	void notifySettingsChanged(ChangeType type);
+	bool setEnabled(bool enabled);
 
 	[[nodiscard]] bool volumeSupported() const;
 	[[nodiscard]] rpl::producer<bool> volumeSupportedValue() const;
@@ -138,6 +152,7 @@ public:
 
 private:
 	struct Waiter;
+	struct Alert;
 
 	struct SkipState {
 		enum Value {
@@ -177,10 +192,20 @@ private:
 		}
 	};
 
+	void clearPending();
+	void clearGrouped();
 	void clearForThreadIf(Fn<bool(not_null<Data::Thread*>)> predicate);
+	void clearReadIncoming(
+		not_null<Data::Thread*> thread,
+		Fn<bool(not_null<HistoryItem*>)> read);
+	void rememberShownIncoming(
+		not_null<Data::Thread*> thread,
+		not_null<HistoryItem*> item);
 
 	[[nodiscard]] SkipState skipNotification(
 		Data::ItemNotification notification) const;
+	[[nodiscard]] bool allowsNotifications(
+		not_null<Main::Session*> session) const;
 	[[nodiscard]] SkipState computeSkipState(
 		Data::ItemNotification notification) const;
 	[[nodiscard]] Timing countTiming(
@@ -210,7 +235,10 @@ private:
 
 	base::flat_map<
 		not_null<Data::Thread*>,
-		base::flat_map<crl::time, PeerData*>> _whenAlerts;
+		base::flat_multi_map<crl::time, Alert>> _whenAlerts;
+	base::flat_map<
+		not_null<Data::Thread*>,
+		base::flat_set<MsgId>> _shownIncoming;
 
 	mutable base::flat_map<
 		SentNotificationId,
@@ -334,6 +362,9 @@ public:
 		not_null<HistoryItem*> item,
 		const QByteArray &option,
 		bool hideContent);
+	[[nodiscard]] static ContextId ItemContextId(not_null<HistoryItem*> item);
+	[[nodiscard]] static ContextId SublistContextId(
+		not_null<Data::SavedSublist*> sublist);
 
 	[[nodiscard]] TextWithEntities addTargetAccountName(
 		TextWithEntities title,

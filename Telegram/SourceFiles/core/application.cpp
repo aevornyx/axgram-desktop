@@ -14,96 +14,125 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "data/data_message_reactions.h"
 #include "data/data_session.h"
 #include "data/data_download_manager.h"
+#include "api/api_feed_events.h"
+#include "api/api_news_interests.h"
+#include "api/api_read_metrics.h"
+#include "api/api_stories.h"
+#include "api/api_updates.h"
+#include "apiwrap.h"
+#include "base/platform/base_platform_global_shortcuts.h"
+#include "base/platform/base_platform_info.h"
+#include "base/platform/base_platform_last_input.h"
+#include "base/platform/base_platform_process.h"
+#include "base/platform/base_platform_url_scheme.h"
 #include "base/battery_saving.h"
+#include "base/concurrent_timer.h"
 #include "base/event_filter.h"
 #include "base/invoke_queued.h"
-#include "base/concurrent_timer.h"
 #include "base/options.h"
 #include "base/qt_signal_producer.h"
+#include "base/qthelp_regex.h"
 #include "base/timer.h"
 #include "base/unixtime.h"
-#include "core/core_settings.h"
-#include "core/update_checker.h"
-#include "core/shortcuts.h"
-#include "core/sandbox.h"
-#include "core/local_url_handlers.h"
-#include "core/launcher.h"
-#include "core/proxy_rotation_manager.h"
-#include "core/ui_integration.h"
-#include "core/version.h"
+#include "boxes/abstract_box.h"
+#include "boxes/keys_legend.h"
+#include "boxes/premium_limits_box.h"
+#include "calls/calls_instance.h"
 #include "chat_helpers/emoji_keywords.h"
 #include "chat_helpers/stickers_emoji_image_loader.h"
-#include "base/platform/base_platform_global_shortcuts.h"
-#include "base/platform/base_platform_url_scheme.h"
-#include "base/platform/base_platform_last_input.h"
-#include "base/platform/base_platform_info.h"
-#include "platform/platform_specific.h"
-#include "platform/platform_integration.h"
-#include "history/history.h"
-#include "apiwrap.h"
-#include "api/api_updates.h"
-#include "calls/calls_instance.h"
+#include "core/cached_webview_availability.h"
+#include "core/click_handler_types.h" // ClickHandlerContext.
+#include "core/core_screenshot_protection.h"
+#include "core/core_settings.h"
+#include "core/core_syntax_highlighting.h"
+#include "core/crash_reports.h"
+#include "core/launcher.h"
+#include "core/local_url_handlers.h"
+#include "core/proxy_rotation_manager.h"
+#include "core/sandbox.h"
+#include "core/shortcuts.h"
+#include "core/ui_integration.h"
+#include "core/update_checker.h"
+#include "core/version.h"
 #include "countries/countries_manager.h"
-#include "iv/iv_delegate_impl.h"
-#include "iv/iv_instance.h"
-#include "iv/iv_data.h"
+#include "data/data_abstract_structure.h"
+#include "data/data_channel.h"
+#include "data/data_download_manager.h"
+#include "data/data_forum.h"
+#include "data/data_message_reactions.h"
+#include "data/data_session.h"
+#include "export/export_manager.h"
+#include "history/history.h"
+#include "inline_bots/bot_attach_web_view.h"
 #include "iv/editor/iv_editor_session.h"
 #include "iv/editor/iv_editor_window.h"
-#include "lang/lang_translator.h"
+#include "iv/iv_delegate_impl.h"
+#include "iv/iv_instance.h"
 #include "lang/lang_cloud_manager.h"
 #include "lang/lang_hardcoded.h"
 #include "lang/lang_instance.h"
-#include "inline_bots/bot_attach_web_view.h"
-#include "mainwidget.h"
-#include "tray.h"
-#include "core/click_handler_types.h" // ClickHandlerContext.
-#include "core/crash_reports.h"
+#include "lang/lang_translator.h"
 #include "main/main_account.h"
 #include "main/main_domain.h"
 #include "main/main_session.h"
-#include "media/view/media_view_overlay_widget.h"
-#include "media/view/media_view_open_common.h"
-#include "mtproto/mtproto_dc_options.h"
-#include "mtproto/mtproto_config.h"
+#include "mainwidget.h"
 #include "media/audio/media_audio_track.h"
-#include "media/player/media_player_instance.h"
-#include "media/player/media_player_float.h"
 #include "media/clip/media_clip_reader.h" // For Media::Clip::Finish().
+#include "media/player/media_player_float.h"
+#include "media/player/media_player_instance.h"
+#include "media/view/media_view_open_common.h"
+#include "media/view/media_view_overlay_widget.h"
+#include "media/media_video_encode.h"
 #include "media/system_media_controls_manager.h"
-#include "window/notifications_manager.h"
-#include "window/themes/window_theme.h"
-#include "ui/widgets/tooltip.h"
-#include "ui/gl/gl_detection.h"
-#include "ui/text/text_options.h"
+#include "mtproto/web_proxy/web_proxy_transport.h"
+#include "mtproto/mtproto_config.h"
+#include "mtproto/mtproto_dc_options.h"
+#include "payments/payments_checkout_process.h"
+#include "platform/platform_integration.h"
+#include "platform/platform_specific.h"
+#include "speech/speech_catalog.h"
+#include "storage/localstorage.h"
+#include "storage/storage_databases.h"
+#include "storage/storage_domain.h"
+#include "storage/storage_folder_archive.h"
+#include "test/test_agent.h"
+#include "tgw/tgw_runtime.h"
+#include "tray.h"
+#include "ui/accessible/ui_accessible_factory.h"
+#include "ui/boxes/confirm_box.h"
+#include "ui/controls/undo_shortcut.h"
 #include "ui/effects/spoiler_mess.h"
+#include "ui/gl/gl_detection.h"
+#include "ui/text/text.h"
+#include "ui/text/text_options.h"
+#include "ui/widgets/tooltip.h"
 #include "ui/cached_round_corners.h"
 #include "ui/power_saving.h"
 #include "ui/screen_reader_mode.h"
-#include "storage/storage_domain.h"
-#include "storage/storage_databases.h"
-#include "storage/localstorage.h"
-#include "payments/payments_checkout_process.h"
-#include "export/export_manager.h"
+#include "ui/webview_helpers.h"
+#include "wallet/wallet_panel.h"
 #include "webrtc/webrtc_environment.h"
+#include "webview/webview_interface.h"
+#include "window/themes/window_theme.h"
+#include "window/notifications_manager.h"
+#include "window/window_columns.h"
+#include "window/window_controller.h"
+#include "window/window_saved_windows.h"
 #include "window/window_separate_id.h"
 #include "window/window_session_controller.h"
-#include "window/window_controller.h"
-#include "boxes/abstract_box.h"
-#include "base/qthelp_regex.h"
-#include "base/qthelp_url.h"
-#include "boxes/premium_limits_box.h"
-#include "ui/accessible/ui_accessible_factory.h"
-#include "ui/boxes/confirm_box.h"
-#include "core/cached_webview_availability.h"
-#include "test/test_agent.h"
 
-#include <QtCore/QStandardPaths>
 #include <QtCore/QMimeDatabase>
+#include <QtCore/QStandardPaths>
 #include <QtGui/QGuiApplication>
 #if QT_VERSION >= QT_VERSION_CHECK(6, 5, 0)
 #include <QtGui/QStyleHints>
 #endif
 #include <QtGui/QScreen>
+
+#ifdef Q_OS_WIN
+#include <QtCore/QFileInfo>
+#include <QtCore/QSettings>
+#endif
 
 #include <ksandbox.h>
 
@@ -119,7 +148,9 @@ namespace {
 
 constexpr auto kQuitPreventTimeoutMs = crl::time(1500);
 constexpr auto kAutoLockTimeoutLateMs = crl::time(3000);
-constexpr auto kClearEmojiImageSourceTimeout = 10 * crl::time(1000);
+constexpr auto kResetSpoilerCacheTimeout = 60 * crl::time(1000);
+constexpr auto kEnterGuardQuiet = crl::time(1500);
+constexpr auto kEnterGuardWaitFocus = 10 * crl::time(1000);
 
 LaunchState GlobalLaunchState/* = LaunchState::Running*/;
 
@@ -160,23 +191,25 @@ struct Application::Private {
 	base::Timer quitTimer;
 	UiIntegration uiIntegration;
 	Settings settings;
+	Stickers::EmojiImages emojiImages;
 	std::unique_ptr<ProxyRotationManager> proxyRotation;
 };
 
-Application::Application()
+Application::Application(Cli::Activation &activation)
 : QObject()
+, _activation(activation)
 , _private(std::make_unique<Private>())
 , _platformIntegration(Platform::Integration::Create())
 , _batterySaving(std::make_unique<base::BatterySaving>())
 , _mediaDevices(std::make_unique<Webrtc::Environment>())
+, _screenshotProtection(std::make_unique<ScreenshotProtection>())
 , _databases(std::make_unique<Storage::Databases>())
 , _animationsManager(std::make_unique<Ui::Animations::Manager>())
-, _clearEmojiImageLoaderTimer([=] { clearEmojiSourceImages(); })
 , _audio(std::make_unique<Media::Audio::Instance>())
 , _fallbackProductionConfig(
 	std::make_unique<MTP::Config>(MTP::Environment::Production))
 , _downloadManager(std::make_unique<Data::DownloadManager>())
-, _domain(std::make_unique<Main::Domain>(cDataFile()))
+, _domain(std::make_unique<Main::Domain>(Launcher::Instance().dataFile()))
 , _exportManager(std::make_unique<Export::Manager>())
 , _calls(std::make_unique<Calls::Instance>())
 , _iv(std::make_unique<Iv::Instance>(
@@ -184,20 +217,21 @@ Application::Application()
 , _langpack(std::make_unique<Lang::Instance>())
 , _langCloudManager(std::make_unique<Lang::CloudManager>(langpack()))
 , _emojiKeywords(std::make_unique<ChatHelpers::EmojiKeywords>())
+, _speechCatalog(std::make_unique<Speech::Catalog>())
 , _tray(std::make_unique<Tray>())
 , _setupEmailLock(false)
-, _autoLockTimer([=] { checkAutoLock(); }) {
+, _autoLockTimer([=] { checkAutoLock(); })
+, _resetSpoilerCacheTimer([=] {
+	Ui::Text::DefaultSpoilerCache()->reset();
+}) {
 	Ui::Integration::Set(&_private->uiIntegration);
 	_private->proxyRotation = std::make_unique<ProxyRotationManager>();
 
 	_platformIntegration->init();
 
 	passcodeLockChanges(
-	) | rpl::on_next([=](bool locked) {
+	) | rpl::on_next([=] {
 		_shouldLockAt = 0;
-		if (locked) {
-			closeAdditionalWindows();
-		}
 	}, _lifetime);
 
 	passcodeLockChanges(
@@ -217,6 +251,36 @@ Application::Application()
 			UpdateChecker().setMtproto(session);
 		}
 	}, _lifetime);
+
+	MTP::WebProxy::Transport::StateChanges(
+	) | rpl::on_next([=](
+			const MTP::WebProxy::Transport::StateChange &change) {
+		using State = MTP::WebProxy::Transport::State;
+		if (change.state != State::WaitingForBrowser) {
+			if (_webProxyFallbackBox) {
+				_webProxyFallbackBox->closeBox();
+			}
+			return;
+		}
+		const auto &proxy = settings().proxy();
+		if (_webProxyFallbackBox
+			|| !proxy.isEnabled()
+			|| proxy.selected() != change.proxy) {
+			return;
+		}
+		_webProxyFallbackBox = Ui::show(Ui::MakeConfirmBox({
+			.text = tr::lng_proxy_web_fallback(tr::now),
+			.confirmed = [=] {
+				const auto &current = settings().proxy();
+				if (current.isEnabled()
+					&& current.selected() == change.proxy) {
+					MTP::WebProxy::Transport::OpenBrowser(change.proxy);
+				}
+			},
+			.confirmText = tr::lng_proxy_web_open(tr::now),
+			.cancelText = tr::lng_cancel(tr::now),
+		}), Ui::LayerOption::KeepOther);
+	}, _lifetime);
 }
 
 void Application::closeAdditionalWindows() {
@@ -224,6 +288,7 @@ void Application::closeAdditionalWindows() {
 	for (const auto &[index, account] : _domain->accounts()) {
 		if (account->sessionExists()) {
 			account->session().attachWebView().closeAll();
+			Wallet::CloseWallet(&account->session());
 		}
 	}
 	_iv->closeAll();
@@ -232,6 +297,9 @@ void Application::closeAdditionalWindows() {
 
 Application::~Application() {
 	AxMedia::Flush();
+	if (_savedWindows) {
+		_savedWindows->writeNow();
+	}
 	if (_saveSettingsTimer && _saveSettingsTimer->isActive()) {
 		Local::writeSettings();
 	}
@@ -240,7 +308,7 @@ Application::~Application() {
 	setLastActiveWindow(nullptr);
 	_windowInSettings = _lastActivePrimaryWindow = nullptr;
 	_closingAsyncWindows.clear();
-	_windows.clear();
+	base::take(_windows);
 	_mediaView = nullptr;
 	_notifications->clearAllFast();
 
@@ -254,11 +322,13 @@ Application::~Application() {
 
 	_private->proxyRotation = nullptr;
 	_domain->finish();
+	MTP::WebProxy::Transport::Shutdown();
 
 	Local::finish();
 
 	Shortcuts::Finish();
 
+	Tgw::Runtime::Finish();
 	Ui::Emoji::Clear();
 	Media::Clip::Finish();
 
@@ -285,9 +355,13 @@ void Application::run() {
 	style::SetCustomFont(settings().customFontFamily());
 	style::internal::StartFonts();
 
-	Test::ApplyStartupOverrides();
+	if (!Test::ApplyStartupOverrides()) {
+		Quit();
+		return;
+	}
 
-	ValidateScale();
+	const auto &options = Launcher::Instance().launchRequest().options;
+	ValidateScale(Test::Active() ? std::nullopt : options.scale);
 
 	refreshGlobalProxy(); // Depends on app settings being read.
 
@@ -300,7 +374,7 @@ void Application::run() {
 		cSetAutoStart(false);
 	}
 
-	if (cLaunchMode() == LaunchModeAutoStart && Platform::AutostartSkip()) {
+	if (options.autoStart && Platform::AutostartSkip()) {
 		Platform::AutostartToggle(false);
 		Quit();
 		return;
@@ -315,11 +389,17 @@ void Application::run() {
 	Ui::InitTextOptions();
 	Ui::StartCachedCorners();
 	Ui::Emoji::Init();
-	Ui::PreloadTextSpoilerMask();
+	Ui::PreloadTextSpoilerMask(_lifetime);
+	SetupSyntaxHighlighting();
 	startShortcuts();
-	startEmojiImageLoader();
+	emojiImages().start(
+		settings().largeEmoji(),
+		settings().largeEmojiChanges());
 	startSystemDarkModeViewer();
 	Media::Player::start(_audio.get());
+	Media::Encode::ClearStaleTempFiles();
+	Storage::ClearStaleArchiveFiles();
+	Webview::ClearStaleTemporaryStorage();
 
 	if (MediaControlsManager::Supported()) {
 		_mediaControlsManager = std::make_unique<MediaControlsManager>();
@@ -333,15 +413,20 @@ void Application::run() {
 	}, _lifetime);
 
 	style::ShortAnimationPlaying(
-	) | rpl::on_next([=](bool playing) {
+	) | rpl::combine_previous(
+		false
+	) | rpl::on_next([=](bool was, bool playing) {
 		if (playing) {
 			MTP::details::pause();
-		} else {
+		} else if (was) {
 			MTP::details::unpause();
 		}
 	}, _lifetime);
 
 	DEBUG_LOG(("Application Info: inited..."));
+	LOG(("Qt version: %1 (compiled with %2)").arg(
+		QString::fromLatin1(qVersion()),
+		QString::fromLatin1(QT_VERSION_STR)));
 
 	DEBUG_LOG(("Application Info: starting app..."));
 
@@ -351,6 +436,8 @@ void Application::run() {
 	// Check now to avoid re-entrance later.
 	[[maybe_unused]] const auto &webviewAvailability
 		= Core::CachedWebviewAvailability();
+
+	_savedWindows = std::make_unique<Window::SavedWindows>(this);
 
 	_windows.emplace(nullptr, std::make_unique<Window::Controller>());
 	setLastActiveWindow(_windows.front().second.get());
@@ -409,9 +496,7 @@ void Application::run() {
 	DEBUG_LOG(("Application Info: showing."));
 	_lastActivePrimaryWindow->finishFirstShow();
 
-	if (!_lastActivePrimaryWindow->locked() && cStartToSettings()) {
-		_lastActivePrimaryWindow->showSettings();
-	}
+	checkStartSettings();
 
 	_lastActivePrimaryWindow->updateIsActiveFocus();
 
@@ -426,7 +511,7 @@ void Application::run() {
 
 	_openInMediaViewRequests.events(
 	) | rpl::on_next([=](Media::View::OpenRequest &&request) {
-		if (_mediaView) {
+		if (_mediaView && !passcodeLocked()) {
 			_mediaView->show(std::move(request));
 		}
 	}, _lifetime);
@@ -440,12 +525,40 @@ void Application::run() {
 
 	processCreatedWindow(_lastActivePrimaryWindow);
 
+	_savedWindows->startRestore();
+
 	Test::Fire(u"launch_finished"_q);
 	Test::Start();
 }
 
 void Application::autoRegisterUrlScheme() {
-	if (!OptionSkipUrlSchemeRegister.value()) {
+#ifdef Q_OS_WIN
+	// A portable build must not take over links from an installed copy.
+	const auto executable = QFileInfo(
+		Platform::ExecutablePathForShortcuts()).canonicalFilePath();
+	for (const auto hive : { u"HKEY_CURRENT_USER"_q, u"HKEY_LOCAL_MACHINE"_q }) {
+		for (const auto format : {
+				QSettings::Registry64Format,
+				QSettings::Registry32Format }) {
+			const auto registry = hive
+				+ u"\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\"_q
+				+ u"{12FFD268-D3BF-43EB-8CC0-4CA437920205}_is1"_q;
+			const auto settings = QSettings(registry, format);
+			const auto directory = settings.value(u"InstallLocation"_q).toString();
+			if (directory.isEmpty()) {
+				continue;
+			}
+			const auto installed = QFileInfo(
+				directory + u"/AxGram.exe"_q).canonicalFilePath();
+			if (!installed.isEmpty()
+				&& installed.compare(executable, Qt::CaseInsensitive) != 0) {
+				return;
+			}
+		}
+	}
+#endif
+	if (!OptionSkipUrlSchemeRegister.value()
+		&& Test::AllowAutomaticUrlRegistration()) {
 		InvokeQueued(this, [] { RegisterUrlScheme(); });
 	}
 }
@@ -468,6 +581,12 @@ void Application::checkWindowId(not_null<Window::Controller*> window) {
 			_windows.emplace(id, std::move(found));
 			break;
 		}
+	}
+	if (_savedWindows) {
+		_savedWindows->scheduleSave();
+	}
+	if (!_lastActiveWindow) {
+		setLastActiveWindow(window);
 	}
 }
 
@@ -572,6 +691,9 @@ void Application::enumerateWindows(Fn<void(
 
 void Application::processCreatedWindow(
 		not_null<Window::Controller*> window) {
+	if (_savedWindows) {
+		_savedWindows->attachToWindow(window);
+	}
 	window->openInMediaViewRequests(
 	) | rpl::start_to_stream(_openInMediaViewRequests, window->lifetime());
 
@@ -581,7 +703,7 @@ void Application::processCreatedWindow(
 }
 
 void Application::startMediaView() {
-#ifdef Q_OS_MAC
+#ifdef Q_OS_MACOS
 	// On macOS we create some windows async, otherwise they're
 	// added to the Dock Menu as a visible window and are removed
 	// only after first show and then hide.
@@ -589,7 +711,7 @@ void Application::startMediaView() {
 		_mediaView = std::make_unique<Media::View::OverlayWidget>();
 		_mediaView->setSystemMediaControls(_mediaControlsManager.get());
 	});
-#elif defined Q_OS_WIN // Q_OS_MAC || Q_OS_WIN
+#elif defined Q_OS_WIN // Q_OS_MACOS || Q_OS_WIN
 	// On Windows we needed such hack for the main window, otherwise
 	// somewhere inside the media viewer creating code its geometry
 	// was broken / lost to some invalid values.
@@ -600,20 +722,20 @@ void Application::startMediaView() {
 #else
 	_mediaView = std::make_unique<Media::View::OverlayWidget>();
 	_mediaView->setSystemMediaControls(_mediaControlsManager.get());
-#endif // Q_OS_MAC || Q_OS_WIN
+#endif // Q_OS_MACOS || Q_OS_WIN
 }
 
 void Application::startTray() {
-#ifdef Q_OS_MAC
+#ifdef Q_OS_MACOS
 	// On macOS we create some windows async, otherwise they're
 	// added to the Dock Menu as a visible window and are removed
 	// only after first show and then hide, tray icon being "Item-0".
 	InvokeQueued(this, [=] {
 		createTray();
 	});
-#else // Q_OS_MAC
+#else // Q_OS_MACOS
 	createTray();
-#endif // Q_OS_MAC
+#endif // Q_OS_MACOS
 }
 
 void Application::createTray() {
@@ -662,24 +784,6 @@ void Application::activate() {
 	}
 }
 
-auto Application::prepareEmojiSourceImages()
--> std::shared_ptr<Ui::Emoji::UniversalImages> {
-	const auto &images = Ui::Emoji::SourceImages();
-	if (settings().largeEmoji()) {
-		return images;
-	}
-	Ui::Emoji::ClearSourceImages(images);
-	return std::make_shared<Ui::Emoji::UniversalImages>(images->id());
-}
-
-void Application::clearEmojiSourceImages() {
-	_emojiImageLoader.with([](Stickers::EmojiImageLoader &loader) {
-		crl::on_main([images = loader.releaseImages()]{
-			Ui::Emoji::ClearSourceImages(images);
-		});
-	});
-}
-
 bool Application::isActiveForTrayMenu() const {
 	return ranges::any_of(ranges::views::values(_windows), [=](
 			const std::unique_ptr<Window::Controller> &controller) {
@@ -698,16 +802,36 @@ bool Application::hideMediaView() {
 	return false;
 }
 
+Media::View::ShownMediaState Application::mediaViewShown() const {
+	return _mediaView
+		? _mediaView->shownMedia()
+		: Media::View::ShownMediaState();
+}
+
+auto Application::mediaViewShownChanges() const
+-> rpl::producer<Media::View::ShownMediaState> {
+	if (!_mediaView) {
+		return rpl::never<Media::View::ShownMediaState>();
+	}
+	return _mediaView->shownMediaChanges();
+}
+
 bool Application::eventFilter(QObject *object, QEvent *e) {
 	switch (e->type()) {
 	case QEvent::KeyPress: {
 		updateNonIdle();
 		_inAppKeyPressed.fire({});
 		const auto event = static_cast<QKeyEvent*>(e);
+		if (skipGuardedEnter(event)
+			|| Ui::HandleUndoKey(object, event)) {
+			return true;
+		}
 		if (base::Platform::GlobalShortcuts::IsToggleFullScreenKey(event)
 			&& toggleActiveWindowFullScreen()) {
 			return true;
 		} else if (Shortcuts::HandlePossibleChatSwitch(event)) {
+			return true;
+		} else if (HandleKeysLegendHotkey(this, object, event)) {
 			return true;
 		}
 	} break;
@@ -719,9 +843,15 @@ bool Application::eventFilter(QObject *object, QEvent *e) {
 
 	case QEvent::KeyRelease: {
 		const auto event = static_cast<QKeyEvent*>(e);
-		if (Shortcuts::HandlePossibleChatSwitch(event)) {
+		if (skipGuardedEnter(event)
+			|| Shortcuts::HandlePossibleChatSwitch(event)) {
 			return true;
 		}
+	} break;
+
+	case QEvent::FocusIn:
+	case QEvent::WindowActivate: {
+		enterGuardFocusChanged();
 	} break;
 
 	case QEvent::ShortcutOverride: {
@@ -760,9 +890,14 @@ bool Application::eventFilter(QObject *object, QEvent *e) {
 							return url.toString();
 						}),
 						StartUrlRequiresActivate);
-					cRefStartUrls() << base::take(_urlsToOpen);
-					checkStartUrls();
-					if (_lastActivePrimaryWindow && activateRequired) {
+					_activation.urls << base::take(_urlsToOpen);
+					const auto activated = checkStartUrlsActivating();
+					if (!activateRequired) {
+						return;
+					} else if (activated) {
+						base::Platform::ActivateThisProcessWindow(
+							activated->winId());
+					} else if (_lastActivePrimaryWindow) {
 						_lastActivePrimaryWindow->activate();
 					}
 				});
@@ -883,6 +1018,12 @@ void Application::setCurrentProxy(
 	my.setSelected(proxy);
 	my.setSettings(settings);
 	const auto now = current();
+	if (_badProxyConfiguration && *_badProxyConfiguration != now) {
+		_badProxyConfiguration.reset();
+		if (const auto box = base::take(_badProxyDisableBox)) {
+			box->closeBox();
+		}
+	}
 	refreshGlobalProxy();
 	_proxyChanges.fire({ was, now });
 	my.connectionTypeChangesNotify();
@@ -903,19 +1044,31 @@ auto Application::proxyChanges() const -> rpl::producer<ProxyChange> {
 	return _proxyChanges.events();
 }
 
-void Application::badMtprotoConfigurationError() {
-	if (settings().proxy().isEnabled() && !_badProxyDisableBox) {
-		const auto disableCallback = [=] {
-			setCurrentProxy(
-				settings().proxy().selected(),
-				MTP::ProxyData::Settings::System);
-		};
-		_badProxyDisableBox = Ui::show(
-			Ui::MakeInformBox(Lang::Hard::ProxyConfigError()));
-		_badProxyDisableBox->boxClosing(
-		) | rpl::on_next(
-			disableCallback,
-			_badProxyDisableBox->lifetime());
+void Application::badMtprotoConfigurationError(const MTP::ProxyData &proxy) {
+	const auto &current = settings().proxy();
+	if (_badProxyDisableBox
+		|| _badProxyConfiguration == proxy
+		|| !current.isEnabled()
+		|| current.selected() != proxy) {
+		return;
+	}
+	_badProxyConfiguration = proxy;
+	_badProxyDisableBox = Ui::show(Ui::MakeConfirmBox({
+		.text = Lang::Hard::ProxyConfigError(),
+		.confirmed = [=](Fn<void()> close) {
+			close();
+			const auto &current = settings().proxy();
+			if (current.isEnabled() && current.selected() == proxy) {
+				setCurrentProxy(
+					current.selected(),
+					MTP::ProxyData::Settings::System);
+			}
+		},
+		.confirmText = tr::lng_proxy_disable(),
+		.cancelText = tr::lng_cancel(),
+	}), Ui::LayerOption::KeepOther);
+	if (!_badProxyDisableBox) {
+		_badProxyConfiguration.reset();
 	}
 }
 
@@ -928,32 +1081,8 @@ void Application::startLocalStorage() {
 	}, _lifetime);
 }
 
-void Application::startEmojiImageLoader() {
-	_emojiImageLoader.with([
-		source = prepareEmojiSourceImages(),
-		large = settings().largeEmoji()
-	](Stickers::EmojiImageLoader &loader) mutable {
-		loader.init(std::move(source), large);
-	});
-
-	settings().largeEmojiChanges(
-	) | rpl::on_next([=](bool large) {
-		if (large) {
-			_clearEmojiImageLoaderTimer.cancel();
-		} else {
-			_clearEmojiImageLoaderTimer.callOnce(
-				kClearEmojiImageSourceTimeout);
-		}
-	}, _lifetime);
-
-	Ui::Emoji::Updated(
-	) | rpl::on_next([=] {
-		_emojiImageLoader.with([
-			source = prepareEmojiSourceImages()
-		](Stickers::EmojiImageLoader &loader) mutable {
-			loader.switchTo(std::move(source));
-		});
-	}, _lifetime);
+Stickers::EmojiImages &Application::emojiImages() {
+	return _private->emojiImages;
 }
 
 void Application::setScreenIsLocked(bool locked) {
@@ -961,7 +1090,19 @@ void Application::setScreenIsLocked(bool locked) {
 }
 
 bool Application::screenIsLocked() const {
-	return _screenIsLocked;
+	return _screenIsLocked.current();
+}
+
+rpl::producer<bool> Application::screenIsLockedValue() const {
+	return _screenIsLocked.value();
+}
+
+void Application::notifySystemSleep() {
+	_systemSleep.fire({});
+}
+
+rpl::producer<> Application::systemSleepEvents() const {
+	return _systemSleep.events();
 }
 
 void Application::floatPlayerToggleGifsPaused(bool paused) {
@@ -1040,6 +1181,7 @@ void Application::checkLocalTime() {
 }
 
 void Application::handleAppActivated() {
+	_resetSpoilerCacheTimer.cancel();
 	checkLocalTime();
 	if (_lastActiveWindow) {
 		_lastActiveWindow->updateIsActiveFocus();
@@ -1057,6 +1199,7 @@ void Application::handleAppDeactivated() {
 		session->updates().updateOnline();
 	}
 	Ui::Tooltip::Hide();
+	_resetSpoilerCacheTimer.callOnce(kResetSpoilerCacheTimeout);
 }
 
 rpl::producer<bool> Application::appDeactivatedValue() const {
@@ -1137,6 +1280,30 @@ bool Application::uploadPreventsQuit() {
 	return false;
 }
 
+bool Application::storyPostPreventsQuit() {
+	if (!_domain->started()) {
+		return false;
+	}
+	for (const auto &[index, account] : _domain->accounts()) {
+		if (!account->sessionExists()) {
+			continue;
+		}
+		auto &session = account->session();
+		if (session.api().stories().posting()) {
+			session.api().stories().stopPostingWithConfirmation([=] {
+				for (const auto &[index, account] : _domain->accounts()) {
+					if (account->sessionExists()) {
+						account->session().api().stories().cancelPosting();
+					}
+				}
+				Quit();
+			});
+			return true;
+		}
+	}
+	return false;
+}
+
 bool Application::downloadPreventsQuit() {
 	if (_downloadManager->loadingInProgress()) {
 		_downloadManager->loadingStopWithConfirmation([=] { Quit(); });
@@ -1147,6 +1314,7 @@ bool Application::downloadPreventsQuit() {
 
 bool Application::preventsQuit(QuitReason reason) {
 	if (exportPreventsQuit()
+		|| storyPostPreventsQuit()
 		|| uploadPreventsQuit()
 		|| downloadPreventsQuit()) {
 		return true;
@@ -1185,46 +1353,93 @@ bool Application::canApplyLangPackWithoutRestart() const {
 	return true;
 }
 
+void Application::checkStartSettings() {
+	if (_activation.settings
+		&& !_setupEmailLock.current()
+		&& _lastActivePrimaryWindow
+		&& !_lastActivePrimaryWindow->locked()) {
+		_activation.settings = false;
+		_lastActivePrimaryWindow->showSettings();
+	}
+}
+
 void Application::checkStartUrls() {
 	if (_setupEmailLock.current()) {
 		return;
 	}
 	if (!Core::App().passcodeLocked()) {
-		cRefStartUrls() = ranges::views::all(
-			cRefStartUrls()
+		const auto urls = base::take(_activation.urls);
+		auto left = ranges::views::all(
+			urls
 		) | ranges::views::filter([&](const QUrl &url) {
 			if (url.scheme() == u"tonsite"_q) {
 				iv().showTonSite(url.toString(), {});
 				return false;
+			}
+			const auto session = _lastActivePrimaryWindow
+				? _lastActivePrimaryWindow->maybeSession()
+				: nullptr;
+			if (session && session->updates().simRestricted()) {
+				return false;
+			} else if (url.scheme() == u"ton"_q) {
+				const auto window = _lastActivePrimaryWindow;
+				const auto controller = (window && !window->locked())
+					? window->sessionController()
+					: nullptr;
+				if (!controller) {
+					return true;
+				}
+				Wallet::OpenTransferLink(
+					controller,
+					url.toString(QUrl::FullyEncoded));
+				return false;
 			} else if (_lastActivePrimaryWindow) {
 				const auto local = TryConvertUrlToLocal(url.toString());
-				return !openLocalUrl(local, {});
+				return IsGetPremiumLocalUrl(local)
+					? !openInternalUrl(local, {})
+					: !openLocalUrl(local, {});
 			}
 			return true;
 		}) | ranges::to<QList<QUrl>>;
+		if (left.size() < urls.size()) {
+			guardEnter();
+		}
+		left.append(base::take(_activation.urls));
+		_activation.urls = std::move(left);
 	}
-	if (!cRefStartUrls().isEmpty()
+	if (!_activation.urls.isEmpty()
 		&& _lastActivePrimaryWindow
 		&& !_lastActivePrimaryWindow->locked()) {
-		auto interprets = QStringList();
 		auto paths = QStringList();
-		cRefStartUrls() = ranges::views::all(
-			cRefStartUrls()
+		_activation.urls = ranges::views::all(
+			_activation.urls
 		) | ranges::views::filter([&](const QUrl &url) {
-			if (url.scheme() == u"interpret"_q) {
-				interprets.append(url.path());
-				return false;
-			} else if (url.isLocalFile()) {
+			if (url.isLocalFile()) {
 				paths.append(url.toLocalFile());
 				return false;
 			}
 			return true;
 		}) | ranges::to<QList<QUrl>>;
-		if (!interprets.isEmpty() || !paths.isEmpty()) {
+		if (!paths.isEmpty()) {
 			_lastActivePrimaryWindow->widget()->handleStartFiles(
-				std::move(interprets),
 				std::move(paths));
 		}
+	}
+}
+
+QPointer<QWidget> Application::checkStartUrlsActivating() {
+	if (_startUrlActivated) {
+		checkStartUrls();
+		return nullptr;
+	}
+	_startUrlActivated.emplace();
+	checkStartUrls();
+	return *base::take(_startUrlActivated);
+}
+
+void Application::registerWindowActivation(not_null<QWidget*> window) {
+	if (_startUrlActivated) {
+		*_startUrlActivated = window.get();
 	}
 }
 
@@ -1240,7 +1455,7 @@ bool Application::openLocalUrl(const QString &url, QVariant context) {
 			: _lastActivePrimaryWindow
 			? _lastActivePrimaryWindow->sessionController()
 			: nullptr;
-		if (TryRouterForLocalUrl(controller, command)) {
+		if (TryRouterForLocalUrl(controller, command, context)) {
 			return true;
 		}
 	}
@@ -1265,12 +1480,15 @@ bool Application::openCustomUrl(
 		|| passcodeLocked()) {
 		return false;
 	}
-	static const auto kTagExp = QRegularExpression(
-		u"^\\~[a-zA-Z0-9_\\-]+\\~:"_q);
 	auto skip = protocol.size();
-	const auto match = kTagExp.match(base::StringViewMid(urlTrimmed, skip));
-	if (match.hasMatch()) {
-		skip += match.capturedLength();
+	if (protocol == u"internal:"_q) {
+		static const auto kTagExp = QRegularExpression(
+			u"^\\~[a-zA-Z0-9_\\-]+\\~:"_q);
+		const auto match = kTagExp.match(
+			base::StringViewMid(urlTrimmed, skip));
+		if (match.hasMatch()) {
+			skip += match.capturedLength();
+		}
 	}
 	const auto command = base::StringViewMid(urlTrimmed, skip, 8192);
 	const auto my = context.value<ClickHandlerContext>();
@@ -1292,7 +1510,11 @@ bool Application::openCustomUrl(
 }
 
 void Application::preventOrInvoke(Fn<void()> &&callback) {
-	_lastActivePrimaryWindow->preventOrInvoke(std::move(callback));
+	if (_lastActivePrimaryWindow) {
+		_lastActivePrimaryWindow->preventOrInvoke(std::move(callback));
+	} else {
+		callback();
+	}
 }
 
 void Application::updateWindowTitles() {
@@ -1303,18 +1525,48 @@ void Application::updateWindowTitles() {
 
 void Application::lockByPasscode() {
 	_passcodeLock = true;
+	// After the lock observers: closing windows may run queued callbacks.
+	closeAdditionalWindows();
 	enumerateWindows([&](not_null<Window::Controller*> w) {
 		w->setupPasscodeLock();
 	});
 	if (_mediaView) {
 		_mediaView->close();
 	}
+	_calls->hidePanelLayers();
 }
 
 void Application::maybeLockByPasscode() {
-	preventOrInvoke([=] {
-		lockByPasscode();
-	});
+	// First, because a question elsewhere may make another window primary.
+	const auto primary = _lastActivePrimaryWindow;
+	if (!primary || !askToStopRecording(primary)) {
+		preventOrInvoke([=] {
+			lockIfNotRecording();
+		});
+	}
+}
+
+void Application::lockIfNotRecording() {
+	for (const auto &window : ranges::views::values(_windows)) {
+		if (askToStopRecording(window.get())) {
+			return;
+		}
+	}
+	lockByPasscode();
+}
+
+bool Application::askToStopRecording(
+		not_null<Window::Controller*> window) {
+	const auto content = window->widget()->sessionContent();
+	if (!content
+		|| !content->preventsLock([=] { lockIfNotRecording(); })) {
+		return false;
+	}
+	if (_mediaView && _mediaView->takeFocusFrom(window->widget())) {
+		_mediaView->close();
+	}
+	window->activate();
+	return true;
 }
 
 void Application::unlockPasscode() {
@@ -1322,6 +1574,7 @@ void Application::unlockPasscode() {
 	enumerateWindows([&](not_null<Window::Controller*> w) {
 		w->clearPasscodeLock();
 	});
+	checkStartSettings();
 }
 
 void Application::clearPasscodeLock() {
@@ -1331,6 +1584,49 @@ void Application::clearPasscodeLock() {
 
 bool Application::passcodeLocked() const {
 	return _passcodeLock.current();
+}
+
+void Application::guardEnter() {
+	const auto now = crl::now();
+	_enterGuardWaitsFocusTill = now + kEnterGuardWaitFocus;
+	_enterGuardTill = now + kEnterGuardQuiet;
+	_enterGuardRepeats = true;
+}
+
+void Application::enterGuardFocusChanged() {
+	if (!_enterGuardTill) {
+		return;
+	}
+	const auto now = crl::now();
+	if (now < _enterGuardWaitsFocusTill || now < _enterGuardTill) {
+		_enterGuardTill = now + kEnterGuardQuiet;
+		_enterGuardRepeats = true;
+	}
+}
+
+bool Application::skipGuardedEnter(not_null<QKeyEvent*> e) {
+	if (!_enterGuardTill
+		|| (e->key() != Qt::Key_Return && e->key() != Qt::Key_Enter)) {
+		return false;
+	}
+	const auto focus = QApplication::focusWidget();
+	if (focus
+		&& Ui::IsWebview(focus)
+		&& !focus->inherits("QWindowContainer")) {
+		return false; // the Linux web view takes its keys through Qt
+	}
+	const auto now = crl::now();
+	const auto held = _enterGuardRepeats && e->isAutoRepeat();
+	if (now >= _enterGuardTill && !held) {
+		if (e->type() == QEvent::KeyPress) {
+			_enterGuardWaitsFocusTill = 0;
+			_enterGuardRepeats = false;
+		}
+		return false;
+	}
+	_enterGuardTill = now + kEnterGuardQuiet;
+	_enterGuardRepeats = true;
+	return true;
 }
 
 void Application::updateNonIdle() {
@@ -1371,6 +1667,7 @@ void Application::unlockSetupEmail() {
 	enumerateWindows([&](not_null<Window::Controller*> w) {
 		w->clearSetupEmailLock();
 	});
+	checkStartSettings();
 	checkStartUrls();
 }
 
@@ -1384,6 +1681,7 @@ bool Application::someSessionExists() const {
 }
 
 void Application::checkAutoLock(crl::time lastNonIdleTime) {
+	// Cached verification stops planted bytes from disarming idle locking.
 	if (!_domain->local().hasLocalPasscode()
 		|| passcodeLocked()
 		|| !someSessionExists()) {
@@ -1424,9 +1722,15 @@ void Application::localPasscodeChanged() {
 	checkAutoLock(crl::now());
 }
 
-bool Application::savingPositionFor(
+bool Application::isWindowInSettings(
 		not_null<Window::Controller*> window) const {
-	return !_windowInSettings || (_windowInSettings == window);
+	return (_windowInSettings == window);
+}
+
+void Application::reseedWindowInSettings() {
+	if (_windowInSettings) {
+		_windowInSettings->columns().seedFromSettings();
+	}
 }
 
 bool Application::hasActiveWindow(not_null<Main::Session*> session) const {
@@ -1464,9 +1768,10 @@ Window::Controller *Application::separateWindowFor(
 	return nullptr;
 }
 
-Window::Controller *Application::ensureSeparateWindowFor(
+not_null<Window::Controller*> Application::ensureSeparateWindowFor(
 		Window::SeparateId id,
-		MsgId showAtMsgId) {
+		MsgId showAtMsgId,
+		const MessageHighlightId &highlight) {
 	const auto activate = [&](not_null<Window::Controller*> window) {
 		window->activate();
 		return window;
@@ -1475,17 +1780,22 @@ Window::Controller *Application::ensureSeparateWindowFor(
 		if (id.thread
 			&& id.type == Window::SeparateType::Chat
 			&& !passcodeLocked()) {
+			auto params = Window::SectionShow(
+				Window::SectionShow::Way::ClearStack);
+			params.highlight = highlight;
 			existing->sessionController()->showThread(
 				id.thread,
 				showAtMsgId,
-				Window::SectionShow::Way::ClearStack);
+				params);
 		}
 		return activate(existing);
 	}
 
+	Assert(Window::CanShowSeparateWindow(id));
+
 	const auto result = _windows.emplace(
 		id,
-		std::make_unique<Window::Controller>(id, showAtMsgId)
+		std::make_unique<Window::Controller>(id, showAtMsgId, highlight)
 	).first->second.get();
 	processCreatedWindow(result);
 	if (passcodeLocked()) {
@@ -1493,6 +1803,14 @@ Window::Controller *Application::ensureSeparateWindowFor(
 	}
 	result->firstShow();
 	result->finishFirstShow();
+	if (result->isPrimary()) {
+		if (!_lastActivePrimaryWindow) {
+			_lastActivePrimaryWindow = result;
+		}
+		if (!_windowInSettings) {
+			setWindowInSettings(result);
+		}
+	}
 	return activate(result);
 }
 
@@ -1570,12 +1888,13 @@ Window::Controller *Application::activeWindow() const {
 }
 
 bool Application::closeNonLastAsync(not_null<Window::Controller*> window) {
+	const auto news = (window->id().type == Window::SeparateType::News);
 	const auto hasOther = [&] {
 		for (const auto &[id, controller] : _windows) {
 			if (id.primary()
 				&& !_closingAsyncWindows.contains(controller.get())
 				&& controller.get() != window
-				&& controller->maybeSession()) {
+				&& (news || controller->maybeSession())) {
 				return true;
 			}
 		}
@@ -1626,7 +1945,48 @@ void Application::setLastActiveWindow(Window::Controller *window) {
 	}, _floatPlayerDelegateLifetime);
 }
 
+void Application::setWindowInSettings(Window::Controller *window) {
+	Expects(!window || window->isPrimary());
+
+	if (_windowInSettings == window) {
+		return;
+	}
+	if (window) {
+		window->widget()->savePosition();
+	}
+	_windowInSettings = window;
+	if (window) {
+		window->widget()->savePositionToSettings();
+		window->columns().writeToSettings();
+		saveSettingsDelayed();
+	}
+}
+
+Window::Controller *Application::nextPrimaryWindow(
+		not_null<Window::Controller*> closing) const {
+	const auto eligible = [&](not_null<Window::Controller*> window) {
+		return (window != closing)
+			&& window->isPrimary()
+			&& !_closingAsyncWindows.contains(window);
+	};
+	for (const auto &window : ranges::views::reverse(_windowStack)) {
+		if (eligible(window)) {
+			return window;
+		}
+	}
+	for (const auto &window : ranges::views::values(_windows)) {
+		if (eligible(window.get())) {
+			return window.get();
+		}
+	}
+	return nullptr;
+}
+
 void Application::closeWindow(not_null<Window::Controller*> window) {
+	if (_savedWindows) {
+		_savedWindows->windowClosed(window);
+	}
+	window->hideSettingsAndLayer(anim::type::instant);
 	const auto stackIt = ranges::find(_windowStack, window);
 	const auto nextFromStack = _windowStack.empty()
 		? nullptr
@@ -1644,11 +2004,12 @@ void Application::closeWindow(not_null<Window::Controller*> window) {
 		: nullptr;
 	Assert(next != window);
 
+	const auto nextPrimary = nextPrimaryWindow(window);
 	if (_lastActivePrimaryWindow == window) {
-		_lastActivePrimaryWindow = next;
+		_lastActivePrimaryWindow = nextPrimary;
 	}
 	if (_windowInSettings == window) {
-		_windowInSettings = next;
+		setWindowInSettings(nextPrimary);
 	}
 	if (stackIt != end(_windowStack)) {
 		_windowStack.erase(stackIt);
@@ -1678,6 +2039,9 @@ void Application::closeWindow(not_null<Window::Controller*> window) {
 		&& !_windows.contains(Window::SeparateId(account))
 		&& _lastActiveWindow) {
 		domain().activate(&_lastActiveWindow->account());
+	}
+	if (_savedWindows) {
+		_savedWindows->scheduleSave();
 	}
 }
 
@@ -1711,6 +2075,10 @@ void Application::windowActivated(not_null<Window::Controller*> window) {
 
 	setLastActiveWindow(window);
 
+	if (_savedWindows) {
+		_savedWindows->windowActivated();
+	}
+
 	if (window->isPrimary()) {
 		_lastActivePrimaryWindow = window;
 	}
@@ -1731,13 +2099,34 @@ void Application::windowActivated(not_null<Window::Controller*> window) {
 	}
 }
 
+bool Application::closeOtherWindows() {
+	const auto keep = _lastActivePrimaryWindow
+		? _lastActivePrimaryWindow
+		: activeWindow();
+	auto toClose = std::vector<not_null<Window::Controller*>>();
+	for (const auto &[id, window] : _windows) {
+		if (window.get() != keep) {
+			toClose.push_back(window.get());
+		}
+	}
+	for (const auto &window : toClose) {
+		window->close();
+	}
+	if (keep && !toClose.empty()) {
+		keep->activate();
+	}
+	return !toClose.empty();
+}
+
 bool Application::closeActiveWindow() {
 	if (_mediaView && _mediaView->isActive()) {
 		_mediaView->close();
 		return true;
 	} else if (_iv->closeActive()
 		|| Iv::Editor::CloseActiveWindow()
-		|| calls().closeCurrentActiveCall()) {
+		|| calls().closeCurrentActiveCall()
+		|| (_savedWindows && _savedWindows->closeActiveShell())
+		|| Wallet::CloseActiveWindow()) {
 		return true;
 	} else if (const auto window = activeWindow()) {
 		if (window->widget()->isActive()) {
@@ -1753,10 +2142,12 @@ bool Application::minimizeActiveWindow() {
 		_mediaView->minimize();
 		return true;
 	} else if (_iv->minimizeActive()
-		|| calls().minimizeCurrentActiveCall()) {
+		|| Iv::Editor::MinimizeActiveWindow()
+		|| calls().minimizeCurrentActiveCall()
+		|| Wallet::MinimizeActiveWindow()) {
 		return true;
-	} else {
-		if (const auto window = activeWindow()) {
+	} else if (const auto window = activeWindow()) {
+		if (window->widget()->isActive()) {
 			window->minimize();
 			return true;
 		}
@@ -1802,7 +2193,10 @@ QPoint Application::getPointForCallPanelCenter() const {
 	if (const auto window = activeWindow()) {
 		return window->getPointForCallPanelCenter();
 	}
-	return QGuiApplication::primaryScreen()->geometry().center();
+	// When the last monitor is removed QGuiApplication has no screens at
+	// all, so primaryScreen() is nullptr.
+	const auto primary = QGuiApplication::primaryScreen();
+	return primary ? primary->geometry().center() : QPoint();
 }
 
 bool Application::isSharingScreen() const {
@@ -1811,7 +2205,7 @@ bool Application::isSharingScreen() const {
 
 // macOS Qt bug workaround, sometimes no leaveEvent() gets to the nested widgets.
 void Application::registerLeaveSubscription(not_null<QWidget*> widget) {
-#ifdef Q_OS_MAC
+#ifdef Q_OS_MACOS
 	if (const auto window = widget->window()) {
 		auto i = _leaveFilters.find(window);
 		if (i == end(_leaveFilters)) {
@@ -1839,23 +2233,23 @@ void Application::registerLeaveSubscription(not_null<QWidget*> widget) {
 		}
 		i->second.registered.push_back(widget.get());
 	}
-#endif // Q_OS_MAC
+#endif // Q_OS_MACOS
 }
 
 void Application::unregisterLeaveSubscription(not_null<QWidget*> widget) {
-#ifdef Q_OS_MAC
+#ifdef Q_OS_MACOS
 	if (const auto topLevel = widget->window()) {
 		const auto i = _leaveFilters.find(topLevel);
 		if (i != end(_leaveFilters)) {
 			i->second.registered = std::move(
 				i->second.registered
-			) | ranges::actions::remove_if([&](QPointer<QWidget> widget) {
-				const auto pointer = widget.data();
+			) | ranges::actions::remove_if([&](QPointer<QWidget> weak) {
+				const auto pointer = weak.data();
 				return !pointer || (pointer == widget);
 			});
 		}
 	}
-#endif // Q_OS_MAC
+#endif // Q_OS_MACOS
 }
 
 void Application::postponeCall(FnMut<void()> &&callable) {
@@ -1863,6 +2257,15 @@ void Application::postponeCall(FnMut<void()> &&callable) {
 }
 
 void Application::refreshGlobalProxy() {
+	const auto &proxySettings = settings().proxy();
+	const auto proxy = proxySettings.isEnabled()
+		? proxySettings.selected()
+		: MTP::ProxyData();
+	if (proxy.type == MTP::ProxyData::Type::Web && proxy.valid()) {
+		MTP::WebProxy::Transport::Activate(proxy);
+	} else {
+		MTP::WebProxy::Transport::Deactivate();
+	}
 	Sandbox::Instance().refreshGlobalProxy();
 }
 
@@ -1880,6 +2283,9 @@ bool Application::readyToQuit() {
 	if (_calls->isQuitPrevent()) {
 		prevented = true;
 	}
+	if (Tgw::Runtime::IsQuitPrevent()) {
+		prevented = true;
+	}
 	if (_domain->started()) {
 		for (const auto &[index, account] : _domain->accounts()) {
 			if (const auto session = account->maybeSession()) {
@@ -1887,6 +2293,15 @@ bool Application::readyToQuit() {
 					prevented = true;
 				}
 				if (session->api().isQuitPrevent()) {
+					prevented = true;
+				}
+				if (session->api().newsInterests().isQuitPrevent()) {
+					prevented = true;
+				}
+				if (session->api().readMetrics().isQuitPrevent()) {
+					prevented = true;
+				}
+				if (session->api().feedEvents().isQuitPrevent()) {
 					prevented = true;
 				}
 				if (session->data().stories().isQuitPrevent()) {
@@ -1952,6 +2367,7 @@ void Application::startShortcuts() {
 			return true;
 		});
 		request->check(Command::Lock) && request->handle([=] {
+			// Keep manual locking available for a verified app lock.
 			if (!passcodeLocked() && _domain->local().hasLocalPasscode()) {
 				maybeLockByPasscode();
 				return true;
@@ -1963,6 +2379,12 @@ void Application::startShortcuts() {
 		});
 		request->check(Command::Close) && request->handle([=] {
 			return closeActiveWindow();
+		});
+		request->check(Command::ReopenClosedWindow) && request->handle([=] {
+			return _savedWindows && _savedWindows->reopenLastClosed();
+		});
+		request->check(Command::CloseOtherWindows) && request->handle([=] {
+			return closeOtherWindows();
 		});
 	}, _lifetime);
 }
@@ -1988,6 +2410,17 @@ void Application::RegisterUrlScheme() {
 		.arguments = arguments,
 		.protocol = u"tonsite"_q,
 		.protocolName = u"TonSite Link"_q,
+		.shortAppName = u"tdesktop"_q,
+		.longAppName = QCoreApplication::applicationName(),
+		.displayAppName = AppName.utf16(),
+		.displayAppDescription = AppName.utf16(),
+	});
+
+	base::Platform::RegisterUrlScheme(base::Platform::UrlSchemeDescriptor{
+		.executable = Platform::ExecutablePathForShortcuts(),
+		.arguments = arguments,
+		.protocol = u"ton"_q,
+		.protocolName = u"Ton Link"_q,
 		.shortAppName = u"tdesktop"_q,
 		.longAppName = QCoreApplication::applicationName(),
 		.displayAppName = AppName.utf16(),

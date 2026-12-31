@@ -9,9 +9,12 @@
 #include "ax/ax_settings.h"
 
 namespace AxState {
+namespace {
 
 std::unordered_map<PeerId, std::unordered_set<MsgId>> hiddenMessages;
 Main::Session *disableGhostModeOnStoryCloseSession = nullptr;
+
+} // namespace
 
 void hide(PeerId peerId, MsgId messageId) {
 	hiddenMessages[peerId].insert(messageId);
@@ -47,4 +50,4 @@ void disableGhostModeOnStoryClose(Main::Session *session) {
 	}
 }
 
-}
+} // namespace AxState

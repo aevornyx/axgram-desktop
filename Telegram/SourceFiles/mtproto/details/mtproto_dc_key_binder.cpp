@@ -15,6 +15,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "scheme.h"
 
 #include <QtCore/QPointer>
+#include <QtCore/QtEndian>
 
 namespace MTP::details {
 namespace {
@@ -58,9 +59,8 @@ namespace {
 	constexpr auto kMessageKeyBytes = 4 * sizeof(mtpPrime);
 	constexpr auto kPrefix = (kAuthKeyIdBytes + kMessageKeyBytes);
 	auto encrypted = QByteArray(kPrefix + sizeInBytes, Qt::Uninitialized);
-	*reinterpret_cast<uint64*>(encrypted.data()) = persistentKey->keyId();
-	*reinterpret_cast<MTPint128*>(encrypted.data() + kMessageKeyPosition)
-		= msgKey;
+	qToUnaligned(persistentKey->keyId(), encrypted.data());
+	qToUnaligned(msgKey, encrypted.data() + kMessageKeyPosition);
 
 	aesIgeEncrypt_oldmtp(
 		serialized->constData(),
@@ -113,13 +113,16 @@ DcKeyBindState DcKeyBinder::handleResponse(const mtpBuffer &response) {
 	if (response[0] == mtpc_boolTrue) {
 		return DcKeyBindState::Success;
 	} else if (response[0] == mtpc_rpc_error && error.read(from, end)) {
-		const auto destroyed = error.match([&](const MTPDrpc_error &data) {
-			return (data.verror_code().v == 400)
-				&& (data.verror_message().v == "ENCRYPTED_MESSAGE_INVALID");
+		return error.match([&](const MTPDrpc_error &data) {
+			const auto &message = data.verror_message().v;
+			return (data.verror_code().v != 400)
+				? DcKeyBindState::Failed
+				: (message == "ENCRYPTED_MESSAGE_INVALID")
+				? DcKeyBindState::DefinitelyDestroyed
+				: (message == "EXPIRES_AT_INVALID")
+				? DcKeyBindState::BadTemporaryKey
+				: DcKeyBindState::Failed;
 		});
-		return destroyed
-			? DcKeyBindState::DefinitelyDestroyed
-			: DcKeyBindState::Failed;
 	} else {
 		return DcKeyBindState::Failed;
 	}

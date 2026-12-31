@@ -15,6 +15,10 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 
 class ApiWrap;
 
+namespace Data {
+struct AiComposeStyle;
+} // namespace Data
+
 namespace Main {
 class Session;
 } // namespace Main
@@ -31,6 +35,7 @@ public:
 	struct ToneRef {
 		QString defaultTone;
 		QString customPrompt;
+		QString slug;
 		uint64 id = 0;
 		uint64 accessHash = 0;
 	};
@@ -80,8 +85,13 @@ public:
 
 	[[nodiscard]] static MTPInputAiComposeTone SerializeTone(
 		const std::optional<ToneRef> &tone);
+	[[nodiscard]] static std::optional<ToneRef> ToneFromStyle(
+		const Data::AiComposeStyle &style);
+	[[nodiscard]] static Request RequestFromStyle(
+		TextWithEntities text,
+		const Data::AiComposeStyle &style);
 
-	[[nodiscard]] mtpRequestId request(
+	mtpRequestId request(
 		Request request,
 		Fn<void(Result &&)> done,
 		Fn<void(const MTP::Error &)> fail = nullptr);

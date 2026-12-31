@@ -7,8 +7,6 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "info/profile/tabs/info_profile_tabs_host.h"
 
-#include "info/profile/tabs/info_profile_tabs_strip.h"
-#include "info/profile/tabs/adapters/info_profile_tab_media.h"
 #include "apiwrap.h"
 #include "base/call_delayed.h"
 #include "base/options.h"
@@ -18,18 +16,19 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "data/data_forum_topic.h"
 #include "data/data_peer.h"
 #include "data/data_saved_sublist.h"
-#include "info/info_controller.h"
 #include "info/media/info_media_buttons.h"
-#include "lang/lang_keys.h"
+#include "info/profile/tabs/adapters/info_profile_tab_media.h"
+#include "info/profile/tabs/info_profile_tabs_strip.h"
+#include "info/info_controller.h"
 #include "main/main_session.h"
+#include "ui/effects/slide_animation.h"
 #include "ui/widgets/menu/menu_add_action_callback.h"
 #include "ui/widgets/menu/menu_add_action_callback_factory.h"
 #include "ui/widgets/popup_menu.h"
 #include "ui/widgets/scroll_area.h"
-#include "ui/effects/slide_animation.h"
-#include "ui/painter.h"
 #include "ui/ui_utility.h"
 #include "window/window_session_controller.h"
+
 #include "styles/style_basic.h"
 #include "styles/style_info.h"
 #include "styles/style_menu_icons.h"
@@ -128,6 +127,9 @@ void TabsHost::syncBodyNow() {
 	const auto widget = active->widget();
 	if (!widget->isHidden() && _body->height() != widget->height()) {
 		_body->resize(_body->width(), widget->height());
+		// setVisibleTopBottom clamps to the page height, so a page that
+		// grew after the last push keeps a stale short visible bottom.
+		pushViewportToActive();
 	}
 }
 
@@ -160,14 +162,18 @@ void TabsHost::scheduleVisibilitySync() {
 	});
 }
 
-void TabsHost::syncVisibilityNow() {
-	_visibilitySyncQueued = false;
-	scheduleHeightSync();
+void TabsHost::syncStripVisibility() {
 	if (_syncedTabsShown == _tabsShown) {
 		return;
 	}
 	refreshOrder();
 	syncStripTitles();
+}
+
+void TabsHost::syncVisibilityNow() {
+	_visibilitySyncQueued = false;
+	scheduleHeightSync();
+	syncStripVisibility();
 	if (!_pendingRestoreId.isEmpty()) {
 		const auto i = ranges::find(
 			_tabs,
@@ -288,18 +294,17 @@ Fn<void()> TabsHost::openInWindowFor(const MediaTabDescriptor &tab) const {
 	if (!tab.sharedMediaType) {
 		return nullptr;
 	}
-	const auto peer = _context.sublist
-		? _context.sublist->sublistPeer()
-		: _context.peer;
-	const auto separateId = Media::SeparateId(
+	const auto peer = _context.peer;
+	const auto topicRootId = _context.topic
+		? _context.topic->rootId()
+		: MsgId();
+	const auto type = *tab.sharedMediaType;
+	return Media::SeparateOpenCallback(
+		_context.controller,
 		peer,
-		_context.topic ? _context.topic->rootId() : MsgId(),
-		*tab.sharedMediaType);
-	if (!separateId) {
-		return nullptr;
-	}
-	const auto window = _context.controller->parentController();
-	return [=] { window->showInNewWindow(separateId); };
+		topicRootId,
+		_context.sublist,
+		type);
 }
 
 void TabsHost::showTabMenu(const QString &id) {
@@ -480,6 +485,35 @@ void TabsHost::ensureActiveVisible() {
 	}
 }
 
+std::unique_ptr<TabsState> TabsHost::saveState() {
+	auto result = std::make_unique<TabsState>();
+	result->activeId = _activeId;
+	result->scrollTops = _tabScrollTops;
+	if (!_activeId.isEmpty() && _visibleTop >= 0) {
+		result->scrollTops[_activeId] = _visibleTop;
+	}
+	for (auto &[id, content] : _contents) {
+		if (auto state = content->saveState()) {
+			result->contents.emplace(id, std::move(state));
+		}
+	}
+	for (auto &[id, state] : base::take(_pendingStates)) {
+		result->contents.emplace(id, std::move(state));
+	}
+	return result;
+}
+
+void TabsHost::restoreState(std::unique_ptr<TabsState> state) {
+	if (!state) {
+		return;
+	}
+	_tabScrollTops = std::move(state->scrollTops);
+	_pendingStates = std::move(state->contents);
+	if (!state->activeId.isEmpty()) {
+		restoreActiveTab(state->activeId);
+	}
+}
+
 void TabsHost::restoreActiveTab(const QString &id) {
 	const auto it = ranges::find(_tabs, id, &MediaTabDescriptor::id);
 	if (it == end(_tabs)) {
@@ -529,6 +563,9 @@ Fn<void()> TabsHost::prepareSwitch(bool toNextTab) {
 }
 
 void TabsHost::activateTab(const QString &id, bool animated) {
+	// Visibility changes reach the strip through a queued sync, so it may
+	// not know yet about a tab that is already marked as shown.
+	syncStripVisibility();
 	if (_activeId == id) {
 		_strip->setActiveTab(id);
 		return;
@@ -570,6 +607,12 @@ void TabsHost::activateTab(const QString &id, bool animated) {
 			});
 		};
 		cached = it->factory(std::move(context));
+		const auto pending = _pendingStates.find(id);
+		if (pending != end(_pendingStates)) {
+			auto state = std::move(pending->second);
+			_pendingStates.erase(pending);
+			cached->restoreState(std::move(state));
+		}
 	}
 	const auto previousId = _activeId;
 	const auto previousIndex = previousId.isEmpty()
@@ -692,10 +735,22 @@ void TabsHost::startSlideAnimation(
 }
 
 void TabsHost::paintEvent(QPaintEvent *e) {
+	auto p = QPainter(this);
+	if (const auto active = _activeTab.current()) {
+		const auto widget = active->widget();
+		const auto bottom = _body->y() + _body->height();
+		const auto filler = QRect(0, bottom, width(), height() - bottom);
+		if (!filler.isEmpty() && filler.intersects(e->rect())) {
+			p.setClipRect(filler);
+			p.translate(_body->pos() + widget->pos());
+			active->paintOverflow(p);
+			p.resetTransform();
+			p.setClipping(false);
+		}
+	}
 	if (!_slideAnimation) {
 		return;
 	}
-	auto p = QPainter(this);
 	p.fillRect(_slideRect, st::windowBg);
 	_slideAnimation->paintFrame(
 		p,
@@ -718,10 +773,6 @@ void TabsHost::pushViewportToActive() {
 	active->setVisibleRegion(
 		_visibleTop - _stripHeight,
 		_visibleBottom - _stripHeight);
-}
-
-rpl::producer<MediaTabContent*> TabsHost::activeTabValue() const {
-	return _activeTab.value();
 }
 
 rpl::producer<Ui::ScrollToRequest> TabsHost::scrollToRequests() const {
@@ -807,11 +858,16 @@ int TabsHost::resizeGetHeight(int newWidth) {
 	if (!ranges::contains(_tabsShown, true)) {
 		return 0;
 	}
-	if (const auto strip = _stripWeak.get()
-		; strip && strip->parentWidget() == this) {
-		const auto stripWidth = std::min(strip->naturalWidth(), newWidth);
-		strip->resizeToWidth(stripWidth);
-		strip->moveToLeft((newWidth - stripWidth) / 2, 0);
+	if (const auto strip = _stripWeak.get()) {
+		if (strip->parentWidget() == this) {
+			const auto stripWidth = std::min(
+				strip->naturalWidth(),
+				newWidth);
+			strip->resizeToWidth(stripWidth);
+			strip->moveToLeft((newWidth - stripWidth) / 2, 0);
+		}
+		// The saved messages page floats the strip from birth, so the
+		// reserved height must follow a lent out strip as well.
 		_stripHeight = strip->height();
 	}
 	const auto bodyTop = _stripHeight;
@@ -822,11 +878,14 @@ int TabsHost::resizeGetHeight(int newWidth) {
 	_searchContentFits = _searching && !_scrolledToTop && (natural < span);
 	if (_searchContentFits) {
 		_keepMinHeight = span;
-	} else if (_keepMinHeight
-		&& ((natural >= _keepMinHeight)
-			|| (natural >= _visibleBottom)
-			|| _scrolledToTop)) {
-		_keepMinHeight = 0;
+	} else if (_keepMinHeight) {
+		// Growing filler would add scroll room on every scroll to bottom.
+		_keepMinHeight = std::min(
+			_keepMinHeight,
+			std::max(_visibleBottom, 0));
+		if ((natural >= _keepMinHeight) || _scrolledToTop) {
+			_keepMinHeight = 0;
+		}
 	}
 	return std::max(natural, _keepMinHeight);
 }

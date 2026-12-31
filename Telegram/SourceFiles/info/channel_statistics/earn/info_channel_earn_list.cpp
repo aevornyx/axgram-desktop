@@ -14,18 +14,16 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "api/api_text_entities.h"
 #include "api/api_updates.h"
 #include "base/unixtime.h"
-#include "boxes/gift_premium_box.h"
 #include "boxes/peers/edit_peer_color_box.h" // AddLevelBadge.
-#include "chat_helpers/stickers_emoji_pack.h"
+#include "boxes/gift_premium_box.h"
 #include "core/application.h"
 #include "core/ui_integration.h" // TextContext.
 #include "data/components/credits.h"
 #include "data/data_channel.h"
 #include "data/data_premium_limits.h"
 #include "data/data_session.h"
-#include "data/data_web_page.h"
 #include "data/data_user.h"
-#include "data/stickers/data_custom_emoji.h"
+#include "data/data_web_page.h"
 #include "dialogs/ui/chat_search_empty.h"
 #include "history/view/controls/history_view_webpage_processor.h"
 #include "info/bot/starref/info_bot_starref_join_widget.h"
@@ -33,11 +31,11 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "info/channel_statistics/earn/earn_format.h"
 #include "info/channel_statistics/earn/earn_icons.h"
 #include "info/channel_statistics/earn/info_channel_earn_widget.h"
-#include "info/info_controller.h"
-#include "info/info_memento.h"
 #include "info/profile/info_profile_values.h" // Info::Profile::NameValue.
 #include "info/statistics/info_statistics_inner_widget.h" // FillLoading.
 #include "info/statistics/info_statistics_list_controllers.h"
+#include "info/info_controller.h"
+#include "info/info_memento.h"
 #include "iv/iv_instance.h"
 #include "lang/lang_keys.h"
 #include "main/main_account.h"
@@ -45,7 +43,6 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "main/main_session.h"
 #include "settings/settings_credits_graphics.h"
 #include "statistics/chart_widget.h"
-#include "ui/basic_click_handlers.h"
 #include "ui/boxes/boost_box.h"
 #include "ui/boxes/confirm_box.h"
 #include "ui/controls/userpic_button.h"
@@ -53,16 +50,18 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "ui/effects/credits_graphics.h"
 #include "ui/effects/toggle_arrow.h"
 #include "ui/layers/generic_box.h"
-#include "ui/painter.h"
-#include "ui/rect.h"
 #include "ui/text/text_utilities.h"
 #include "ui/toast/toast.h"
-#include "ui/vertical_list.h"
 #include "ui/widgets/fields/input_field.h"
 #include "ui/widgets/peer_bubble.h"
 #include "ui/widgets/popup_menu.h"
 #include "ui/widgets/slider_natural_width.h"
 #include "ui/wrap/slide_wrap.h"
+#include "ui/basic_click_handlers.h"
+#include "ui/painter.h"
+#include "ui/rect.h"
+#include "ui/vertical_list.h"
+
 #include "styles/style_boxes.h"
 #include "styles/style_channel_earn.h"
 #include "styles/style_chat.h"
@@ -181,22 +180,6 @@ void AddRecipient(not_null<Ui::GenericBox*> box, const TextWithEntities &t) {
 	});
 }
 
-#if 0
-[[nodiscard]] TextWithEntities EmojiCurrency(
-		not_null<Main::Session*> session) {
-	auto emoji = TextWithEntities{
-		.text = (QString(QChar(0xD83D)) + QChar(0xDC8E)),
-	};
-	if (const auto e = Ui::Emoji::Find(emoji.text)) {
-		const auto sticker = session->emojiStickersPack().stickerForEmoji(e);
-		if (sticker.document) {
-			emoji = Data::SingleCustomEmoji(sticker.document);
-		}
-	}
-	return emoji;
-}
-#endif
-
 [[nodiscard]] QString FormatDate(const QDateTime &date) {
 	return tr::lng_group_call_starts_short_date(
 		tr::now,
@@ -253,66 +236,7 @@ void InnerWidget::load() {
 		fill();
 		state->apiLifetime.destroy();
 		state->apiCreditsLifetime.destroy();
-
-		_peer->session().account().mtpUpdates(
-		) | rpl::on_next([=, peerId = _peer->id](
-				const MTPUpdates &updates) {
-			using TLCreditsUpdate = MTPDupdateStarsRevenueStatus;
-			using TLNotificationUpdate = MTPDupdateServiceNotification;
-			Api::PerformForUpdate<TLCreditsUpdate>(updates, [&](
-					const TLCreditsUpdate &d) {
-				if (peerId != peerFromMTP(d.vpeer())) {
-					return;
-				}
-				const auto &data = d.vstatus().data();
-				const auto isCredits = data.vcurrent_balance().match([](
-						const MTPDstarsAmount &) {
-					return true;
-				}, [](const MTPDstarsTonAmount &) {
-					return false;
-				});
-				if (isCredits) {
-					auto &credits = _state.creditsEarn;
-					credits.currentBalance = CreditsAmountFromTL(
-						data.vcurrent_balance());
-					credits.availableBalance = CreditsAmountFromTL(
-						data.vavailable_balance());
-					credits.overallRevenue = CreditsAmountFromTL(
-						data.voverall_revenue());
-					credits.isWithdrawalEnabled
-						= data.is_withdrawal_enabled();
-					credits.nextWithdrawalAt = data.vnext_withdrawal_at()
-						? base::unixtime::parse(
-							data.vnext_withdrawal_at()->v)
-						: QDateTime();
-					state->apiCreditsHistory.request({}, [=](
-							const Data::CreditsStatusSlice &data) {
-						_state.creditsStatusSlice = data;
-						_stateUpdated.fire({});
-					});
-				} else {
-					auto &currency = _state.currencyEarn;
-					currency.currentBalance = CreditsAmountFromTL(
-						data.vcurrent_balance());
-					currency.availableBalance = CreditsAmountFromTL(
-						data.vavailable_balance());
-					currency.overallRevenue = CreditsAmountFromTL(
-						data.voverall_revenue());
-					_stateUpdated.fire({});
-				}
-			});
-			Api::PerformForUpdate<TLNotificationUpdate>(updates, [&](
-					const TLNotificationUpdate &d) {
-				if (Api::IsWithdrawalNotification(d) && d.is_popup()) {
-					show->show(Ui::MakeInformBox(TextWithEntities{
-						qs(d.vmessage()),
-						Api::EntitiesFromMTP(&
-							_peer->session(),
-							d.ventities().v),
-					}));
-				}
-			});
-		}, lifetime());
+		subscribeToUpdates(&state->apiCreditsHistory);
 	};
 
 	_showFinished.events(
@@ -357,6 +281,69 @@ void InnerWidget::load() {
 			_state.currencyEarn = state->api.data();
 			nextRequests();
 		}, state->apiLifetime);
+	}, lifetime());
+}
+
+void InnerWidget::subscribeToUpdates(
+		not_null<Api::CreditsHistory*> history) {
+	_peer->session().account().mtpUpdates(
+	) | rpl::on_next([=, peerId = _peer->id](
+			const MTPUpdates &updates) {
+		using TLCreditsUpdate = MTPDupdateStarsRevenueStatus;
+		using TLNotificationUpdate = MTPDupdateServiceNotification;
+		Api::PerformForUpdate<TLCreditsUpdate>(updates, [&](
+				const TLCreditsUpdate &d) {
+			if (peerId != peerFromMTP(d.vpeer())) {
+				return;
+			}
+			const auto &data = d.vstatus().data();
+			const auto isCredits = data.vcurrent_balance().match([](
+					const MTPDstarsAmount &) {
+				return true;
+			}, [](const MTPDstarsTonAmount &) {
+				return false;
+			});
+			if (isCredits) {
+				auto &credits = _state.creditsEarn;
+				credits.currentBalance = CreditsAmountFromTL(
+					data.vcurrent_balance());
+				credits.availableBalance = CreditsAmountFromTL(
+					data.vavailable_balance());
+				credits.overallRevenue = CreditsAmountFromTL(
+					data.voverall_revenue());
+				credits.isWithdrawalEnabled
+					= data.is_withdrawal_enabled();
+				credits.nextWithdrawalAt = data.vnext_withdrawal_at()
+					? base::unixtime::parse(
+						data.vnext_withdrawal_at()->v)
+					: QDateTime();
+				history->request({}, [=](
+						const Data::CreditsStatusSlice &data) {
+					_state.creditsStatusSlice = data;
+					_stateUpdated.fire({});
+				});
+			} else {
+				auto &currency = _state.currencyEarn;
+				currency.currentBalance = CreditsAmountFromTL(
+					data.vcurrent_balance());
+				currency.availableBalance = CreditsAmountFromTL(
+					data.vavailable_balance());
+				currency.overallRevenue = CreditsAmountFromTL(
+					data.voverall_revenue());
+				_stateUpdated.fire({});
+			}
+		});
+		Api::PerformForUpdate<TLNotificationUpdate>(updates, [&](
+				const TLNotificationUpdate &d) {
+			if (Api::IsWithdrawalNotification(d) && d.is_popup()) {
+				_show->show(Ui::MakeInformBox(TextWithEntities{
+					qs(d.vmessage()),
+					Api::EntitiesFromMTP(&
+						_peer->session(),
+						d.ventities().v),
+				}));
+			}
+		});
 	}, lifetime());
 }
 
@@ -434,14 +421,14 @@ void InnerWidget::fill() {
 				}),
 				tr::rich),
 			st::boxDividerLabel);
-		label->setLink(1, std::make_shared<LambdaClickHandler>([=] {
+		const auto learnMore = std::make_shared<LambdaClickHandler>([=] {
 			_show->showBox(Box([=](not_null<Ui::GenericBox*> box) {
 				box->setNoContentMargin(true);
 
 				auto emojiHelper = Ui::Text::CustomEmojiHelper();
 				const auto bigCurrencyIcon = emojiHelper.paletteDependent({
 					.factory = [=] {
-						return Ui::Earn::IconCurrencyColored(
+						return Ui::Earn::IconCurrencyTwoTone(
 							st::boxTitle.style.font,
 							st::currencyFg->c);
 					}, .margin = st::channelEarnCurrencyLearnMargins });
@@ -462,7 +449,7 @@ void InnerWidget::fill() {
 						style::al_top);
 					widget->paintRequest(
 					) | rpl::on_next([=] {
-						auto p = Painter(widget);
+						auto p = QPainter(widget);
 						auto hq = PainterHighQualityEnabler(p);
 						p.setPen(Qt::NoPen);
 						p.setBrush(st::activeButtonBg);
@@ -510,7 +497,7 @@ void InnerWidget::fill() {
 							box->verticalLayout().get());
 						left->paintRequest(
 						) | rpl::on_next([=] {
-							auto p = Painter(left);
+							auto p = QPainter(left);
 							icon.paint(p, 0, 0, left->width());
 						}, left->lifetime());
 						left->resize(icon.size());
@@ -610,7 +597,8 @@ void InnerWidget::fill() {
 					box->addButton(std::move(button));
 				}
 			}));
-		}));
+		});
+		label->setLink(1, learnMore);
 		container->add(object_ptr<Ui::DividerLabel>(
 			container,
 			std::move(label),
@@ -837,6 +825,9 @@ void InnerWidget::fill() {
 	Ui::AddSkip(container);
 	if (data.availableBalance) {
 		const auto value = data.availableBalance;
+		auto availableValue = std::move(
+			currencyStateValue
+		) | rpl::map(&Data::EarnStatistics::availableBalance);
 		AddHeader(container, tr::lng_channel_earn_balance_title);
 		Ui::AddSkip(container);
 
@@ -850,12 +841,20 @@ void InnerWidget::fill() {
 		{
 			const auto &m = st::channelEarnCurrencyCommonMargins;
 			const auto p = QMargins(m.left(), 0, m.right(), m.bottom());
-			AddEmojiToMajor(majorLabel, rpl::single(value), {}, p);
+			AddEmojiToMajor(
+				majorLabel,
+				rpl::duplicate(availableValue),
+				{},
+				p);
 		}
 		majorLabel->setAttribute(Qt::WA_TransparentForMouseEvents);
 		const auto minorLabel = Ui::CreateChild<Ui::FlatLabel>(
 			labels,
-			MinorPart(value),
+			rpl::duplicate(
+				availableValue
+			) | rpl::map([](CreditsAmount v) {
+				return MinorPart(v);
+			}),
 			st::channelEarnBalanceMinorLabel);
 		minorLabel->setAttribute(Qt::WA_TransparentForMouseEvents);
 		rpl::combine(
@@ -880,7 +879,11 @@ void InnerWidget::fill() {
 		container->add(
 			object_ptr<Ui::FlatLabel>(
 				container,
-				ToUsd(value, multiplier, 0),
+				std::move(
+					availableValue
+				) | rpl::map([=](CreditsAmount v) {
+					return ToUsd(v, multiplier, 0);
+				}),
 				st::channelEarnOverviewSubMinorLabel),
 			style::al_top);
 
@@ -1316,8 +1319,8 @@ void InnerWidget::fill() {
 					Data::EarnHistorySlice::OffsetToken token;
 					rpl::variable<int> showed = 0;
 				};
-				const auto state
-					= lifetime().make_state<ShowMoreState>(_peer);
+				const auto state = listsContainer->lifetime(
+				).make_state<ShowMoreState>(_peer);
 				state->token = firstSlice.token;
 				state->showed = firstSlice.list.size();
 				const auto wrap = tabCurrencyList->entity()->add(
@@ -1471,6 +1474,11 @@ void InnerWidget::restoreState(not_null<Memento*> memento) {
 	_state = memento->state();
 	if (_state.currencyEarn || _state.creditsEarn) {
 		fill();
+		const auto history = lifetime().make_state<Api::CreditsHistory>(
+			_peer,
+			true,
+			true);
+		subscribeToUpdates(history);
 	} else {
 		load();
 	}
@@ -1512,7 +1520,7 @@ void AddEmojiToMajor(
 		auto helper = Ui::Text::CustomEmojiHelper();
 		auto icon = helper.paletteDependent({
 			.factory = [=] {
-				return Ui::Earn::IconCurrencyColored(
+				return Ui::Earn::IconCurrencyTwoTone(
 					st.style.font,
 					!isIn
 					? st::currencyFg->c

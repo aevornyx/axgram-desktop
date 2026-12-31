@@ -9,12 +9,12 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 
 #include "lang/lang_keys.h"
 #include "ui/layers/generic_box.h"
-#include "ui/vertical_list.h"
 #include "ui/widgets/fields/input_field.h"
 #include "ui/widgets/labels.h"
+#include "ui/vertical_list.h"
+
 #include "styles/style_layers.h"
 #include "styles/style_polls.h"
-#include "styles/style_widgets.h"
 
 namespace Poll {
 
@@ -29,7 +29,7 @@ void AddPollOptionLinkBox(
 		object_ptr<Ui::FlatLabel>(
 			content,
 			tr::lng_polls_create_option_link_description(),
-			st::defaultFlatLabel),
+			st::createPollLinkDescription),
 		st::boxRowPadding);
 	Ui::AddSkip(content);
 	Ui::AddSkip(content);
@@ -42,6 +42,9 @@ void AddPollOptionLinkBox(
 			tr::lng_polls_create_option_link_placeholder(),
 			initial),
 		st::boxRowPadding);
+	field->setInputMethodHints(Qt::ImhUrlCharactersOnly
+		| Qt::ImhNoAutoUppercase
+		| Qt::ImhNoPredictiveText);
 
 	const auto submit = [=] {
 		const auto url = field->getLastText().trimmed();

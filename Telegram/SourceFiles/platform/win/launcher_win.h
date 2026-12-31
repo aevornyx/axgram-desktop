@@ -16,18 +16,20 @@ public:
 	Launcher(int argc, char *argv[]);
 
 private:
-	std::optional<QStringList> readArgumentsHook(
-		int argc,
-		char *argv[]) const override;
+	std::optional<QStringList> readArgumentsHook() const override;
 
 	void initHook() override;
 
 	bool launchUpdater(UpdaterLaunch action) override;
 
 	bool launch(
-		const QString &operation,
 		const QString &binaryPath,
 		const QStringList &argumentsList);
+	bool installProtectedUpdate();
+	bool relaunchAfterUpdate(bool installed);
+
+	bool _updating = false;
+	bool _updateFailed = false;
 
 };
 

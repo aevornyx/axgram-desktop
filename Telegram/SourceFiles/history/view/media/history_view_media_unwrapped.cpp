@@ -8,19 +8,19 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "history/view/media/history_view_media_unwrapped.h"
 
 #include "data/data_session.h"
-#include "history/history.h"
 #include "history/view/media/history_view_ephemeral_plate.h"
 #include "history/view/media/history_view_media_common.h"
 #include "history/view/media/history_view_sticker.h"
-#include "history/view/history_view_element.h"
 #include "history/view/history_view_cursor_state.h"
+#include "history/view/history_view_element.h"
 #include "history/view/history_view_reply.h"
+#include "history/history.h"
 #include "history/history_item.h"
 #include "history/history_item_components.h"
-#include "lottie/lottie_single_player.h"
-#include "ui/cached_round_corners.h"
 #include "ui/chat/chat_style.h"
+#include "ui/cached_round_corners.h"
 #include "ui/painter.h"
+
 #include "styles/style_chat.h"
 
 // AxGram includes
@@ -60,7 +60,7 @@ QSize UnwrappedMedia::countOptimalSize() {
 	if (_parent->media() == this) {
 		const auto item = _parent->data();
 		const auto via = item->Get<HistoryMessageVia>();
-		const auto reply = _parent->Get<Reply>();
+		const auto reply = _parent->headerReply();
 		const auto topic = _parent->displayedTopicButton();
 		const auto forwarded = getDisplayedForwardedInfo();
 		if (forwarded) {
@@ -88,18 +88,20 @@ QSize UnwrappedMedia::countCurrentSize(int newWidth) {
 		return { newWidth, newHeight };
 	}
 	if (_parent->hasRightLayout()) {
-		// Add some height to isolated emoji for the timestamp info.
-		const auto infoHeight = st::msgDateImgPadding.y() * 2
-			+ st::msgDateFont->height;
+		const auto infoHeight = bottomInfoHeight();
 		const auto minimal = std::min(
 			st::largeEmojiSize + 2 * st::largeEmojiOutline,
 			_contentSize.height());
-		accumulate_max(newHeight, minimal + st::msgDateImgDelta + infoHeight);
+		accumulate_max(
+			newHeight,
+			minimal + (infoHeight
+				? (st::msgDateImgDelta + infoHeight)
+				: 0));
 	}
 	accumulate_max(newWidth, _parent->reactionsOptimalWidth());
 	_topAdded = 0;
 	const auto via = item->Get<HistoryMessageVia>();
-	const auto reply = _parent->Get<Reply>();
+	const auto reply = _parent->headerReply();
 	const auto topic = _parent->displayedTopicButton();
 	const auto forwarded = getDisplayedForwardedInfo();
 	refreshEphemeralText();
@@ -128,11 +130,11 @@ QSize UnwrappedMedia::countCurrentSize(int newWidth) {
 			_topAdded = surrounding.height + st::msgMargin.bottom();
 			newHeight += _topAdded;
 		} else {
-			const auto infoHeight = st::msgDateImgPadding.y() * 2
-				+ st::msgDateFont->height;
+			const auto infoHeight = bottomInfoHeight();
 			const auto minimal = surrounding.height
-				+ st::msgDateImgDelta
-				+ infoHeight;
+				+ (infoHeight
+					? (st::msgDateImgDelta + infoHeight)
+					: 0);
 			newHeight = std::max(newHeight, minimal);
 		}
 		const auto availw = newWidth
@@ -145,7 +147,7 @@ QSize UnwrappedMedia::countCurrentSize(int newWidth) {
 	return { newWidth, newHeight };
 }
 
-void UnwrappedMedia::draw(Painter &p, const PaintContext &context) const {
+void UnwrappedMedia::draw(QPainter &p, const PaintContext &context) const {
 	if (width() < st::msgPadding.left() + st::msgPadding.right() + 1) {
 		return;
 	}
@@ -167,8 +169,7 @@ void UnwrappedMedia::draw(Painter &p, const PaintContext &context) const {
 			_contentSize.height(),
 			(height()
 				- _topAdded
-				- st::msgDateImgPadding.y() * 2
-				- st::msgDateFont->height))
+				- bottomInfoHeight()))
 		: _contentSize.height();
 	const auto inner = QRect(usex, usey, usew, useh);
 	if (context.skipDrawingParts != PaintContext::SkipDrawingParts::Content) {
@@ -178,7 +179,7 @@ void UnwrappedMedia::draw(Painter &p, const PaintContext &context) const {
 	if (!inWebPage && (context.skipDrawingParts
 			!= PaintContext::SkipDrawingParts::Surrounding)) {
 		const auto via = inWebPage ? nullptr : item->Get<HistoryMessageVia>();
-		const auto reply = inWebPage ? nullptr : _parent->Get<Reply>();
+		const auto reply = inWebPage ? nullptr : _parent->headerReply();
 		const auto topic = inWebPage ? nullptr : _parent->displayedTopicButton();
 		const auto forwarded = inWebPage ? nullptr : getDisplayedForwardedInfo();
 		drawSurrounding(p, inner, context, topic, reply, via, forwarded);
@@ -263,7 +264,7 @@ UnwrappedMedia::SurroundingInfo UnwrappedMedia::surroundingInfo(
 }
 
 void UnwrappedMedia::drawSurrounding(
-		Painter &p,
+		QPainter &p,
 		const QRect &inner,
 		const PaintContext &context,
 		const TopicButton *topic,
@@ -276,7 +277,9 @@ void UnwrappedMedia::drawSurrounding(
 	const auto rightActionSize = _parent->rightActionSize();
 	const auto fullRight = calculateFullRight(inner);
 	auto fullBottom = height();
-	if (needInfoDisplay() && !AxFeatures::MessageShot::ignoreRender(AxFeatures::MessageShot::RenderPart::Date)) {
+	if (needInfoDisplay()
+		&& !AxFeatures::MessageShot::ignoreRender(
+			AxFeatures::MessageShot::RenderPart::Date)) {
 		_parent->drawInfo(
 			p,
 			context,
@@ -338,9 +341,15 @@ void UnwrappedMedia::drawSurrounding(
 			rectx += st::msgReplyPadding.left();
 			recty += st::topicButtonPadding.top();
 			rectw -= st::msgReplyPadding.left() + st::topicButtonPadding.right() + st::topicButtonArrowSkip;
-			p.setTextPalette(st->serviceTextPalette());
-			topic->name.drawElided(p, rectx, recty, rectw);
-			p.restoreTextPalette();
+			topic->name.draw(
+				p,
+				{
+					.position = { rectx, recty },
+					.availableWidth = rectw,
+					.palette = &st->serviceTextPalette(),
+					.paused = context.paused,
+					.elisionLines = 1,
+				});
 
 			const auto &icon = st::topicButtonArrow;
 			icon.paint(
@@ -364,9 +373,17 @@ void UnwrappedMedia::drawSurrounding(
 			const auto textx = rectx + st::msgReplyPadding.left();
 			const auto textw = rectw - st::msgReplyPadding.left() - st::msgReplyPadding.right();
 			if (forwarded) {
-				p.setTextPalette(st->serviceTextPalette());
-				forwarded->text.drawElided(p, textx, recty + st::msgReplyPadding.top(), textw, kMaxForwardedBarLines, style::al_left, 0, -1, 0, surrounding.forwardedBreakEverywhere);
-				p.restoreTextPalette();
+				forwarded->text.draw(
+					p,
+					{
+						.position = QPoint(
+							textx,
+							recty + st::msgReplyPadding.top()),
+						.availableWidth = textw,
+						.palette = &st->serviceTextPalette(),
+						.paused = context.paused,
+						.elisionLines = kMaxForwardedBarLines,
+					});
 
 				const auto skip = std::min(
 					forwarded->text.countHeight(textw),
@@ -374,7 +391,12 @@ void UnwrappedMedia::drawSurrounding(
 				recty += skip;
 			} else if (via) {
 				p.setFont(st::msgDateFont);
-				p.drawTextLeft(textx, recty + st::msgReplyPadding.top(), 2 * textx + textw, via->text);
+				Ui::DrawTextLeft(
+					p,
+					textx,
+					recty + st::msgReplyPadding.top(),
+					2 * textx + textw,
+					via->text);
 
 				const auto skip = st::msgServiceNameFont->height
 					+ (reply ? st::msgReplyPadding.top() : 0);
@@ -424,16 +446,17 @@ PointState UnwrappedMedia::pointState(QPoint point) const {
 		usex = width() - usex - usew;
 	}
 
-	const auto datey = height() - st::msgDateImgPadding.y() * 2
-		- st::msgDateFont->height;
+	const auto infoHeight = bottomInfoHeight();
+	const auto datey = height() - infoHeight;
 	const auto usey = rightAligned ? _topAdded : (height() - _contentSize.height());
 	const auto useh = rightAligned
 		? std::max(_contentSize.height(), datey)
 		: _contentSize.height();
 	const auto inner = QRect(usex, usey, usew, useh);
 
-	// Rectangle of date bubble.
-	if (point.x() < calculateFullRight(inner) && point.y() > datey) {
+	if (infoHeight
+		&& point.x() < calculateFullRight(inner)
+		&& point.y() > datey) {
 		return PointState::Inside;
 	}
 
@@ -462,13 +485,13 @@ TextState UnwrappedMedia::textState(QPoint point, StateRequest request) const {
 	const auto useh = rightAligned
 		? std::max(
 			_contentSize.height(),
-			height() - st::msgDateImgPadding.y() * 2 - st::msgDateFont->height)
+			height() - bottomInfoHeight())
 		: _contentSize.height();
 	const auto inner = QRect(usex, usey, usew, useh);
 
 	if (_parent->media() == this) {
 		const auto via = inWebPage ? nullptr : item->Get<HistoryMessageVia>();
-		const auto reply = inWebPage ? nullptr : _parent->Get<Reply>();
+		const auto reply = inWebPage ? nullptr : _parent->headerReply();
 		const auto topic = inWebPage ? nullptr : _parent->displayedTopicButton();
 		const auto forwarded = inWebPage ? nullptr : getDisplayedForwardedInfo();
 		auto replyLeft = 0;
@@ -644,30 +667,33 @@ QRect UnwrappedMedia::contentRectForReactions() const {
 	const auto useh = rightAligned
 		? std::max(
 			_contentSize.height(),
-			height() - st::msgDateImgPadding.y() * 2 - st::msgDateFont->height)
+			height() - bottomInfoHeight())
 		: _contentSize.height();
 	return QRect(usex, usey, usew, useh);
 }
 
 std::optional<int> UnwrappedMedia::reactionButtonCenterOverride() const {
+	if (_parent->hidesBottomInfo()) {
+		return std::nullopt;
+	}
 	const auto fullRight = calculateFullRight(contentRectForReactions());
 	const auto right = fullRight
-		- _parent->infoWidth()
-		- st::msgDateImgPadding.x() * 2
-		- st::msgReplyPadding.left();
+		- bottomInfoWidth();
 	return right - st::reactionCornerSize.width() / 2;
 }
 
 QPoint UnwrappedMedia::resolveCustomInfoRightBottom() const {
 	const auto inner = contentRectForReactions();
 	const auto fullBottom = inner.y() + inner.height();
+	if (_parent->hidesBottomInfo()) {
+		return QPoint(inner.x() + inner.width(), fullBottom);
+	}
 	const auto fullRight = calculateFullRight(inner);
 	const auto skipx = st::msgDateImgPadding.x();
 	const auto skipy = st::msgDateImgPadding.y();
-	const auto infoWidth = _parent->infoWidth()
-		+ st::msgDateImgPadding.x() * 2
-		+ st::msgReplyPadding.left();
-	return QPoint(fullRight - skipx - infoWidth, fullBottom - skipy);
+	return QPoint(
+		fullRight - skipx - bottomInfoWidth(),
+		fullBottom - skipy);
 }
 
 std::unique_ptr<StickerPlayer> UnwrappedMedia::stickerTakePlayer(
@@ -678,9 +704,7 @@ std::unique_ptr<StickerPlayer> UnwrappedMedia::stickerTakePlayer(
 
 int UnwrappedMedia::calculateFullRight(const QRect &inner) const {
 	const auto rightAligned = _parent->hasRightLayout();
-	const auto infoWidth = _parent->infoWidth()
-		+ st::msgDateImgPadding.x() * 2
-		+ st::msgReplyPadding.left();
+	const auto infoWidth = bottomInfoWidth();
 	const auto rightActionSize = _parent->rightActionSize();
 	const auto rightSkip = st::msgPadding.left()
 		+ (_parent->hasFromPhoto()
@@ -736,12 +760,27 @@ bool UnwrappedMedia::needInfoDisplay() const {
 			&& _content->alwaysShowOutTimestamp());
 }
 
+int UnwrappedMedia::bottomInfoWidth() const {
+	return _parent->hidesBottomInfo()
+		? 0
+		: (st::msgReplyPadding.left()
+			+ _parent->infoWidth()
+			+ 2 * st::msgDateImgPadding.x());
+}
+
+int UnwrappedMedia::bottomInfoHeight() const {
+	return _parent->hidesBottomInfo()
+		? 0
+		: (2 * st::msgDateImgPadding.y()
+			+ st::msgDateFont->height);
+}
+
 int UnwrappedMedia::additionalWidth(
 		const TopicButton *topic,
 		const Reply *reply,
 		const HistoryMessageVia *via,
 		const HistoryMessageForwarded *forwarded) const {
-	auto result = st::msgReplyPadding.left() + _parent->infoWidth() + 2 * st::msgDateImgPadding.x();
+	auto result = bottomInfoWidth();
 	if (topic) {
 		accumulate_max(result, 2 * st::msgReplyPadding.left() + topic->name.maxWidth() + st::topicButtonArrowSkip + st::topicButtonPadding.right());
 	}

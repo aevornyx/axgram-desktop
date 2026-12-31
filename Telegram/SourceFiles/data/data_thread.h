@@ -8,8 +8,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #pragma once
 
 #include "base/flags.h"
-#include "dialogs/dialogs_entry.h"
 #include "dialogs/ui/dialogs_message_view.h"
+#include "dialogs/dialogs_entry.h"
 #include "ui/text/text.h"
 
 #include <deque>
@@ -88,7 +88,8 @@ public:
 
 	void removeNotification(not_null<HistoryItem*> item);
 	void clearNotifications();
-	void clearIncomingNotifications();
+	void clearIncomingNotifications(
+		Fn<bool(not_null<HistoryItem*>)> filter = nullptr);
 	[[nodiscard]] auto currentNotification() const
 		-> std::optional<ItemNotification>;
 	bool hasNotification() const;
@@ -124,6 +125,14 @@ public:
 
 	[[nodiscard]] bool hasPinnedMessages() const;
 	void setHasPinnedMessages(bool has);
+	void setPendingMessageRemoval(bool pending);
+	[[nodiscard]] bool hasPendingMessageRemoval() const {
+		return _flags & Flag::PendingMessageRemoval;
+	}
+	void setUnpinningAll(bool unpinning);
+	[[nodiscard]] bool unpinningAll() const {
+		return _flags & Flag::UnpinningAll;
+	}
 
 	void saveMeAsActiveSubsectionThread();
 
@@ -136,6 +145,8 @@ private:
 		Muted = (1 << 1),
 		UnreadThingsKnown = (1 << 2),
 		HasPinnedMessages = (1 << 3),
+		UnpinningAll = (1 << 4),
+		PendingMessageRemoval = (1 << 5),
 	};
 	friend inline constexpr bool is_flag_type(Flag) { return true; }
 

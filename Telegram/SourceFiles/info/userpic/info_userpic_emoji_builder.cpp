@@ -14,6 +14,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "ui/widgets/buttons.h"
 #include "ui/wrap/vertical_layout.h"
 #include "window/window_session_controller.h"
+
 #include "styles/style_info_userpic_builder.h"
 
 namespace UserpicBuilder {
@@ -24,6 +25,7 @@ void ShowLayer(
 		Fn<void(UserpicBuilder::Result)> &&doneCallback) {
 	auto layer = std::make_unique<LayerWidget>();
 	const auto layerRaw = layer.get();
+	const auto weak = base::make_weak(layerRaw);
 	{
 		struct State {
 			rpl::event_stream<> clicks;
@@ -38,7 +40,9 @@ void ShowLayer(
 				.triggers = state->clicks.events(),
 				.result = [=, done = std::move(doneCallback)](Result r) {
 					done(std::move(r));
-					layerRaw->closeLayer();
+					if (const auto strong = weak.get()) {
+						strong->closeLayer();
+					}
 				},
 			});
 		const auto save = Ui::CreateChild<Ui::RoundButton>(

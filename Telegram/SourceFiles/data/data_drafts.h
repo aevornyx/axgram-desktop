@@ -11,6 +11,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 
 #include <memory>
 
+class History;
+
 namespace Ui {
 class InputField;
 } // namespace Ui
@@ -39,6 +41,12 @@ void ClearPeerCloudDraft(
 	TimeId date);
 
 struct WebPageDraft {
+	enum class CloudLink : uchar {
+		None,
+		Pending,
+		Selected,
+	};
+
 	[[nodiscard]] static WebPageDraft FromItem(not_null<HistoryItem*> item);
 
 	WebPageId id = 0;
@@ -49,6 +57,7 @@ struct WebPageDraft {
 	bool manual : 1 = false;
 	bool removed : 1 = false;
 	bool previewChanged : 1 = false;
+	CloudLink cloudLink = CloudLink::None;
 
 	friend inline bool operator==(const WebPageDraft&, const WebPageDraft&)
 		= default;
@@ -79,6 +88,7 @@ struct Draft {
 	std::shared_ptr<const Iv::RichPage> richMessage;
 	TextWithEntities richMessageSummary;
 	mtpRequestId saveRequestId = 0;
+	bool aiApplied = false;
 
 	[[nodiscard]] bool hasRichMessage() const {
 		return (richMessage != nullptr);
@@ -129,6 +139,12 @@ public:
 	}
 	[[nodiscard]] static constexpr DraftKey ScheduledEdit() {
 		return kScheduledDraftIndex + kEditDraftShift;
+	}
+	[[nodiscard]] static constexpr DraftKey WelcomeMessages() {
+		return kWelcomeMessagesDraftIndex;
+	}
+	[[nodiscard]] static constexpr DraftKey WelcomeMessagesEdit() {
+		return kWelcomeMessagesDraftIndex + kEditDraftShift;
 	}
 	[[nodiscard]] static constexpr DraftKey Shortcut(
 			BusinessShortcutId shortcutId) {
@@ -231,6 +247,7 @@ private:
 	static constexpr auto kLocalDraftIndex = -1;
 	static constexpr auto kCloudDraftIndex = -2;
 	static constexpr auto kScheduledDraftIndex = -3;
+	static constexpr auto kWelcomeMessagesDraftIndex = -4;
 	static constexpr auto kMonoforumDraftBit = (int64(1) << 60);
 	static constexpr auto kMonoforumDraftMask = (kMonoforumDraftBit - 1);
 	static constexpr auto kEditDraftShift = ServerMaxMsgId.bare;
@@ -255,6 +272,16 @@ using HistoryDrafts = base::flat_map<DraftKey, std::unique_ptr<Draft>>;
 
 [[nodiscard]] bool DraftIsNull(const Draft *draft);
 [[nodiscard]] bool DraftsAreEqual(const Draft *a, const Draft *b);
+
+struct RichDraftDiscard {
+	Draft cloud;
+	bool keepLocal = false;
+};
+[[nodiscard]] RichDraftDiscard PrepareRichDraftDiscard(
+	not_null<History*> history,
+	DraftKey key,
+	const FullReplyTo &reply,
+	bool previewShown);
 
 void SetChatLinkDraft(not_null<PeerData*> peer, TextWithEntities draft);
 

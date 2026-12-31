@@ -7,20 +7,20 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #pragma once
 
+#include "base/flat_map.h"
+#include "iv/markdown/iv_markdown_button_row.h"
 #include "iv/markdown/iv_markdown_common.h"
 #include "iv/markdown/iv_markdown_media_block.h"
 #include "iv/markdown/iv_markdown_prepare.h"
 #include "iv/iv_rich_page.h"
-
-#include "base/flat_map.h"
 #include "spellcheck/spellcheck_highlight_syntax.h"
 #include "ui/chat/chat_style.h"
+#include "ui/chat/unsupported_notice.h"
 #include "ui/effects/radial_animation.h"
 #include "ui/effects/ripple_animation.h"
 #include "ui/style/style_core_types.h"
 #include "ui/text/text.h"
 #include "ui/click_handler.h"
-#include "ui/painter.h"
 
 #include <QtGui/QColor>
 
@@ -28,6 +28,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include <optional>
 #include <span>
 #include <vector>
+
+class QPainter;
 
 namespace style {
 struct Markdown;
@@ -48,6 +50,7 @@ struct PlaceholderBlockRuntime {
 	Ui::InfiniteRadialAnimation loadingAnimation;
 	std::unique_ptr<Ui::RippleAnimation> ripple;
 	QSize rippleSize;
+	std::unique_ptr<Ui::UnsupportedNoticeCard> unsupportedCard;
 };
 
 struct TaskMarkerRippleRuntime {
@@ -140,6 +143,22 @@ struct MarkdownArticleSearchMatch {
 	int to = 0;
 };
 
+struct MarkdownArticleTextRange {
+	int from = 0;
+	int till = 0;
+};
+
+enum class MarkdownArticleTextEdge : uchar {
+	Start,
+	End,
+};
+
+struct MarkdownArticleLeafPoint {
+	PreparedEditLeafSource leaf;
+	int position = 0;
+	int labelOffset = -1;
+};
+
 struct MarkdownArticleSearchSource {
 	QString text;
 	QString hiddenText;
@@ -204,10 +223,15 @@ struct MarkdownArticlePaintContext final : Ui::ChatPaintContext {
 	MarkdownArticlePaintCaches caches;
 	PaintSelectionState selectionState;
 	PaintSearchState searchState;
+	const std::vector<MarkdownArticleSearchMatch> *quoteRanges = nullptr;
 	MarkdownArticleRevealPaintState *reveal = nullptr;
 	int hiddenTextSegmentIndex = -1;
 	int hiddenSegmentIndex = -1;
 	bool debugBlockGeometry = false;
+	bool bubbleGradient = false;
+	bool suppressInteractiveControls = false;
+	RichButtonLoading buttonLoading;
+	RichButtonLoadingCoverage buttonLoadingCoverage;
 	double mediaPixelScale = 1.;
 
 	[[nodiscard]] MarkdownArticlePaintContext translated(int x, int y) const {
@@ -224,12 +248,22 @@ struct MarkdownArticlePaintContext final : Ui::ChatPaintContext {
 	}
 };
 
+struct MarkdownArticleButtonRowHit {
+	PreparedMediaBlockId id;
+	QPoint localPoint;
+	int index = -1;
+};
+
 struct MarkdownArticleHitTestResult {
 	int segmentIndex = -1;
 	Ui::Text::StateResult state;
 	std::optional<PreparedLink> preparedLink;
 	MediaActivation mediaActivation;
 	QPoint placeholderLocalPoint;
+	MarkdownArticleButtonRowHit buttonRow;
+	std::optional<QPoint> inlineButton;
+	QString customTooltip;
+	QString buttonUrl;
 	int forcedOffset = -1;
 	bool direct = false;
 	bool codeHeaderCopy = false;
@@ -250,6 +284,9 @@ enum class MarkdownArticleEditControlHitKind {
 	None,
 	TaskMarker,
 	DetailsToggle,
+	QuoteCollapse,
+	ButtonEdit,
+	ButtonRowMenu,
 };
 
 struct MarkdownArticleEditControlHit {
@@ -257,13 +294,18 @@ struct MarkdownArticleEditControlHit {
 		= MarkdownArticleEditControlHitKind::None;
 	std::optional<PreparedEditListItemSource> listItem;
 	std::optional<PreparedEditBlockSource> block;
+	int buttonIndex = -1;
 
 	[[nodiscard]] bool valid() const {
 		switch (kind) {
 		case MarkdownArticleEditControlHitKind::TaskMarker:
 			return listItem.has_value();
 		case MarkdownArticleEditControlHitKind::DetailsToggle:
+		case MarkdownArticleEditControlHitKind::QuoteCollapse:
+		case MarkdownArticleEditControlHitKind::ButtonRowMenu:
 			return block.has_value();
+		case MarkdownArticleEditControlHitKind::ButtonEdit:
+			return block.has_value() && (buttonIndex >= 0);
 		case MarkdownArticleEditControlHitKind::None:
 			break;
 		}
@@ -276,7 +318,8 @@ inline bool operator==(
 		MarkdownArticleEditControlHit b) {
 	return (a.kind == b.kind)
 		&& (a.listItem == b.listItem)
-		&& (a.block == b.block);
+		&& (a.block == b.block)
+		&& (a.buttonIndex == b.buttonIndex);
 }
 
 inline bool operator!=(
@@ -284,6 +327,16 @@ inline bool operator!=(
 		MarkdownArticleEditControlHit b) {
 	return !(a == b);
 }
+
+struct MarkdownArticleButtonRowButtonHit {
+	std::optional<PreparedEditBlockSource> block;
+	int index = -1;
+	bool disabled = false;
+
+	[[nodiscard]] bool valid() const {
+		return block.has_value() && (index >= 0);
+	}
+};
 
 struct MarkdownArticleDropLocation {
 	std::optional<PreparedEditDropTarget> target;
@@ -339,6 +392,32 @@ struct MarkdownArticleMediaGeometry {
 	int activeItemIndex = -1;
 };
 
+struct MarkdownArticleBubbleEdges {
+	bool top = false;
+	bool bottom = false;
+	bool mediaAbove = false;
+	bool infoBelow = false;
+	bool standalone = false;
+	Ui::BubbleRounding corners;
+
+	friend inline bool operator==(
+		const MarkdownArticleBubbleEdges &,
+		const MarkdownArticleBubbleEdges &) = default;
+};
+
+enum class MarkdownArticleEdgeBlock : uchar {
+	None,
+	Line,
+	CodeFrame,
+	QuoteFrame,
+	VisualMedia,
+};
+
+struct MarkdownArticleEdgeBlocks {
+	MarkdownArticleEdgeBlock top = MarkdownArticleEdgeBlock::None;
+	MarkdownArticleEdgeBlock bottom = MarkdownArticleEdgeBlock::None;
+};
+
 class MarkdownArticle {
 public:
 	MarkdownArticle(
@@ -350,6 +429,7 @@ public:
 	MarkdownArticle &operator=(MarkdownArticle &&) noexcept;
 
 	void setRenderer(std::shared_ptr<MathRenderer> renderer);
+	bool setStyle(const style::Markdown &st);
 	void setMediaBlockHost(MediaBlockHost *host);
 	void setMediaPixelScale(double scale);
 	void setTextRepaintCallbacks(
@@ -362,6 +442,7 @@ public:
 		int current);
 	[[nodiscard]] auto searchSources() const
 	-> std::vector<MarkdownArticleSearchSource>;
+	[[nodiscard]] rpl::producer<> searchSourcesChanges() const;
 	void updatePreparedLeaf(
 		const PreparedEditLeafSource &source,
 		const MarkdownArticleContent &prepared);
@@ -381,12 +462,13 @@ public:
 	void invalidateLayout();
 	[[nodiscard]] int maxWidth() const;
 	[[nodiscard]] int lastLayoutWidth() const;
+	[[nodiscard]] int contentDemandedWidth() const;
 	[[nodiscard]] bool hasMissingMediaBlocks() const;
-	[[nodiscard]] int resizeGetHeight(int width);
+	int resizeGetHeight(int width);
 	[[nodiscard]] auto countRevealLinesGeometry(int width)
 	-> std::vector<MarkdownArticleRevealLine>;
 	void setVisibleTopBottom(int visibleTop, int visibleBottom);
-	void paint(Painter &p, const MarkdownArticlePaintContext &context) const;
+	void paint(QPainter &p, const MarkdownArticlePaintContext &context) const;
 	[[nodiscard]] MarkdownArticleHitTestResult hitTest(
 		QPoint point,
 		Ui::Text::StateRequest::Flags flags) const;
@@ -399,6 +481,8 @@ public:
 		QPoint point,
 		const PreparedEditSelection &selection) const;
 	[[nodiscard]] MarkdownArticleEditControlHit editControlHitTest(
+		QPoint point) const;
+	[[nodiscard]] MarkdownArticleButtonRowButtonHit buttonRowButtonHitTest(
 		QPoint point) const;
 	void addTaskMarkerRipple(
 		const PreparedEditListItemSource &source,
@@ -415,12 +499,12 @@ public:
 	[[nodiscard]] bool canConsumeHorizontalScroll(
 		QPoint point,
 		int delta) const;
-	[[nodiscard]] bool consumeHorizontalScroll(
+	bool consumeHorizontalScroll(
 		QPoint point,
 		int delta,
 		Qt::ScrollPhase phase);
 	[[nodiscard]] bool beginHorizontalScroll(QPoint point, bool fromTouch);
-	[[nodiscard]] bool updateHorizontalScroll(QPoint point);
+	bool updateHorizontalScroll(QPoint point);
 	void endHorizontalScroll();
 	[[nodiscard]] int anchorTop(const QString &anchorId) const;
 	[[nodiscard]] auto scrollAnchorForTop(int top) const
@@ -432,6 +516,7 @@ public:
 	[[nodiscard]] MarkdownArticleAnchorExpansion expandDetailsBlock(
 		const QString &anchorId);
 	[[nodiscard]] bool toggleDetails(const QString &anchorId);
+	[[nodiscard]] bool toggleBlockquote(const QString &toggleId);
 	[[nodiscard]] bool segmentIsText(int index) const;
 	[[nodiscard]] bool segmentIsDisplayMath(int index) const;
 	[[nodiscard]] bool segmentIsEditable(int index) const;
@@ -446,11 +531,31 @@ public:
 	-> std::optional<PreparedEditLeafSource>;
 	[[nodiscard]] int segmentIndexForEditableLeaf(
 		const PreparedEditLeafSource &source) const;
+	void appendDisplayRangesForLeafText(
+		const PreparedEditLeafSource &source,
+		std::span<const MarkdownArticleTextRange> ranges,
+		not_null<std::vector<MarkdownArticleSearchMatch>*> result) const;
+	[[nodiscard]] std::optional<MarkdownArticleLeafPoint> leafPointForDisplay(
+		int segmentIndex,
+		int offset,
+		MarkdownArticleTextEdge edge) const;
+	[[nodiscard]] int groupedCaptionSegment(int segmentIndex) const;
+	[[nodiscard]] QRect displayRangesRect(
+		const std::vector<MarkdownArticleSearchMatch> &ranges) const;
 	[[nodiscard]] QRect textSegmentRect(int segmentIndex) const;
 	[[nodiscard]] QRect logicalSegmentRect(int segmentIndex) const;
 	[[nodiscard]] QRect segmentRect(int segmentIndex) const;
 	[[nodiscard]] std::vector<MarkdownArticleMediaGeometry>
 		mediaBlockGeometries() const;
+	[[nodiscard]] std::vector<QRect> buttonRowControlRects() const;
+	[[nodiscard]] std::vector<QRect> unsupportedNoticeRects() const;
+	[[nodiscard]] bool hasUnsupportedNotices() const;
+	void setBubbleEdges(MarkdownArticleBubbleEdges edges);
+	[[nodiscard]] MarkdownArticleBubbleEdges bubbleEdges() const;
+	[[nodiscard]] MarkdownArticleEdgeBlocks edgeBlocks() const;
+	bool updateSkipBlock(int width, int height);
+	bool removeSkipBlock();
+	[[nodiscard]] bool hasSkipBlock() const;
 	void setGroupedActiveIndex(
 		const PreparedEditBlockSource &source,
 		int index);
@@ -482,8 +587,11 @@ public:
 		const PreparedEditSelection *structuralSelection = nullptr) const;
 	[[nodiscard]] std::vector<RichPage::Block> richPageSliceForSelection(
 		MarkdownArticleSelection selection) const;
+	[[nodiscard]] bool richPageRtl() const;
 	[[nodiscard]] bool highlightProcessDone(
 		Spellchecker::HighlightProcessId processId);
+	[[nodiscard]] TimeId nextFormattedDateUpdate() const;
+	void refreshFormattedDates(TimeId now);
 	void invalidatePaletteCache();
 	void invalidateRasterCache();
 	[[nodiscard]] bool hasHeavyPart() const;
@@ -495,6 +603,13 @@ public:
 	void clearAllPlaceholderLoading();
 	void addPlaceholderRipple(PreparedPlaceholderBlockId id, QPoint point);
 	void stopPlaceholderRipple(PreparedPlaceholderBlockId id);
+	void addButtonRowRipple(
+		PreparedMediaBlockId id,
+		int index,
+		QPoint point);
+	void stopButtonRowRipple(PreparedMediaBlockId id);
+	void addInlineButtonRipple(QPoint point);
+	void stopInlineButtonRipple();
 
     void clearBeforeDestroy();
 

@@ -7,30 +7,28 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "intro/intro_qr.h"
 
+#include "base/unixtime.h"
 #include "boxes/abstract_box.h"
-#include "data/components/passkeys.h"
-#include "data/data_passkey_deserialize.h"
-#include "intro/intro_phone.h"
-#include "intro/intro_widget.h"
-#include "intro/intro_password_check.h"
-#include "lang/lang_keys.h"
-#include "ui/widgets/buttons.h"
-#include "ui/widgets/labels.h"
-#include "ui/wrap/fade_wrap.h"
-#include "ui/wrap/vertical_layout.h"
-#include "ui/effects/radial_animation.h"
-#include "ui/text/text_utilities.h"
-#include "ui/image/image_prepare.h"
-#include "ui/painter.h"
-#include "main/main_app_config.h"
-#include "main/main_account.h"
-#include "ui/boxes/confirm_box.h"
 #include "core/application.h"
 #include "core/core_cloud_password.h"
 #include "core/update_checker.h"
-#include "base/unixtime.h"
-#include "qr/qr_generate.h"
+#include "data/components/passkeys.h"
+#include "data/data_passkey_deserialize.h"
+#include "intro/intro_password_check.h"
+#include "intro/intro_phone.h"
+#include "intro/intro_widget.h"
+#include "lang/lang_keys.h"
+#include "main/main_account.h"
+#include "main/main_app_config.h"
 #include "platform/platform_webauthn.h"
+#include "qr/qr_generate.h"
+#include "ui/boxes/confirm_box.h"
+#include "ui/effects/radial_animation.h"
+#include "ui/widgets/buttons.h"
+#include "ui/widgets/labels.h"
+#include "ui/wrap/vertical_layout.h"
+#include "ui/painter.h"
+
 #include "styles/style_intro.h"
 
 // AxGram includes
@@ -224,9 +222,12 @@ QrWidget::QrWidget(
 	}, lifetime());
 
 	setupControls();
-	account->mtp().mainDcIdValue(
-	) | rpl::on_next([=] {
-		api().request(base::take(_requestId)).cancel();
+	account->mtpMainSessionValue(
+	) | rpl::on_next([=](not_null<MTP::Instance*> instance) {
+		cancelled();
+		if (&api().instance() != instance) {
+			apiClear();
+		}
 		refreshCode();
 	}, lifetime());
 
@@ -405,13 +406,14 @@ void QrWidget::setupPasskeyLink() {
 		const auto attempt = [=](
 				const ::Data::Passkey::LoginData &loginData) {
 			const auto initialDc = _passkeyLoginDc;
-			Platform::WebAuthn::Login(loginData, crl::guard(this, [=](
-					Platform::WebAuthn::LoginResult result) {
+			auto doneNative = [=](Platform::WebAuthn::LoginResult result) {
 				if (result.userHandle.isEmpty()) {
 					using Error = Platform::WebAuthn::Error;
 					if (result.error == Error::UnsignedBuild) {
 						showError(
 							tr::lng_settings_passkeys_unsigned_error());
+					} else if (result.error == Error::Native) {
+						showError(tr::lng_passkey_error_login());
 					}
 					return;
 				}
@@ -428,7 +430,11 @@ void QrWidget::setupPasskeyLink() {
 							showError(rpl::single(error));
 						}
 					});
-			}));
+			};
+			Platform::WebAuthn::Login(
+				this,
+				loginData,
+				crl::guard(this, std::move(doneNative)));
 		};
 		if (_passkeyLoginData
 			&& (crl::now() - _passkeyLoginTime

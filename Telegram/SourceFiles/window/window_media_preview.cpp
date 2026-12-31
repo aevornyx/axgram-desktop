@@ -9,23 +9,24 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 
 #include "chat_helpers/stickers_emoji_pack.h"
 #include "chat_helpers/stickers_lottie.h"
-#include "data/data_document_media.h"
-#include "data/data_document.h"
-#include "data/data_photo_media.h"
-#include "data/data_photo.h"
-#include "data/data_session.h"
 #include "data/stickers/data_stickers.h"
+#include "data/data_document.h"
+#include "data/data_document_media.h"
+#include "data/data_photo.h"
+#include "data/data_photo_media.h"
+#include "data/data_session.h"
 #include "history/view/media/history_view_sticker.h"
 #include "lottie/lottie_single_player.h"
 #include "main/main_session.h"
-#include "ui/emoji_config.h"
 #include "ui/image/image.h"
+#include "ui/emoji_config.h"
 #include "ui/painter.h"
 #include "ui/rect.h"
 #include "ui/ui_utility.h"
 #include "window/window_session_controller.h"
-#include "styles/style_chat_helpers.h"
+
 #include "styles/style_chat.h"
+#include "styles/style_chat_helpers.h"
 
 namespace Window {
 namespace {
@@ -53,6 +54,17 @@ MediaPreviewWidget::MediaPreviewWidget(
 	) | rpl::on_next([=] {
 		if (_document && _document->emojiUsesTextColor()) {
 			_cache = QPixmap();
+		}
+	}, lifetime());
+
+	shownValue() | rpl::on_next([=](bool shown) {
+		if (shown) {
+			if (!_gifPauseLifetime) {
+				_gifPauseLifetime = _controller->pauseGifs(
+					Window::GifPauseReason::MediaPreview);
+			}
+		} else {
+			_gifPauseLifetime.destroy();
 		}
 	}, lifetime());
 }
@@ -114,8 +126,6 @@ void MediaPreviewWidget::paintEvent(QPaintEvent *e) {
 	if (!_a_shown.animating()) {
 		if (_hiding) {
 			hide();
-			_controller->disableGifPauseReason(
-				Window::GifPauseReason::MediaPreview);
 			return;
 		}
 	} else {
@@ -127,10 +137,11 @@ void MediaPreviewWidget::paintEvent(QPaintEvent *e) {
 //			+ ((1. - st::stickerPreviewMin) * shown)) / 2.) * 2
 //			+ int(h % 2), 1);
 	}
-	if (_backgroundMargins.isNull()) {
-		p.fillRect(r, st::stickerPreviewBg);
-	} else {
-		p.fillRect(rect() - _backgroundMargins, st::stickerPreviewBg);
+	if (_paintBackground) {
+		const auto bg = _backgroundMargins.isNull()
+			? r
+			: (rect() - _backgroundMargins);
+		p.fillRect(bg, st::stickerPreviewBg);
 	}
 	if (!_customPadding.isNull()) {
 		p.translate(0, _customPadding.top());
@@ -147,7 +158,7 @@ void MediaPreviewWidget::paintEvent(QPaintEvent *e) {
 			effectImage);
 	}
 	if (!_emojiList.empty()) {
-		const auto emojiCount = _emojiList.size();
+		const auto emojiCount = int(_emojiList.size());
 		const auto emojiWidth = (emojiCount * _emojiSize)
 			+ (emojiCount - 1) * st::stickerEmojiSkip;
 		auto emojiLeft = (width() - emojiWidth) / 2;
@@ -201,8 +212,9 @@ void MediaPreviewWidget::showPreview(
 		Data::FileOrigin origin,
 		not_null<DocumentData*> document) {
 	if (!document
-		|| (!document->isAnimation() && !document->sticker())
-		|| document->isVideoMessage()) {
+		|| (!document->isAnimation()
+			&& !document->sticker()
+			&& !document->isVideoFile())) {
 		hidePreview();
 		return;
 	}
@@ -238,8 +250,6 @@ void MediaPreviewWidget::startShow() {
 	if (isHidden() || _a_shown.animating()) {
 		if (isHidden()) {
 			show();
-			_controller->enableGifPauseReason(
-				Window::GifPauseReason::MediaPreview);
 		}
 		_hiding = false;
 		const auto duration = _customDuration
@@ -314,6 +324,17 @@ void MediaPreviewWidget::setCustomRadius(int radius) {
 	update();
 }
 
+void MediaPreviewWidget::setMaxContentSize(int size) {
+	_maxContentSize = size;
+	_cachedSize = QSize();
+	update();
+}
+
+void MediaPreviewWidget::setPaintBackground(bool paint) {
+	_paintBackground = paint;
+	update();
+}
+
 void MediaPreviewWidget::setCustomDuration(crl::time duration) {
 	_customDuration = duration;
 }
@@ -362,13 +383,19 @@ QSize MediaPreviewWidget::currentDimensions() const {
 				result = QSize(gif->width(), gif->height());
 			}
 		}
+		const auto max = _maxContentSize
+			? _maxContentSize
+			: st::maxStickerSize;
 		if (_document->sticker()) {
-			box = QSize(st::maxStickerSize, st::maxStickerSize);
+			box = QSize(max, max);
 			if (_document->isPremiumSticker()) {
 				result = (box /= kPremiumDownscale);
 			}
+		} else if (_document->isVideoFile()) {
+			const auto skip = st::mediaPreviewPhotoSkip;
+			box = QSize(width() - 2 * skip, height() - 2 * skip);
 		} else {
-			box = QSize(2 * st::maxStickerSize, 2 * st::maxStickerSize);
+			box = QSize(2 * max, 2 * max);
 		}
 	}
 	result = QSize(
@@ -487,25 +514,38 @@ QPixmap MediaPreviewWidget::currentImage() const {
 			const auto &gif = (_gif && _gif->started())
 				? _gif
 				: _gifThumbnail;
+			const auto round = _document->isVideoMessage();
 			if (gif && gif->started()) {
 				const auto paused = _controller->isGifPausedAtLeastFor(
 					Window::GifPauseReason::MediaPreview);
 				return QPixmap::fromImage(
 					gif->current(
-						{ .frame = currentDimensions(), .keepAlpha = webm },
+						{
+							.frame = currentDimensions(),
+							.radius = (round
+								? ImageRoundRadius::Ellipse
+								: ImageRoundRadius::None),
+							.keepAlpha = webm,
+						},
 						paused ? 0 : crl::now()),
 					Qt::ColorOnly);
 			}
 			if (_cacheStatus != CacheThumbLoaded
 				&& _document->hasThumbnail()) {
 				const auto s = currentDimensions();
+				auto args = _document->isVideoFile()
+					? Images::PrepareArgs()
+					: blur;
+				if (round) {
+					args.options |= Images::Option::RoundCircle;
+				}
 				const auto thumbnail = _documentMedia->thumbnail();
 				if (thumbnail) {
-					_cache = thumbnail->pix(s, blur);
+					_cache = thumbnail->pix(s, args);
 					_cacheStatus = CacheThumbLoaded;
 				} else if (const auto blurred
 						= _documentMedia->thumbnailInline()) {
-					_cache = blurred->pix(s, blur);
+					_cache = blurred->pix(s, args.blurred());
 					_cacheStatus = CacheThumbLoaded;
 				}
 			}
@@ -544,7 +584,14 @@ QPixmap MediaPreviewWidget::currentImage() const {
 
 void MediaPreviewWidget::startGifAnimation(
 		const Media::Clip::ReaderPointer &gif) {
-	gif->start({ .frame = currentDimensions(), .keepAlpha = _gifWithAlpha });
+	const auto round = _document && _document->isVideoMessage();
+	gif->start({
+		.frame = currentDimensions(),
+		.radius = (round
+			? ImageRoundRadius::Ellipse
+			: ImageRoundRadius::None),
+		.keepAlpha = _gifWithAlpha,
+	});
 }
 
 void MediaPreviewWidget::validateGifAnimation() {
@@ -627,11 +674,6 @@ void MediaPreviewWidget::clipCallback(
 	}
 }
 
-MediaPreviewWidget::~MediaPreviewWidget() {
-	if (!isHidden()) {
-		_controller->disableGifPauseReason(
-			Window::GifPauseReason::MediaPreview);
-	}
-}
+MediaPreviewWidget::~MediaPreviewWidget() = default;
 
 } // namespace Window

@@ -7,45 +7,36 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "dialogs/dialogs_quick_action.h"
 
-#include "dialogs/ui/dialogs_quick_action_context.h"
 #include "apiwrap.h"
+#include "data/data_changes.h"
 #include "data/data_channel.h"
 #include "data/data_community.h"
 #include "data/data_histories.h"
 #include "data/data_peer.h"
 #include "data/data_session.h"
+#include "dialogs/ui/dialogs_quick_action_context.h"
 #include "dialogs/dialogs_entry.h"
 #include "history/history.h"
-#include "lang/lang_instance.h"
+#include "history/history_item.h"
 #include "lang/lang_keys.h"
 #include "lottie/lottie_icon.h"
 #include "main/main_session.h"
+#include "menu/menu_mark_as_read.h"
 #include "menu/menu_mute.h"
 #include "ui/toast/toast.h"
 #include "window/window_peer_menu.h"
 #include "window/window_session_controller.h"
+#include "window/window_undo_toast.h"
+
 #include "styles/style_chat_helpers.h"
 #include "styles/style_dialogs.h"
 
 namespace Dialogs {
 namespace {
 
-const style::font &SwipeActionFont(
-		Dialogs::Ui::QuickDialogActionLabel action,
+[[nodiscard]] style::font FitSwipeActionFont(
+		const QString &text,
 		int availableWidth) {
-	struct Entry final {
-		Dialogs::Ui::QuickDialogActionLabel action;
-		QString langId;
-		style::font font;
-	};
-	static auto Fonts = std::vector<Entry>();
-	for (auto &entry : Fonts) {
-		if (entry.action == action) {
-			if (entry.langId == Lang::GetInstance().id()) {
-				return entry.font;
-			}
-		}
-	}
 	constexpr auto kNormalFontSize = 13;
 	constexpr auto kMinFontSize = 5;
 	for (auto i = kNormalFontSize; i >= kMinFontSize; --i) {
@@ -53,17 +44,33 @@ const style::font &SwipeActionFont(
 			style::ConvertScale(i, style::Scale()),
 			st::semiboldFont->flags(),
 			st::semiboldFont->family());
-		if (font->width(ResolveQuickDialogLabel(action)) <= availableWidth
-			|| i == kMinFontSize) {
-			Fonts.emplace_back(Entry{
-				.action = action,
-				.langId = Lang::GetInstance().id(),
-				.font = std::move(font),
-			});
-			return Fonts.back().font;
+		if (font->width(text) <= availableWidth || i == kMinFontSize) {
+			return font;
 		}
 	}
-	Unexpected("SwipeActionFont: can't find font.");
+	Unexpected("FitSwipeActionFont: can't find font.");
+}
+
+const style::font &SwipeActionFont(
+		const QString &label,
+		int availableWidth) {
+	struct Entry final {
+		QString label;
+		int availableWidth = 0;
+		style::font font;
+	};
+	static auto Fonts = std::vector<Entry>();
+	for (const auto &entry : Fonts) {
+		if (entry.label == label && entry.availableWidth == availableWidth) {
+			return entry.font;
+		}
+	}
+	Fonts.emplace_back(Entry{
+		.label = label,
+		.availableWidth = availableWidth,
+		.font = FitSwipeActionFont(label, availableWidth),
+	});
+	return Fonts.back().font;
 }
 
 [[nodiscard]] Data::CommunityInfo *QuickActionCommunity(
@@ -84,10 +91,59 @@ const style::font &SwipeActionFont(
 		|| action == Dialogs::Ui::QuickDialogAction::Pin) {
 		return nullptr;
 	} else if (action == Dialogs::Ui::QuickDialogAction::Read
-		&& Window::IsUnreadThread(history)) {
+		&& MarkAsReadMenu::IsUnreadThread(history)) {
 		return nullptr;
 	}
 	return info->channel();
+}
+
+[[nodiscard]] bool MarkReadWithUndo(not_null<History*> history) {
+	constexpr auto kUserThreshold = 5;
+	constexpr auto kDefaultThreshold = 10;
+	const auto peer = history->peer;
+	const auto threshold = (peer->isUser() && !peer->isBot())
+		? kUserThreshold
+		: kDefaultThreshold;
+	if (history->unreadCount() < threshold) {
+		return false;
+	}
+	const auto last = history->lastServerMessage();
+	const auto till = last
+		? last->id
+		: history->loadedAtBottom() ? history->maxMsgId() : MsgId();
+	if (!till
+		|| history->asForum()
+		|| peer->monoforum()
+		|| history->migrateSibling()) {
+		return false;
+	}
+	const auto session = &history->session();
+	const auto clear = [=] {
+		if (history->pendingReadTill() == till) {
+			history->setPendingReadTill(0);
+		}
+	};
+	history->setPendingReadTill(till);
+	auto action = Window::UndoAction{
+		.text = tr::lng_quick_dialog_action_toast_read_success(
+			tr::now,
+			tr::marked),
+		.commit = [=] {
+			if (history->pendingReadTill() == till) {
+				history->owner().histories().readInboxTill(history, till);
+				clear();
+			}
+		},
+		.undo = clear,
+		.dismissRequests = session->changes().realtimeHistoryUpdates(
+			Data::HistoryUpdate::Flag::UnreadView
+		) | rpl::filter([=](const Data::HistoryUpdate &update) {
+			return update.history == history
+				&& history->pendingReadTill() != till;
+		}) | rpl::to_empty,
+	};
+	Window::ShowUndoToast(session, std::move(action));
+	return true;
 }
 
 } // namespace
@@ -134,28 +190,27 @@ void PerformQuickDialogAction(
 			});
 		}
 	} else if (action == Dialogs::Ui::QuickDialogAction::Read) {
-		if (Window::IsUnreadThread(history)) {
+		if (MarkAsReadMenu::IsUnreadThread(history)) {
 			if (const auto info = QuickActionCommunity(history)) {
-				Window::MarkAsReadChatList(info->chatsList());
+				MarkAsReadMenu::MarkAsReadChatList(info->chatsList());
+			} else if (MarkReadWithUndo(history)) {
+				return;
 			} else {
-				Window::MarkAsReadThread(history);
+				MarkAsReadMenu::MarkAsReadThread(history);
 			}
 			controller->showToast(
 				tr::lng_quick_dialog_action_toast_read_success(tr::now));
-		} else if (history) {
+		} else {
 			peer->owner().histories().changeDialogUnreadMark(history, true);
 			controller->showToast(
 				tr::lng_quick_dialog_action_toast_unread_success(tr::now));
 		}
 	} else if (action == Dialogs::Ui::QuickDialogAction::Archive) {
 		const auto isArchived = Window::IsArchived(history);
-		controller->showToast(isArchived
-			? tr::lng_quick_dialog_action_toast_unarchive_success(tr::now)
-			: tr::lng_quick_dialog_action_toast_archive_success(tr::now));
-		history->session().api().toggleHistoryArchived(
+		Window::ToggleHistoryArchived(
+			controller->uiShow(),
 			history,
-			!isArchived,
-			[] {});
+			!isArchived);
 	} else if (action == Dialogs::Ui::QuickDialogAction::Delete) {
 		Window::DeleteAndLeaveHandler(controller, peer)();
 	}
@@ -209,7 +264,7 @@ Ui::QuickDialogActionLabel ResolveQuickDialogLabel(
 			? Ui::QuickDialogActionLabel::Unpin
 			: Ui::QuickDialogActionLabel::Pin;
 	} else if (action == Dialogs::Ui::QuickDialogAction::Read) {
-		const auto unread = Window::IsUnreadThread(history);
+		const auto unread = MarkAsReadMenu::IsUnreadThread(history);
 		if (history->isForum() && !unread) {
 			return Ui::QuickDialogActionLabel::Disabled;
 		}
@@ -296,23 +351,42 @@ void DrawQuickAction(
 	p.setPen(st::premiumButtonFg);
 	p.setBrush(Qt::NoBrush);
 	const auto availableWidth = rect.width();
-	p.setFont(SwipeActionFont(label, availableWidth));
+	auto text = ResolveQuickDialogLabel(label);
+	p.setFont(SwipeActionFont(text, availableWidth));
 	if (twoLines) {
-		auto text = ResolveQuickDialogLabel(label);
 		const auto index = text.indexOf(' ');
 		if (index != -1) {
-			text = text.replace(index, 1, '\n');
+			text.replace(index, 1, '\n');
 		}
-		p.drawText(
-			QRect(rect.x(), top, availableWidth, innerHeight),
-			std::move(text),
-			style::al_bottom);
-	} else {
-		p.drawText(
-			QRect(rect.x(), top, availableWidth, innerHeight),
-			ResolveQuickDialogLabel(label),
-			style::al_bottom);
 	}
+	p.drawText(
+		QRect(rect.x(), top, availableWidth, innerHeight),
+		std::move(text),
+		style::al_bottom);
+}
+
+void DrawQuickAction(
+		QPainter &p,
+		const QRect &rect,
+		const style::icon &icon,
+		const QString &label) {
+	const auto iconSize = st::dialogsQuickActionSize;
+	const auto innerHeight = iconSize * 2;
+	const auto top = rect.y() + (rect.height() - innerHeight) / 2;
+	icon.paintInCenter(
+		p,
+		QRect(
+			rect.x() + (rect.width() - iconSize) / 2,
+			top,
+			iconSize,
+			iconSize));
+	p.setPen(st::premiumButtonFg);
+	p.setBrush(Qt::NoBrush);
+	p.setFont(SwipeActionFont(label, rect.width()));
+	p.drawText(
+		QRect(rect.x(), top, rect.width(), innerHeight),
+		label,
+		style::al_bottom);
 }
 
 } // namespace Dialogs

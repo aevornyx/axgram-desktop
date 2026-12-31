@@ -9,14 +9,18 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 
 #include "api/api_premium.h"
 #include "apiwrap.h"
+#include "data/components/gift_auctions.h"
 #include "data/data_document.h"
 #include "data/data_session.h"
 #include "data/data_user.h"
+#include "history/history_item_helpers.h"
 #include "lang/lang_keys.h"
 #include "lang/lang_tag.h"
 #include "main/main_session.h"
+#include "ui/chat/chat_style.h"
 #include "ui/controls/ton_common.h"
 #include "ui/text/text_utilities.h"
+
 #include "styles/style_credits.h"
 
 namespace Data {
@@ -25,38 +29,7 @@ namespace {
 constexpr auto kMyGiftsPerPage = 50;
 constexpr auto kResaleGiftsPerPage = 50;
 constexpr auto kCraftGiftsPerPage = 50;
-
-[[nodiscard]] MTPStarGiftAttributeId AttributeToTL(GiftAttributeId id) {
-	switch (id.type) {
-	case GiftAttributeIdType::Backdrop:
-		return MTP_starGiftAttributeIdBackdrop(
-			MTP_int(int32(uint32(id.value))));
-	case GiftAttributeIdType::Model:
-		return MTP_starGiftAttributeIdModel(MTP_long(id.value));
-	case GiftAttributeIdType::Pattern:
-		return MTP_starGiftAttributeIdPattern(MTP_long(id.value));
-	}
-	Unexpected("Invalid attribute id type");
-}
-
-[[nodiscard]] GiftAttributeId FromTL(const MTPStarGiftAttributeId &id) {
-	return id.match([&](const MTPDstarGiftAttributeIdBackdrop &data) {
-		return GiftAttributeId{
-			.value = uint64(uint32(data.vbackdrop_id().v)),
-			.type = GiftAttributeIdType::Backdrop,
-		};
-	}, [&](const MTPDstarGiftAttributeIdModel &data) {
-		return GiftAttributeId{
-			.value = data.vdocument_id().v,
-			.type = GiftAttributeIdType::Model,
-		};
-	}, [&](const MTPDstarGiftAttributeIdPattern &data) {
-		return GiftAttributeId{
-			.value = data.vdocument_id().v,
-			.type = GiftAttributeIdType::Pattern,
-		};
-	});
-}
+constexpr auto kBasisPointsInOne = int64(10'000);
 
 } // namespace
 
@@ -66,6 +39,14 @@ QString UniqueGiftName(const UniqueGift &gift) {
 
 QString UniqueGiftName(const QString &title, int number) {
 	return title + u" #"_q + Lang::FormatCountDecimal(number);
+}
+
+bool UniqueGiftOnSale(const UniqueGift &gift) {
+	return (gift.starsForResale > 0) || (gift.nanoTonForResale > 0);
+}
+
+bool UniqueGiftOnchainPurchase(const UniqueGift &gift) {
+	return gift.onchainSale && (gift.nanoTonForResale > 0);
 }
 
 QString UniqueGiftRarityText(UniqueGiftRarity type) {
@@ -125,9 +106,51 @@ CreditsAmount UniqueGiftResaleTon(const UniqueGift &gift) {
 }
 
 CreditsAmount UniqueGiftResaleAsked(const UniqueGift &gift) {
-	return gift.onlyAcceptTon
+	return UniqueGiftResaleBuyTon(gift, gift.onchainSale || gift.fixedSale)
 		? UniqueGiftResaleTon(gift)
 		: UniqueGiftResaleStars(gift);
+}
+
+bool UniqueGiftResaleBuyTon(const UniqueGift &gift, bool preferTon) {
+	return (gift.nanoTonForResale > 0)
+		&& (gift.onlyAcceptTon
+			|| preferTon
+			|| (gift.starsForResale <= 0));
+}
+
+std::optional<int64> PriceAfterSaleFee(
+		int64 price,
+		std::optional<int> feeBps) {
+	if (price < 0
+		|| !feeBps
+		|| *feeBps < 0
+		|| *feeBps > kBasisPointsInOne) {
+		return std::nullopt;
+	}
+	const auto bps = int64(*feeBps);
+	const auto fee = (price / kBasisPointsInOne) * bps
+		+ (price % kBasisPointsInOne) * bps / kBasisPointsInOne;
+	return price - fee;
+}
+
+int64 GiftDisplayNanos(int64 nanos) {
+	// Keep leading fractional zeroes when there is no nonzero prefix.
+	constexpr auto kFourZeroes = 10'000;
+	for (auto place = Ui::kNanosInOne; place > kFourZeroes; place /= 10) {
+		const auto tail = nanos % place;
+		if ((nanos / place != 0) && std::abs(tail) < place / kFourZeroes) {
+			return nanos - tail;
+		}
+	}
+	return nanos;
+}
+
+QString FormatGiftGramAmount(int64 nanos) {
+	return Ui::FormatTonAmount(GiftDisplayNanos(nanos)).full;
+}
+
+QString FormatGiftGramAmountWithUnit(int64 nanos) {
+	return PrepareGramAmountText(GiftDisplayNanos(nanos));
 }
 
 TextWithEntities FormatGiftResaleStars(const UniqueGift &gift) {
@@ -136,16 +159,86 @@ TextWithEntities FormatGiftResaleStars(const UniqueGift &gift) {
 	).append(Lang::FormatCountDecimal(gift.starsForResale));
 }
 
-TextWithEntities FormatGiftResaleTon(const UniqueGift &gift) {
+TextWithEntities FormatGiftResaleTon(int64 nanos) {
 	return Ui::Text::IconEmoji(
 		&st::tonIconEmoji
-	).append(Lang::FormatCreditsAmountDecimal(UniqueGiftResaleTon(gift)));
+	).append(FormatGiftGramAmount(nanos));
+}
+
+TextWithEntities FormatGiftResaleTon(const UniqueGift &gift) {
+	return FormatGiftResaleTon(gift.nanoTonForResale);
 }
 
 TextWithEntities FormatGiftResaleAsked(const UniqueGift &gift) {
-	return gift.onlyAcceptTon
+	return UniqueGiftResaleAsked(gift).ton()
 		? FormatGiftResaleTon(gift)
 		: FormatGiftResaleStars(gift);
+}
+
+// WHY: each parse allocates the gift's shared parts anew, so the served
+// values are compared; what only a later request fills in, like transfer
+// dates, is left out, or a box enriching the gift would rebuild its row.
+bool SameServedStarGift(const StarGift &a, const StarGift &b) {
+	Expects(a.unique != nullptr);
+	Expects(b.unique != nullptr);
+
+	const auto served = [](const StarGift &gift) {
+		const auto &unique = *gift.unique;
+		const auto &details = unique.originalDetails;
+		return std::tie(
+			gift.id,
+			gift.document,
+			gift.releasedBy,
+			gift.limitedLeft,
+			gift.limitedCount,
+			unique.id,
+			unique.initialGiftId,
+			unique.slug,
+			unique.title,
+			unique.number,
+			unique.giftAddress,
+			unique.ownerAddress,
+			unique.ownerName,
+			unique.ownerId,
+			unique.hostId,
+			unique.releasedBy,
+			unique.themeUser,
+			unique.nanoTonForResale,
+			unique.nanoTonMinOffer,
+			unique.starsForResale,
+			unique.starsMinOffer,
+			unique.feeBps,
+			unique.craftChancePermille,
+			unique.onlyAcceptTon,
+			unique.canBeTheme,
+			unique.crafted,
+			unique.burned,
+			unique.onchainSale,
+			unique.fixedSale,
+			unique.mySale,
+			unique.model,
+			unique.pattern,
+			unique.backdrop,
+			details.senderId,
+			details.recipientId,
+			details.date,
+			details.message);
+	};
+	const auto value = [](const UniqueGiftValue &data) {
+		return std::tie(
+			data.currency,
+			data.valuePrice,
+			data.valuePriceUsd,
+			data.valueWeekAgoUsd);
+	};
+	const auto same = [](const auto &was, const auto &now, auto key) {
+		return (!was || !now) ? (!was && !now) : (key(*was) == key(*now));
+	};
+	return (served(a) == served(b))
+		&& (a.resellTonOnly == b.resellTonOnly)
+		&& (a.requirePremium == b.requirePremium)
+		&& same(a.unique->value, b.unique->value, value)
+		&& same(a.unique->peerColor, b.unique->peerColor, std::identity());
 }
 
 GiftAttributeId IdFor(const UniqueGiftBackdrop &value) {
@@ -169,13 +262,13 @@ GiftAttributeId IdFor(const UniqueGiftPattern &value) {
 	};
 }
 
-rpl::producer<MyGiftsDescriptor> MyUniqueGiftsSlice(
-		not_null<Main::Session*> session,
+rpl::producer<MyGiftsDescriptor> PeerUniqueGiftsSlice(
+		not_null<PeerData*> peer,
 		MyUniqueType type,
 		QString offset) {
 	return [=](auto consumer) {
 		using Flag = MTPpayments_GetSavedStarGifts::Flag;
-		const auto user = session->user();
+		const auto session = &peer->session();
 		const auto requestId = session->api().request(
 			MTPpayments_GetSavedStarGifts(
 			MTP_flags(Flag::f_exclude_upgradable
@@ -184,7 +277,7 @@ rpl::producer<MyGiftsDescriptor> MyUniqueGiftsSlice(
 				| ((type == MyUniqueType::OnlyOwned)
 					? Flag::f_exclude_hosted
 					: Flag())),
-			user->input(),
+			peer->input(),
 			MTP_int(0), // collection_id
 			MTP_string(offset),
 			MTP_int(kMyGiftsPerPage)
@@ -201,7 +294,7 @@ rpl::producer<MyGiftsDescriptor> MyUniqueGiftsSlice(
 
 			gifts.list.reserve(data.vgifts().v.size());
 			for (const auto &gift : data.vgifts().v) {
-				if (auto parsed = Api::FromTL(user, gift)) {
+				if (auto parsed = Api::FromTL(peer, gift)) {
 					gifts.list.push_back(std::move(*parsed));
 				}
 			}
@@ -218,6 +311,13 @@ rpl::producer<MyGiftsDescriptor> MyUniqueGiftsSlice(
 	};
 }
 
+rpl::producer<MyGiftsDescriptor> MyUniqueGiftsSlice(
+		not_null<Main::Session*> session,
+		MyUniqueType type,
+		QString offset) {
+	return PeerUniqueGiftsSlice(session->user(), type, offset);
+}
+
 rpl::producer<ResaleGiftsDescriptor> ResaleGiftsSlice(
 		not_null<Main::Session*> session,
 		uint64 giftId,
@@ -225,6 +325,8 @@ rpl::producer<ResaleGiftsDescriptor> ResaleGiftsSlice(
 		QString offset) {
 	return [=](auto consumer) {
 		using Flag = MTPpayments_GetResaleStarGifts::Flag;
+		const auto &known = session->giftAuctions().resaleAttributes(
+			{ giftId });
 		const auto requestId = session->api().request(
 			MTPpayments_GetResaleStarGifts(
 				MTP_flags(Flag::f_attributes_hash
@@ -237,64 +339,21 @@ rpl::producer<ResaleGiftsDescriptor> ResaleGiftsSlice(
 						? Flag()
 						: Flag::f_attributes)
 					| (filter.forCraft ? Flag::f_for_craft : Flag())
-					| (filter.starsOnly ? Flag::f_stars_only : Flag())),
-				MTP_long(filter.attributesHash),
+					| (filter.starsOnly ? Flag::f_stars_only : Flag())
+					| (filter.tonOnly ? Flag::f_ton_only : Flag())
+					| ((filter.fragmentOnly && !filter.forCraft)
+						? Flag::f_fragment_only
+						: Flag())),
+				MTP_long(known.hash),
 				MTP_long(giftId),
 				MTP_vector_from_range(filter.attributes
-					| ranges::views::transform(AttributeToTL)),
+					| ranges::views::transform(Api::AttributeToTL)),
 				MTP_string(offset),
 				MTP_int(kResaleGiftsPerPage)
 			)).done([=](const MTPpayments_ResaleStarGifts &result) {
-			const auto &data = result.data();
-			session->data().processUsers(data.vusers());
-			session->data().processChats(data.vchats());
-
-			auto info = ResaleGiftsDescriptor{
-				.giftId = giftId,
-				.offset = qs(data.vnext_offset().value_or_empty()),
-				.count = data.vcount().v,
-			};
-			const auto &list = data.vgifts().v;
-			info.list.reserve(list.size());
-			for (const auto &entry : list) {
-				if (auto gift = Api::FromTL(session, entry)) {
-					info.list.push_back(std::move(*gift));
-				}
-			}
-			info.attributesHash = data.vattributes_hash().value_or_empty();
-			const auto &attributes = data.vattributes()
-				? data.vattributes()->v
-				: QVector<MTPStarGiftAttribute>();
-			const auto &counters = data.vcounters()
-				? data.vcounters()->v
-				: QVector<MTPStarGiftAttributeCounter>();
-			auto counts = base::flat_map<GiftAttributeId, int>();
-			counts.reserve(counters.size());
-			for (const auto &counter : counters) {
-				const auto &data = counter.data();
-				counts.emplace(FromTL(data.vattribute()), data.vcount().v);
-			}
-			const auto count = [&](GiftAttributeId id) {
-				const auto i = counts.find(id);
-				return i != end(counts) ? i->second : 0;
-			};
-			info.models.reserve(attributes.size());
-			info.patterns.reserve(attributes.size());
-			info.backdrops.reserve(attributes.size());
-			for (const auto &attribute : attributes) {
-				attribute.match([&](const MTPDstarGiftAttributeModel &data) {
-					const auto parsed = Api::FromTL(session, data);
-					info.models.push_back({ parsed, count(IdFor(parsed)) });
-				}, [&](const MTPDstarGiftAttributePattern &data) {
-					const auto parsed = Api::FromTL(session, data);
-					info.patterns.push_back({ parsed, count(IdFor(parsed)) });
-				}, [&](const MTPDstarGiftAttributeBackdrop &data) {
-					const auto parsed = Api::FromTL(data);
-					info.backdrops.push_back({ parsed, count(IdFor(parsed)) });
-				}, [](const MTPDstarGiftAttributeOriginalDetails &data) {
-				});
-			}
-			consumer.put_next(std::move(info));
+			auto slice = Api::ParseResaleGifts(session, { giftId }, result);
+			slice.giftId = giftId;
+			consumer.put_next(std::move(slice));
 			consumer.put_done();
 		}).fail([=](const MTP::Error &error) {
 			consumer.put_next({});

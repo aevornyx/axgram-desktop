@@ -14,11 +14,13 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "lang/lang_keys.h"
 #include "main/main_session.h"
 #include "storage/localstorage.h"
+#include "tray.h"
+#include "ui/widgets/popup_menu.h"
 #include "ui/painter.h"
 #include "ui/ui_utility.h"
-#include "ui/widgets/popup_menu.h"
 #include "window/window_controller.h"
 #include "window/window_session_controller.h"
+
 #include "styles/style_window.h"
 
 #include <qpa/qplatformscreen.h>
@@ -26,8 +28,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include <qpa/qplatformtheme.h>
 #include <private/qguiapplication_p.h>
 #include <private/qhighdpiscaling_p.h>
-#include <QSvgRenderer>
 #include <QBuffer>
+#include <QSvgRenderer>
 
 // AxGram includes
 #include "ax/ax_settings.h"
@@ -166,7 +168,7 @@ bool DarkTasbarValueValid/* = false*/;
 		return Window::WithSmallCounter(std::move(result), std::move(args));
 	}
 	QPainter p(&result);
-	PainterHighQualityEnabler hq(p); // AxGram: fix for lq icons
+	auto hq = PainterHighQualityEnabler(p); // AxGram: fix for lq icons
 	const auto half = args.size / 2;
 	args.size = half;
 	p.drawPixmap(
@@ -191,7 +193,6 @@ void Tray::createIcon() {
 		}
 		_icon->init();
 		updateIcon();
-		_icon->updateToolTip(AppName.utf16());
 
 		using Reason = QPlatformSystemTrayIcon::ActivationReason;
 		base::qt_signal_producer(
@@ -251,6 +252,7 @@ void Tray::updateIcon() {
 			Core::App().settings().trayIconMonochrome(),
 			session && session->supportMode()));
 	_icon->updateIcon(forTrayIcon);
+	_icon->updateToolTip(Core::TrayIconToolTip());
 }
 
 void Tray::createMenu() {

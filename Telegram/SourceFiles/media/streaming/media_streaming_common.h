@@ -39,17 +39,26 @@ enum class Mode {
 	Inspection,
 };
 
+enum class FrameSeek {
+	None,
+	Forward,
+	Backward,
+};
+
 struct PlaybackOptions {
 	Mode mode = Mode::Both;
 	crl::time position = 0;
 	crl::time durationOverride = 0;
 	float64 speed = 1.; // Valid values between 0.5 and 2.
+	float64 volume = 1.; // Valid values between 0. and 1.
 	AudioMsgId audioId;
 	bool syncVideoByAudio = true;
 	bool waitForMarkAsShown = false;
 	bool hwAllowed = false;
 	bool seekable = true;
 	bool loop = false;
+	FrameSeek frameSeek = FrameSeek::None;
+	std::optional<int64> videoSeekPts;
 };
 
 struct TrackState {
@@ -64,7 +73,6 @@ struct VideoInformation {
 	QSize realSize;
 	QImage cover;
 	int rotation = 0;
-	float64 fps = 0.;
 	bool alpha = false;
 };
 
@@ -206,6 +214,8 @@ struct FrameWithInfo {
 	FrameFormat format = FrameFormat::None;
 	int index = -1;
 	bool alpha = false;
+	int64 pts = kTimeUnknown;
+	float64 secondsPerTick = 0.;
 };
 
 } // namespace Streaming

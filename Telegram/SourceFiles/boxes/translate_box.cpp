@@ -6,10 +6,9 @@ For license and copyright information please follow this link:
 https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "boxes/translate_box.h"
-#include "boxes/translate_box_content.h"
-#include "lang/translate_provider.h"
 
 #include "base/weak_ptr.h"
+#include "boxes/translate_box_content.h"
 #include "core/application.h"
 #include "core/click_handler_types.h"
 #include "core/core_settings.h"
@@ -24,17 +23,18 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "iv/markdown/iv_markdown_view_widget.h"
 #include "iv/iv_cached_media.h"
 #include "iv/iv_rich_page.h"
-#include "lang/lang_instance.h"
 #include "lang/lang_keys.h"
+#include "lang/translate_provider.h"
+#include "lang/translate_target.h"
+#include "main/main_app_config.h"
 #include "main/main_session.h"
 #include "mtproto/sender.h"
 #include "spellcheck/platform/platform_language.h"
 #include "ui/boxes/choose_language_box.h"
-#include "ui/effects/loading_element.h"
+#include "ui/effects/skeleton_rows.h"
 #include "ui/layers/generic_box.h"
-#include "ui/text/text_utilities.h"
 #include "ui/widgets/labels.h"
-#include "ui/widgets/multi_select.h"
+#include "ui/widgets/selecting_scroll.h"
 #include "ui/wrap/fade_wrap.h"
 #include "ui/wrap/slide_wrap.h"
 #include "ui/basic_click_handlers.h"
@@ -99,7 +99,10 @@ void ActivateRichTranslateLink(
 		UrlClickHandler::Open(target, context);
 	} break;
 	case Kind::ToggleDetails:
-		static_cast<void>(body->toggleDetails(link.target));
+		body->toggleDetails(link.target);
+		break;
+	case Kind::ToggleBlockquote:
+		body->toggleBlockquote(link.target);
 		break;
 	default:
 		break;
@@ -176,14 +179,18 @@ void SetupRichArticleBody(
 	style::PaletteChanged() | rpl::on_next([=] {
 		body->refreshPalette();
 	}, body->lifetime());
+	SetupSelectingScroll(body, [=](int pixels) {
+		box->scrollToY(box->scrollTop() + pixels);
+	});
 }
 
-[[nodiscard]] bool ShowRichArticlePage(
+bool ShowRichArticlePage(
 		not_null<Main::Session*> session,
 		FullMsgId itemId,
 		not_null<Iv::Markdown::MarkdownDocumentWidget*> body,
 		not_null<std::shared_ptr<Iv::Markdown::MarkdownArticle>*> article,
 		std::shared_ptr<const Iv::RichPage> page) {
+	const auto item = session->data().message(itemId);
 	const auto limits = Iv::ResolveRichMessageLimits(session);
 	auto prepared = Iv::Markdown::TryPrepareNativeInstantView({
 		.richPage = page,
@@ -197,9 +204,13 @@ void SetupRichArticleBody(
 			st::translateBoxMarkdown),
 		.tableRenderLimits
 			= Iv::Markdown::PrepareTableRenderLimitsForRichMessage(limits),
+		.disableButtons = (item && item->hideLinks()),
 	});
 	if (!prepared.supported()) {
 		return false;
+	}
+	if (item && prepared.buttonsDisabled) {
+		item->setHasHiddenLinks(true);
 	}
 	if (!*article) {
 		*article = std::make_shared<Iv::Markdown::MarkdownArticle>(
@@ -230,6 +241,7 @@ void SetupRichArticleBody(
 		mtpRequestId requestId = 0;
 		std::shared_ptr<Iv::Markdown::MarkdownArticle> original;
 		std::shared_ptr<Iv::Markdown::MarkdownArticle> translated;
+		std::shared_ptr<const Iv::RichPage> translatedPage;
 	};
 	const auto session = &peer->session();
 	const auto itemId = FullMsgId(peer->id, msgId);
@@ -315,16 +327,17 @@ void SetupRichArticleBody(
 	Ui::AddDivider(container);
 	Ui::AddSkip(container);
 
-	{
+	const auto setCopyText = [&] {
 		const auto padding = st::defaultSubsectionTitlePadding;
-		const auto subtitle = Ui::AddSubsectionTitle(container, std::move(toTitle));
+		const auto subtitle = Ui::AddSubsectionTitle(container, toTitle);
 
 		rpl::duplicate(to) | rpl::on_next([=] {
 			subtitle->resizeToWidth(container->width()
 				- padding.left()
 				- padding.right());
 		}, subtitle->lifetime());
-	}
+		return AddTranslateCopyButton(container, subtitle, hasCopyRestriction);
+	}();
 
 	const auto translated = box->addRow(
 		object_ptr<SlideWrap<Iv::Markdown::MarkdownDocumentWidget>>(
@@ -342,7 +355,7 @@ void SetupRichArticleBody(
 	constexpr auto kMaxLines = 3;
 	const auto loading = box->addRow(object_ptr<SlideWrap<RpWidget>>(
 		box,
-		CreateLoadingTextWidget(
+		Ui::Skeleton::CreateTextWidget(
 			box,
 			st::aboutLabel.style,
 			kMaxLines,
@@ -354,6 +367,7 @@ void SetupRichArticleBody(
 			textContext);
 		error->show(anim::type::instant);
 		loading->hide(anim::type::instant);
+		setCopyText({});
 	};
 	const auto showResult = [=](std::shared_ptr<const Iv::RichPage> result) {
 		if (result
@@ -363,8 +377,10 @@ void SetupRichArticleBody(
 				translated->entity(),
 				&state->translated,
 				result)) {
+			state->translatedPage = result;
 			translated->show(anim::type::instant);
 			loading->hide(anim::type::instant);
+			setCopyText(Iv::FlattenRichPageToSimpleText(*result));
 		} else {
 			showError();
 		}
@@ -374,6 +390,7 @@ void SetupRichArticleBody(
 		loading->show(anim::type::instant);
 		translated->hide(anim::type::instant);
 		error->hide(anim::type::instant);
+		setCopyText({});
 		using Flag = MTPmessages_TranslateRichMessage::Flag;
 		state->requestId = state->api.request(
 			MTPmessages_TranslateRichMessage(
@@ -382,7 +399,8 @@ void SetupRichArticleBody(
 				MTP_vector<MTPint>(1, MTP_int(msgId)),
 				MTPVector<MTPInputRichMessage>(),
 				MTP_string(id.twoLetterCode()),
-				MTPstring())
+				MTPstring(), // tone
+				MTPstring()) // ref
 		).done([=](const MTPmessages_TranslatedRichMessage &result) {
 			state->requestId = 0;
 			const auto &list = result.data().vresult().v;
@@ -394,12 +412,31 @@ void SetupRichArticleBody(
 			showResult(nullptr);
 		}).send();
 	};
+	const auto item = session->data().message(itemId);
+	if (item && item->hideLinks()) {
+		session->data().itemViewRefreshRequest(
+		) | rpl::filter([=](not_null<const HistoryItem*> refreshed) {
+			return (refreshed->fullId() == itemId) && !refreshed->hideLinks();
+		}) | rpl::take(1) | rpl::on_next([=] {
+			ShowRichArticlePage(
+				session,
+				itemId,
+				original->entity(),
+				&state->original,
+				page);
+			if (const auto translatedPage = state->translatedPage) {
+				ShowRichArticlePage(
+					session,
+					itemId,
+					translated->entity(),
+					&state->translated,
+					translatedPage);
+			}
+		}, box->lifetime());
+	}
 	std::move(to) | rpl::on_next(send, box->lifetime());
 
 	box->addLeftButton(tr::lng_settings_language(), [=] {
-		if (loading->toggled()) {
-			return;
-		}
 		box->uiShow()->showBox(ChooseTranslateToBox(
 			state->to.current(),
 			crl::guard(box, [=](LanguageId id) { state->to = id; })));
@@ -480,12 +517,23 @@ void TranslateBox(
 	});
 }
 
-bool SkipTranslate(TextWithEntities textWithEntities) {
+bool TranslateButtonEnabled(not_null<Main::Session*> session) {
+	auto &settings = Core::App().settings();
+	return settings.translateButtonEnabled()
+		|| (!settings.readPref<bool>(Core::kTranslateButtonChosenKey)
+			&& session->appConfig().get<bool>(
+				u"translations_manual_default"_q,
+				false));
+}
+
+bool SkipTranslate(
+		not_null<Main::Session*> session,
+		TextWithEntities textWithEntities) {
 	const auto &text = textWithEntities.text;
 	if (text.isEmpty()) {
 		return true;
 	}
-	if (!Core::App().settings().translateButtonEnabled()) {
+	if (!TranslateButtonEnabled(session)) {
 		return true;
 	}
 	constexpr auto kFirstChunk = size_t(100);
@@ -502,13 +550,9 @@ bool SkipTranslate(TextWithEntities textWithEntities) {
 	if (!hasLetters) {
 		return true;
 	}
-#ifndef TDESKTOP_DISABLE_SPELLCHECK
 	const auto result = Platform::Language::Recognize(text);
 	const auto skip = Core::App().settings().skipTranslationLanguages();
 	return result.known() && ranges::contains(skip, result);
-#else
-	return false;
-#endif
 }
 
 object_ptr<BoxContent> EditSkipTranslationLanguages() {
@@ -535,6 +579,9 @@ object_ptr<BoxContent> EditSkipTranslationLanguages() {
 	};
 	auto result = Box(ChooseLanguageBox, std::move(title), [=](
 			std::vector<LanguageId> &&list) {
+		if (list.empty()) {
+			return;
+		}
 		Core::App().settings().setSkipTranslationLanguages(
 			std::move(list));
 		Core::App().saveSettingsDelayed();
@@ -546,7 +593,7 @@ object_ptr<BoxContent> EditSkipTranslationLanguages() {
 object_ptr<BoxContent> ChooseTranslateToBox(
 		LanguageId bringUp,
 		Fn<void(LanguageId)> callback) {
-	auto &settings = Core::App().settings();
+	const auto &settings = Core::App().settings();
 	auto selected = std::vector<LanguageId>{
 		settings.translateTo(),
 	};
@@ -569,12 +616,28 @@ object_ptr<BoxContent> ChooseTranslateToBox(
 	}, selected, false, nullptr);
 }
 
+LanguageId DefaultTranslateTo(LanguageId offeredFrom) {
+	const auto current = LanguageId{
+		QLocale(Lang::LanguageIdOrDefault(Lang::Id())).language()
+	};
+	if (current
+		&& (current != offeredFrom)
+		&& HasTranslationTargetCode(current)) {
+		return current;
+	}
+	const auto english = LanguageId{ QLocale::English };
+	if (english != offeredFrom) {
+		return english;
+	}
+	return LanguageId{ QLocale::Spanish };
+}
+
 LanguageId ChooseTranslateTo(not_null<History*> history) {
 	return ChooseTranslateTo(history->translateOfferedFrom());
 }
 
 LanguageId ChooseTranslateTo(LanguageId offeredFrom) {
-	auto &settings = Core::App().settings();
+	const auto &settings = Core::App().settings();
 	return ChooseTranslateTo(
 		offeredFrom,
 		settings.translateTo(),
@@ -592,7 +655,11 @@ LanguageId ChooseTranslateTo(
 		LanguageId offeredFrom,
 		LanguageId savedTo,
 		const std::vector<LanguageId> &skip) {
-	return (offeredFrom != savedTo) ? savedTo : skip.front();
+	if (offeredFrom != savedTo) {
+		return savedTo;
+	}
+	const auto i = ranges::find_if(skip, HasTranslationTargetCode);
+	return (i != end(skip)) ? *i : DefaultTranslateTo(offeredFrom);
 }
 
 } // namespace Ui

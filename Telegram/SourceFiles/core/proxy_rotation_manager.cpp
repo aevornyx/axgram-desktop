@@ -41,10 +41,8 @@ void ProxyRotationManager::settingsChanged() {
 }
 
 void ProxyRotationManager::handleConnectionStateChanged(
-		not_null<Main::Account*> account,
-		int32 state) {
-	(void)account;
-	(void)state;
+		not_null<Main::Account*>,
+		int32) {
 	reevaluate();
 }
 
@@ -69,14 +67,9 @@ std::vector<not_null<Main::Account*>> ProxyRotationManager::productionAccounts()
 }
 
 not_null<Main::Account*> ProxyRotationManager::accountForChecks() const {
-	if (App().someSessionExists()
-		&& App().activeAccount().sessionExists()
-		&& !App().activeAccount().mtp().isTestMode()) {
-		return &App().activeAccount();
-	}
-	const auto accounts = productionAccounts();
-	Expects(!accounts.empty());
-	return accounts.front();
+	const auto result = App().domain().maybeProductionAccount();
+	Expects(result != nullptr);
+	return result;
 }
 
 auto ProxyRotationManager::find(
@@ -153,16 +146,23 @@ void ProxyRotationManager::pruneRemovedEntries() {
 void ProxyRotationManager::updateProbeOrder() {
 	const auto &settings = App().settings().proxy();
 	const auto currentIndex = settings.indexInList(settings.selected());
+	const auto canCheck = [&](int index) {
+		return index >= 0
+			&& index < int(settings.list().size())
+			&& settings.list()[index].type != MTP::ProxyData::Type::Web;
+	};
 	_probeOrder.clear();
 	_probeOrder.reserve(settings.list().size());
 	for (const auto index : settings.proxyRotationPreferredIndices()) {
-		if (index == currentIndex) {
+		if (index == currentIndex || !canCheck(index)) {
 			continue;
 		}
 		_probeOrder.push_back(index);
 	}
 	for (auto i = 0, count = int(settings.list().size()); i != count; ++i) {
-		if (i == currentIndex || ranges::contains(_probeOrder, i)) {
+		if (i == currentIndex
+			|| !canCheck(i)
+			|| ranges::contains(_probeOrder, i)) {
 			continue;
 		}
 		_probeOrder.push_back(i);
@@ -207,13 +207,10 @@ void ProxyRotationManager::runChecks() {
 void ProxyRotationManager::pruneExpiredChecks() {
 	const auto now = crl::now();
 	for (auto &entry : _entries) {
-		if (!entry.checking
-			|| (now - entry.startedAt < kProxyRotationCheckLifetime)) {
-			continue;
+		if (entry.check
+			&& now - entry.startedAt >= kProxyRotationCheckLifetime) {
+			entry.check.destroy();
 		}
-		MTP::ResetProxyCheckers(entry.v4, entry.v6);
-		entry.checking = false;
-		entry.startedAt = 0;
 	}
 }
 
@@ -221,8 +218,10 @@ void ProxyRotationManager::startNextCheck() {
 	if (_probeOrder.empty()) {
 		return;
 	}
-	if (ranges::count(_entries, true, &Entry::checking)
-		>= kProxyRotationMaxActiveChecks) {
+	const auto active = ranges::count_if(_entries, [](const Entry &entry) {
+		return bool(entry.check);
+	});
+	if (active >= kProxyRotationMaxActiveChecks) {
 		return;
 	}
 	const auto &settings = App().settings().proxy();
@@ -237,23 +236,15 @@ void ProxyRotationManager::startNextCheck() {
 		}
 		const auto &proxy = settings.list()[listIndex];
 		auto &entry = ensure(proxy);
-		if (entry.checking) {
+		if (entry.check) {
 			continue;
 		}
-		entry.checking = true;
 		entry.startedAt = crl::now();
-		MTP::StartProxyCheck(
+		entry.check = MTP::StartProxyCheck(
 			&accountForChecks()->mtp(),
 			proxy,
 			settings.tryIPv6(),
-			entry.v4,
-			entry.v6,
-			[=](MTP::details::AbstractConnection *raw, int ping) {
-				checkDone(proxy, raw, ping);
-			},
-			[=](MTP::details::AbstractConnection *raw) {
-				checkFailed(proxy, raw);
-			});
+			[=](MTP::ProxyCheckResult result) { checkDone(proxy, result); });
 		break;
 	}
 }
@@ -267,26 +258,21 @@ void ProxyRotationManager::switchTimerDone() {
 
 void ProxyRotationManager::clearPendingChecks() {
 	for (auto &entry : _entries) {
-		MTP::ResetProxyCheckers(entry.v4, entry.v6);
-		entry.checking = false;
-		entry.startedAt = 0;
+		entry.check.destroy();
 	}
 }
 
 void ProxyRotationManager::checkDone(
 		const MTP::ProxyData &proxy,
-		not_null<MTP::details::AbstractConnection*> raw,
-		int ping) {
+		MTP::ProxyCheckResult result) {
 	const auto entry = find(proxy);
-	if (!entry
-		|| !entry->checking
-		|| ((entry->v4.get() != raw) && (entry->v6.get() != raw))) {
+	if (!entry) {
 		return;
 	}
-	MTP::DropProxyChecker(entry->v4, entry->v6, raw);
-	MTP::ResetProxyCheckers(entry->v4, entry->v6);
-	entry->checking = false;
-	entry->startedAt = 0;
+	entry->check.destroy();
+	if (result.state != MTP::ProxyCheckResult::State::Available) {
+		return;
+	}
 	entry->availableAt = crl::now();
 	const auto proxySettings = &App().settings().proxy();
 	if (const auto index = proxySettings->indexInList(proxy); index >= 0) {
@@ -300,23 +286,6 @@ void ProxyRotationManager::checkDone(
 	}
 }
 
-void ProxyRotationManager::checkFailed(
-		const MTP::ProxyData &proxy,
-		not_null<MTP::details::AbstractConnection*> raw) {
-	const auto entry = find(proxy);
-	if (!entry
-		|| !entry->checking
-		|| ((entry->v4.get() != raw) && (entry->v6.get() != raw))) {
-		return;
-	}
-	MTP::DropProxyChecker(entry->v4, entry->v6, raw);
-	if (MTP::HasProxyCheckers(entry->v4, entry->v6)) {
-		return;
-	}
-	entry->checking = false;
-	entry->startedAt = 0;
-}
-
 bool ProxyRotationManager::switchToAvailable() {
 	if (!_checking) {
 		return false;
@@ -328,7 +297,7 @@ bool ProxyRotationManager::switchToAvailable() {
 		}
 		const auto &proxy = settings.list()[index];
 		const auto entry = find(proxy);
-		if (!entry || entry->checking || !entry->availableAt) {
+		if (!entry || entry->check || !entry->availableAt) {
 			continue;
 		}
 		if (entry->availableAt < _switchStartedAt) {

@@ -7,12 +7,12 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #pragma once
 
-#include "statistics/segment_tree.h"
-#include "statistics/statistics_common.h"
 #include "statistics/view/abstract_chart_view.h"
 #include "statistics/view/stack_linear_chart_common.h"
-#include "ui/effects/animations.h"
+#include "statistics/segment_tree.h"
+#include "statistics/statistics_common.h"
 #include "ui/effects/animation_value.h"
+#include "ui/effects/animations.h"
 
 namespace Data {
 struct StatisticalChart;
@@ -71,14 +71,6 @@ private:
 	void saveZoomRange(const PaintContext &c);
 	void savePieTextParts(const PaintContext &c);
 	void applyParts(const std::vector<PiePartData::Part> &parts);
-
-	struct SelectedPoints final {
-		int lastXIndex = -1;
-		Limits lastHeightLimits;
-		Limits lastXLimits;
-		float64 xPoint = 0.;
-	};
-	SelectedPoints _selectedPoints;
 
 	struct Transition {
 		struct TransitionLine {

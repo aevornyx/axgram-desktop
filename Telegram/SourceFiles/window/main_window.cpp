@@ -8,46 +8,52 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "window/main_window.h"
 
 #include "api/api_updates.h"
-#include "storage/localstorage.h"
-#include "platform/platform_specific.h"
-#include "ui/platform/ui_platform_window.h"
-#include "platform/platform_window_title.h"
-#include "history/history.h"
-#include "info/media/info_media_widget.h" // SharedMediaTitle.
-#include "window/window_separate_id.h"
-#include "window/window_session_controller.h"
-#include "window/window_lock_widgets.h"
-#include "window/window_controller.h"
-#include "main/main_account.h" // Account::sessionValue.
-#include "main/main_domain.h"
+#include "apiwrap.h"
+#include "base/crc32hash.h"
+#include "base/options.h"
 #include "core/application.h"
 #include "core/sandbox.h"
 #include "core/shortcuts.h"
-#include "lang/lang_keys.h"
-#include "data/data_session.h"
+#include "core/update_channel.h"
 #include "data/data_forum_topic.h"
+#include "data/data_saved_sublist.h"
+#include "data/data_session.h"
 #include "data/data_user.h"
+#include "history/history.h"
+#include "info/media/info_media_widget.h" // SharedMediaTitle.
+#include "lang/lang_keys.h"
+#include "main/main_account.h" // Account::sessionValue.
+#include "main/main_domain.h"
 #include "main/main_session.h"
-#include "main/main_session_settings.h"
-#include "base/options.h"
-#include "base/crc32hash.h"
+#include "mainwidget.h" // session->content()->windowShown().
+#include "platform/platform_specific.h"
+#include "platform/platform_window_title.h"
+#include "storage/localstorage.h"
+#include "tray.h"
 #include "ui/boxes/confirm_box.h"
-#include "ui/toast/toast.h"
-#include "ui/widgets/shadow.h"
+#include "ui/controls/title_sub_widget.h"
 #include "ui/controls/window_outdated_bar.h"
 #include "ui/controls/window_screen_reader_bar.h"
+#include "ui/platform/ui_platform_window.h"
+#include "ui/platform/ui_platform_window_title.h"
+#include "ui/toast/toast.h"
+#include "ui/widgets/shadow.h"
 #include "ui/painter.h"
 #include "ui/screen_reader_mode.h"
 #include "ui/ui_utility.h"
-#include "apiwrap.h"
-#include "mainwidget.h" // session->content()->windowShown().
-#include "tray.h"
-#include "styles/style_window.h"
-#include "styles/style_dialogs.h" // ChildSkip().x() for new child windows.
+#include "ui/unread_counter_format.h"
+#include "window/window_controller.h"
+#include "window/window_lock_widgets.h"
+#include "window/window_saved_windows.h"
+#include "window/window_separate_id.h"
+#include "window/window_session_controller.h"
 
-#ifdef Q_OS_MAC
+#include "styles/style_dialogs.h" // ChildSkip().x() for new child windows.
+#include "styles/style_window.h"
+
+#ifdef Q_OS_MACOS
 #include "platform/mac/global_menu_mac.h"
-#endif // Q_OS_MAC
+#endif // Q_OS_MACOS
 
 #include <QtCore/QMimeData>
 #include <QtGui/QWindow>
@@ -66,6 +72,18 @@ namespace {
 constexpr auto kSaveWindowPositionTimeout = crl::time(1000);
 
 using Core::WindowPosition;
+
+[[nodiscard]] QRect ScreenAvailableGeometry(not_null<const QWidget*> widget) {
+	// When the last monitor is removed Qt keeps delivering resize events
+	// while QGuiApplication has no screens at all, so screen() is nullptr.
+	const auto screen = widget->screen();
+	return screen ? screen->availableGeometry() : QRect();
+}
+
+[[nodiscard]] bool NativeFrameEnabled() {
+	return Ui::Platform::NativeWindowFrameSupported()
+		&& Core::App().settings().nativeWindowFrame();
+}
 
 [[nodiscard]] QPoint ChildSkip() {
 	const auto skipx = st::defaultDialogRow.padding.left()
@@ -89,15 +107,15 @@ base::options::toggle OptionNewWindowsSizeAsFirst({
 base::options::toggle OptionDisableTouchbar({
 	.id = kOptionDisableTouchbar,
 	.name = "Disable Touch Bar (macOS only).",
-#if defined Q_OS_MAC && defined Q_PROCESSOR_ARM
-	.defaultValue = true,
-#endif // Q_OS_MAC && Q_PROCESSOR_ARM
+#ifdef Q_OS_MACOS
+	.defaultValue = !Platform::HasTouchBar(),
+#endif // Q_OS_MACOS
 	.scope = [] {
-#ifdef Q_OS_MAC
+#ifdef Q_OS_MACOS
 		return true;
-#else // !Q_OS_MAC
+#else // !Q_OS_MACOS
 		return false;
-#endif // !Q_OS_MAC
+#endif // !Q_OS_MACOS
 	},
 	.restartRequired = true,
 });
@@ -115,11 +133,13 @@ base::options::toggle OptionDisableTouchbar({
 	}
 	const auto thread = id.thread;
 	const auto topic = thread->asTopic();
+	const auto sublist = thread->asSublist();
+	const auto peer = sublist ? sublist->sublistPeer() : thread->peer();
 	const auto name = topic
 		? topic->title()
-		: thread->peer()->isSelf()
+		: peer->isSelf()
 		? tr::lng_saved_messages(tr::now)
-		: thread->peer()->name();
+		: peer->name();
 	const auto wrapped = st::wrap_rtl(name);
 	return name + u" @ "_q + result;
 }
@@ -268,10 +288,7 @@ QIcon CreateIcon(Main::Session *session, bool returnNullIfDefault) {
 }
 
 QImage GenerateCounterLayer(CounterLayerArgs &&args) {
-	const auto count = args.count.value();
-	const auto text = (count < 1000)
-		? QString::number(count)
-		: u"..%1"_q.arg(count % 100, 2, 10, QChar('0'));
+	const auto text = FormatUnreadCounterShort(args.count.value());
 	const auto textSize = text.size();
 
 	struct Dimensions {
@@ -321,19 +338,29 @@ QImage GenerateCounterLayer(CounterLayerArgs &&args) {
 
 	auto p = QPainter(&result);
 	auto hq = PainterHighQualityEnabler(p);
-	const auto f = style::font{ d.font, 0, 0 };
+	auto font = d.font;
+	auto f = style::font{ font, 0, 0 };
+	const auto height = f->height;
+	const auto skip = std::max(d.delta - 1, 1);
+	while (font > 1 && f->width(text) + d.delta + skip > d.size) {
+		f = style::font{ --font, 0, 0 };
+	}
 	const auto w = f->width(text);
+	const auto left = std::max(d.size - w - d.delta * 2, 0);
+	const auto radius = std::min(
+		d.radius * f->height / float64(height),
+		f->height / 2.);
 
 	p.setBrush(args.bg.value());
 	p.setPen(Qt::NoPen);
 	p.drawRoundedRect(
 		QRect(
-			d.size - w - d.delta * 2,
+			left,
 			d.size - f->height,
-			w + d.delta * 2,
+			d.size - left,
 			f->height),
-		d.radius,
-		d.radius);
+		radius,
+		radius);
 
 	p.setFont(f);
 	p.setPen(args.fg.value());
@@ -493,6 +520,7 @@ bool MainWindow::hideNoQuit() {
 	if (workMode == Mode::TrayOnly || workMode == Mode::WindowAndTray) {
 		if (minimizeToTray()) {
 			if (const auto controller = sessionController()) {
+				controller->closeNews();
 				controller->clearSectionStack();
 			}
 			return true;
@@ -512,6 +540,7 @@ bool MainWindow::hideNoQuit() {
 	controller().updateIsActiveBlur();
 	updateGlobalMenu();
 	if (const auto controller = sessionController()) {
+		controller->closeNews();
 		controller->clearSectionStack();
 	}
 	return true;
@@ -523,17 +552,20 @@ void MainWindow::clearWidgets() {
 }
 
 void MainWindow::updateGlobalMenu() {
-#ifdef Q_OS_MAC
+#ifdef Q_OS_MACOS
 	Platform::RequestUpdateGlobalMenu();
-#else // Q_OS_MAC
+#else // Q_OS_MACOS
 	updateGlobalMenuHook();
-#endif // Q_OS_MAC
+#endif // Q_OS_MACOS
 }
 
 void MainWindow::updateIsActive() {
 	const auto isActive = computeIsActive();
 	if (_isActive != isActive) {
 		_isActive = isActive;
+		if (const auto controller = sessionController()) {
+			controller->notifyGifPauseLevelChanged();
+		}
 	}
 }
 
@@ -544,8 +576,11 @@ bool MainWindow::computeIsActive() const {
 QRect MainWindow::desktopRect() const {
 	const auto now = crl::now();
 	if (!_monitorLastGot || now >= _monitorLastGot + crl::time(1000)) {
-		_monitorLastGot = now;
-		_monitorRect = computeDesktopRect();
+		const auto rect = computeDesktopRect();
+		if (!rect.isEmpty()) {
+			_monitorLastGot = now;
+			_monitorRect = rect;
+		}
 	}
 	return _monitorRect;
 }
@@ -563,12 +598,28 @@ void MainWindow::init() {
 		}, lifetime());
 	}
 	refreshTitleWidget();
+	if constexpr (Core::BuildIsCanary) {
+		setupCanaryTitleLabel();
+	}
 
 	updateTitle();
 	updateWindowIcon();
 }
 
 void MainWindow::handleStateChanged(Qt::WindowState state) {
+	const auto restored = Platform::IsWindows()
+		&& !isHidden()
+		&& positionMaximized()
+		&& (state == Qt::WindowNoState);
+	if (isHidden()) {
+		// A withdrawn window can flip to no state on X11, keep what it had.
+		if (state == Qt::WindowMaximized) {
+			_ownPosition.maximized = 1;
+			_maximizedBeforeHide = true;
+		}
+	} else if (state != Qt::WindowMinimized) {
+		_ownPosition.maximized = (state == Qt::WindowMaximized) ? 1 : 0;
+	}
 	stateChangedHook(state);
 	updateControlsGeometry();
 	if (state == Qt::WindowMinimized) {
@@ -582,12 +633,20 @@ void MainWindow::handleStateChanged(Qt::WindowState state) {
 		&& (Core::App().settings().workMode() == WorkMode::TrayOnly)) {
 		minimizeToTray();
 	}
-	savePosition(state);
+	if (restored && isVisible() && positionInited()) {
+		// Windows can report the state before the restored geometry.
+		if (const auto saved = Core::App().savedWindows()) {
+			saved->scheduleSave();
+		}
+		savePositionToSettings();
+	} else {
+		savePosition(state);
+	}
 }
 
 void MainWindow::handleActiveChanged(bool active) {
 	checkActivation();
-	if (active) {
+	if (active && isActiveWindow()) {
 		Core::App().windowActivated(&controller());
 	}
 	if (const auto controller = sessionController()) {
@@ -602,7 +661,7 @@ void MainWindow::handleVisibleChanged(bool visible) {
 			setWindowState(Qt::WindowMaximized);
 		}
 	} else {
-		_maximizedBeforeHide = Core::App().settings().windowPosition().maximized;
+		_maximizedBeforeHide = positionMaximized();
 	}
 
 	handleVisibleChangedHook(visible);
@@ -625,9 +684,11 @@ void MainWindow::activate() {
 	bool wasHidden = !isVisible();
 	setWindowState(windowState() & ~Qt::WindowMinimized);
 	setVisible(true);
-	Platform::ActivateThisProcess();
-	raise();
-	activateWindow();
+	if (!testAttribute(Qt::WA_DontShowOnScreen)) {
+		Platform::ActivateThisProcess();
+		raise();
+		activateWindow();
+	}
 	controller().updateIsActiveFocus();
 	if (wasHidden) {
 		if (const auto session = sessionController()) {
@@ -671,8 +732,7 @@ int MainWindow::computeMinHeight() const {
 }
 
 void MainWindow::refreshTitleWidget() {
-	if (Ui::Platform::NativeWindowFrameSupported()
-		&& Core::App().settings().nativeWindowFrame()) {
+	if (NativeFrameEnabled()) {
 		setNativeFrame(true);
 		if (Platform::NativeTitleRequiresShadow()) {
 			_titleShadow.create(this);
@@ -682,6 +742,39 @@ void MainWindow::refreshTitleWidget() {
 		setNativeFrame(false);
 		_titleShadow.destroy();
 	}
+}
+
+void MainWindow::setupCanaryTitleLabel() {
+	const auto title = titleWidget();
+	if (!title) {
+		return;
+	}
+	const auto layout = Ui::Platform::TitleControlsLayout::Instance();
+	const auto label = Ui::CreateTitleSubWidget(
+		title,
+		st::titleSubWidgetStyle,
+		rpl::single(Core::CanaryTitleLabel()),
+		layout->value(
+		) | rpl::map([](const Ui::Platform::TitleLayout &layout) {
+			return layout.onLeft() ? style::al_right : style::al_left;
+		}),
+		additionalContentPaddingValue());
+	label->lifetime().add([layout] {});
+
+	title->shownValue(
+	) | rpl::skip(1) | rpl::on_next([=] {
+		updateTitle();
+	}, lifetime());
+}
+
+QString MainWindow::nativeTitleSuffix() const {
+	if constexpr (Core::BuildIsCanary) {
+		const auto title = titleWidget();
+		if (!title || title->isHidden()) {
+			return u" \u2022 "_q + Core::CanaryTitleLabel();
+		}
+	}
+	return QString();
 }
 
 void MainWindow::updateMinimumSize() {
@@ -695,6 +788,11 @@ void MainWindow::recountGeometryConstraints() {
 }
 
 WindowPosition MainWindow::initialPosition() const {
+	if (const auto saved = Core::App().savedWindows()) {
+		if (const auto restored = saved->restorePositionFor(id())) {
+			return Core::AdjustToScale(*restored, u"Window"_q);
+		}
+	}
 	const auto active = Core::App().activeWindow();
 	return (!active || active == &controller())
 		? Core::AdjustToScale(
@@ -704,7 +802,7 @@ WindowPosition MainWindow::initialPosition() const {
 }
 
 WindowPosition MainWindow::nextInitialChildPosition(SeparateId childId) {
-	const auto rect = geometry().marginsRemoved(frameMargins());
+	const auto rect = body()->mapToGlobal(body()->rect());
 	const auto position = rect.topLeft();
 	const auto adjust = [&](int value) {
 		return (value * 3 / 4);
@@ -725,7 +823,7 @@ WindowPosition MainWindow::nextInitialChildPosition(SeparateId childId) {
 	const auto delta = _lastChildIndex
 		? (_lastMyChildCreatePosition - position)
 		: skip;
-	if (qAbs(delta.x()) >= skip.x() || qAbs(delta.y()) >= skip.y()) {
+	if (std::abs(delta.x()) >= skip.x() || std::abs(delta.y()) >= skip.y()) {
 		_lastChildIndex = 1;
 	} else {
 		++_lastChildIndex;
@@ -771,22 +869,74 @@ QRect MainWindow::countInitialGeometry(WindowPosition position) {
 
 void MainWindow::firstShow() {
 	updateMinimumSize();
+	const auto position = initialPosition();
+	_ownPosition.maximized = position.maximized ? 1 : 0;
 	if (initGeometryFromSystem()) {
 		show();
+		const auto inner = body()->mapToGlobal(body()->rect());
+		rememberOwnGeometry(inner);
+		rememberOwnBodyMargins(inner);
 		return;
 	}
-	const auto geometry = countInitialGeometry(initialPosition());
+	const auto geometry = countInitialGeometry(position);
 	DEBUG_LOG(("Window Pos: Setting first %1, %2, %3, %4"
 		).arg(geometry.x()
 		).arg(geometry.y()
 		).arg(geometry.width()
 		).arg(geometry.height()));
+	rememberOwnGeometry(geometry);
 	setGeometry(geometry);
+	rememberOwnBodyMargins(geometry);
 	show();
+	if (NativeFrameEnabled()) {
+		// Frame margins counted before show() can be another screen's.
+		InvokeQueued(this, [=] { correctFirstGeometry(); });
+	}
 }
 
-void MainWindow::positionUpdated() {
+void MainWindow::correctFirstGeometry() {
+	if (!NativeFrameEnabled()
+		|| isHidden()
+		|| (windowState() & ~Qt::WindowActive)) {
+		return;
+	}
+	const auto inner = body()->mapToGlobal(body()->rect());
+	const auto geometry = countInitialGeometry(withScreenInPosition({
+		.scale = cScale(),
+		.x = inner.x(),
+		.y = inner.y(),
+		.w = inner.width(),
+		.h = inner.height(),
+	}));
+	if (geometry == inner) {
+		return;
+	}
+	DEBUG_LOG(("Window Pos: Correcting first %1, %2, %3, %4 "
+		"to %5, %6, %7, %8"
+		).arg(inner.x()
+		).arg(inner.y()
+		).arg(inner.width()
+		).arg(inner.height()
+		).arg(geometry.x()
+		).arg(geometry.y()
+		).arg(geometry.width()
+		).arg(geometry.height()));
+	rememberOwnGeometry(QRect(
+		geometry.x(),
+		geometry.y(),
+		geometry.width() - (_rightColumn ? _rightColumn->width() : 0),
+		geometry.height()));
+	setGeometry(geometry);
+	rememberOwnBodyMargins(geometry);
+}
+
+void MainWindow::positionUpdated(bool spontaneous) {
 	_positionUpdatedTimer.callOnce(kSaveWindowPositionTimeout);
+	if (Platform::IsWindows()) {
+		InvokeQueued(this, [=] { recoverOwnGeometry(); });
+	} else if (Platform::IsX11() && !spontaneous) {
+		rememberOwnRequestedGeometry();
+	}
 }
 
 void MainWindow::setPositionInited() {
@@ -797,16 +947,8 @@ void MainWindow::imeCompositionStartReceived() {
 	_imeCompositionStartReceived.fire({});
 }
 
-rpl::producer<> MainWindow::leaveEvents() const {
-	return _leaveEvents.events();
-}
-
 rpl::producer<> MainWindow::imeCompositionStarts() const {
 	return _imeCompositionStartReceived.events();
-}
-
-void MainWindow::leaveEventHook(QEvent *e) {
-	_leaveEvents.fire({});
 }
 
 void MainWindow::updateControlsGeometry() {
@@ -841,6 +983,7 @@ void MainWindow::updateTitle() {
 		return;
 	}
 
+	const auto suffix = nativeTitleSuffix();
 	const auto settings = Core::App().settings().windowTitleContent();
 	const auto locked = Core::App().passcodeLocked();
 	const auto counter = settings.hideTotalUnread
@@ -857,15 +1000,14 @@ void MainWindow::updateTitle() {
 		? TitleFromSeparateSharedMedia(settings, session->windowId())
 		: QString();
 	if (!separateSharedMediaTitle.isEmpty()) {
-		setTitle(separateSharedMediaTitle);
+		setDialogTitle(separateSharedMediaTitle + suffix, nullptr);
 		return;
 	}
-	const auto key = (session && !settings.hideChatName)
-		? session->activeChatCurrent()
-		: Dialogs::Key();
+	const auto key = session ? session->activeChatCurrent() : Dialogs::Key();
 	const auto thread = key ? key.thread() : nullptr;
-	if (!thread) {
-		setTitle((user.isEmpty() ? u"AxGram"_q : user) + added);
+	if (!thread || settings.hideChatName) {
+		const auto title = user.isEmpty() ? u"AxGram"_q : user;
+		setDialogTitle(title + added + suffix, thread);
 		return;
 	}
 	const auto history = thread->owningHistory();
@@ -885,63 +1027,136 @@ void MainWindow::updateTitle() {
 		: !added.isEmpty()
 		? u" \u2013"_q
 		: QString();
-	setTitle(primary + middle + added);
+	setDialogTitle(primary + middle + added + suffix, thread);
+}
+
+void MainWindow::setDialogTitle(const QString &text, Data::Thread *) {
+	setTitle(text);
 }
 
 QRect MainWindow::computeDesktopRect() const {
-	return screen()->availableGeometry();
+	return ScreenAvailableGeometry(this);
 }
 
 void MainWindow::savePosition(Qt::WindowState state) {
-	if (state == Qt::WindowActive) {
-		state = windowHandle()->windowState();
-	}
-
-	if (state == Qt::WindowMinimized
-		|| !isVisible()
-		|| !Core::App().savingPositionFor(&controller())
-		|| !positionInited()) {
+	if (!isVisible() || !positionInited()) {
 		return;
 	}
 
-	const auto &savedPosition = Core::App().settings().windowPosition();
-	auto realPosition = savedPosition;
+	const auto settled = (state == Qt::WindowActive);
+	if (settled) {
+		state = windowHandle()->windowState();
+	}
+	if (state == Qt::WindowMinimized) {
+		return;
+	}
+	if (const auto saved = Core::App().savedWindows()) {
+		saved->scheduleSave();
+	}
 
 	if (state == Qt::WindowMaximized) {
-		realPosition.maximized = 1;
+		_ownPosition.maximized = 1;
 		DEBUG_LOG(("Window Pos: Saving maximized position."));
 	} else {
-		auto r = body()->mapToGlobal(body()->rect());
-		realPosition.x = r.x();
-		realPosition.y = r.y();
-		realPosition.w = r.width() - (_rightColumn ? _rightColumn->width() : 0);
-		realPosition.h = r.height();
-		realPosition.scale = cScale();
-		realPosition.maximized = 0;
-		realPosition.moncrc = 0;
-
-		DEBUG_LOG(("Window Pos: Saving non-maximized position: %1, %2, %3, %4").arg(realPosition.x).arg(realPosition.y).arg(realPosition.w).arg(realPosition.h));
-		realPosition = withScreenInPosition(realPosition);
-	}
-	if (realPosition.w >= st::windowMinWidth && realPosition.h >= st::windowMinHeight) {
-		if (realPosition.x != savedPosition.x
-			|| realPosition.y != savedPosition.y
-			|| realPosition.w != savedPosition.w
-			|| realPosition.h != savedPosition.h
-			|| realPosition.scale != savedPosition.scale
-			|| realPosition.moncrc != savedPosition.moncrc
-			|| realPosition.maximized != savedPosition.maximized) {
-			DEBUG_LOG(("Window Pos: Writing: %1, %2, %3, %4 (scale %5%, maximized %6)")
-				.arg(realPosition.x)
-				.arg(realPosition.y)
-				.arg(realPosition.w)
-				.arg(realPosition.h)
-				.arg(realPosition.scale)
-				.arg(Logs::b(realPosition.maximized)));
-			Core::App().settings().setWindowPosition(realPosition);
-			Core::App().saveSettingsDelayed();
+		const auto r = body()->mapToGlobal(body()->rect());
+		if (settled) {
+			rememberOwnBodyMargins(r);
+			rememberOwnRequestedGeometry();
 		}
+		_ownPosition.maximized = 0;
+		rememberOwnGeometry(QRect(
+			r.x(),
+			r.y(),
+			r.width() - (_rightColumn ? _rightColumn->width() : 0),
+			r.height()));
+
+		DEBUG_LOG(("Window Pos: Saving non-maximized position: %1, %2, %3, %4"
+			).arg(_ownPosition.x
+			).arg(_ownPosition.y
+			).arg(_ownPosition.w
+			).arg(_ownPosition.h));
+		_ownPosition = withScreenInPosition(_ownPosition);
 	}
+	savePositionToSettings();
+}
+
+void MainWindow::savePositionToSettings() {
+	if (isMaximized() || isHidden() || isMinimized()) {
+		recoverOwnGeometry();
+	}
+	if (!Core::App().isWindowInSettings(&controller())
+		|| _ownPosition.w < st::windowMinWidth
+		|| _ownPosition.h < st::windowMinHeight
+		|| _ownPosition == Core::App().settings().windowPosition()) {
+		return;
+	}
+	DEBUG_LOG(("Window Pos: Writing: %1, %2, %3, %4 (scale %5%, maximized %6)")
+		.arg(_ownPosition.x)
+		.arg(_ownPosition.y)
+		.arg(_ownPosition.w)
+		.arg(_ownPosition.h)
+		.arg(_ownPosition.scale)
+		.arg(Logs::b(_ownPosition.maximized)));
+	Core::App().settings().setWindowPosition(_ownPosition);
+	Core::App().saveSettingsDelayed();
+}
+
+void MainWindow::rememberOwnGeometry(QRect geometry) {
+	_ownPosition.moncrc = 0;
+	_ownPosition.scale = cScale();
+	_ownPosition.x = geometry.x();
+	_ownPosition.y = geometry.y();
+	_ownPosition.w = geometry.width();
+	_ownPosition.h = geometry.height();
+}
+
+void MainWindow::rememberOwnBodyMargins(QRect inner) {
+	if (windowState() & ~Qt::WindowActive) {
+		return;
+	}
+	const auto outer = geometry();
+	_ownBodyMargins = QMargins(
+		inner.x() - outer.x(),
+		inner.y() - outer.y(),
+		(outer.x() + outer.width()) - (inner.x() + inner.width()),
+		(outer.y() + outer.height()) - (inner.y() + inner.height()));
+}
+
+void MainWindow::rememberOwnRequestedGeometry() {
+	if (isHidden() || (windowState() & ~Qt::WindowActive)) {
+		return;
+	}
+	_ownRequestedGeometry = geometry();
+}
+
+void MainWindow::recoverOwnGeometry() {
+	const auto requested = base::take(_ownRequestedGeometry);
+	const auto full = isMaximized() || isFullScreen();
+	auto normal = normalGeometry();
+	auto unreliable = positionMaximized();
+	if (full && Platform::IsX11()) {
+		// The window manager can move or resize it before the state arrives.
+		const auto current = geometry();
+		const auto moved = (normal.topLeft() == current.topLeft())
+			|| (normal.size() == current.size());
+		if (moved) {
+			normal = requested;
+		}
+		unreliable = false;
+	} else if (full) {
+		// Windows shifts it by the maximized frame.
+		unreliable = ((normal == geometry()) != Platform::IsWindows());
+	}
+	if (!normal.isValid() || unreliable) {
+		return;
+	}
+	const auto inner = normal.marginsRemoved(_ownBodyMargins);
+	rememberOwnGeometry(QRect(
+		inner.x(),
+		inner.y(),
+		inner.width() - (_rightColumn ? _rightColumn->width() : 0),
+		inner.height()));
+	_ownPosition = withScreenInPosition(_ownPosition);
 }
 
 WindowPosition MainWindow::withScreenInPosition(
@@ -951,6 +1166,77 @@ WindowPosition MainWindow::withScreenInPosition(
 		this,
 		{ st::windowMinWidth, st::windowMinHeight },
 		u"Window"_q);
+}
+
+WindowPosition MainWindow::countPositionForSave() {
+	auto result = WindowPosition{ .scale = cScale() };
+	const auto handle = windowHandle();
+	const auto state = handle ? handle->windowState() : Qt::WindowNoState;
+	const auto windowScreen = screen();
+	const auto screenGeometry = windowScreen
+		? windowScreen->geometry()
+		: QRect();
+	if (windowScreen) {
+		result.moncrc = Platform::ScreenNameChecksum(windowScreen->name());
+	}
+	const auto rememberedMaximized = positionMaximized()
+		&& (isHidden() || state == Qt::WindowMinimized);
+	if (state == Qt::WindowMaximized
+		|| state == Qt::WindowFullScreen
+		|| rememberedMaximized) {
+		result.maximized = 1;
+		auto normal = QRect();
+		if (state == Qt::WindowFullScreen) {
+			normal = normalGeometry();
+		} else {
+			recoverOwnGeometry();
+			normal = _ownPosition.rect();
+		}
+		result.x = normal.x() - screenGeometry.x();
+		result.y = normal.y() - screenGeometry.y();
+		result.w = normal.width();
+		result.h = normal.height();
+		return result;
+	}
+	const auto rect = body()->mapToGlobal(body()->rect());
+	result.x = rect.x();
+	result.y = rect.y();
+	result.w = rect.width() - (_rightColumn ? _rightColumn->width() : 0);
+	result.h = rect.height();
+	result = withScreenInPosition(result);
+	result.x -= screenGeometry.x();
+	result.y -= screenGeometry.y();
+	return result;
+}
+
+void MainWindow::applySavedPosition(const Core::WindowPosition &position) {
+	const auto geometry = countInitialGeometry(
+		Core::AdjustToScale(position, u"Window"_q));
+	const auto handle = windowHandle();
+	const auto state = handle ? handle->windowState() : Qt::WindowNoState;
+	if (position.maximized) {
+		const auto shown = !isHidden() && (state == Qt::WindowMaximized);
+		const auto target = QGuiApplication::screenAt(geometry.center());
+		const auto placed = shown
+			&& (_ownPosition.rect() == geometry)
+			&& (!target || target == screen());
+		if (!placed) {
+			if (shown) {
+				// Moved while shown maximized it stays maximized at that size.
+				setWindowState(Qt::WindowNoState);
+			}
+			setGeometry(geometry);
+			setWindowState(Qt::WindowMaximized);
+		}
+	} else {
+		if (state == Qt::WindowMaximized || state == Qt::WindowFullScreen) {
+			setWindowState(Qt::WindowNoState);
+		}
+		setGeometry(geometry);
+	}
+	_ownPosition.maximized = position.maximized ? 1 : 0;
+	rememberOwnGeometry(geometry);
+	_maximizedBeforeHide = positionMaximized();
 }
 
 bool MainWindow::minimizeToTray() {
@@ -993,12 +1279,15 @@ void MainWindow::showRightColumn(object_ptr<Ui::RpWidget> widget) {
 }
 
 int MainWindow::maximalExtendBy() const {
-	auto desktop = screen()->availableGeometry();
+	const auto desktop = ScreenAvailableGeometry(this);
 	return std::max(desktop.width() - body()->width(), 0);
 }
 
 bool MainWindow::canExtendNoMove(int extendBy) const {
-	auto desktop = screen()->availableGeometry();
+	const auto desktop = ScreenAvailableGeometry(this);
+	if (desktop.isEmpty()) {
+		return false;
+	}
 	auto inner = body()->mapToGlobal(body()->rect());
 	auto innerRight = (inner.x() + inner.width() + extendBy);
 	auto desktopRight = (desktop.x() + desktop.width());
@@ -1006,7 +1295,11 @@ bool MainWindow::canExtendNoMove(int extendBy) const {
 }
 
 int MainWindow::tryToExtendWidthBy(int addToWidth) {
-	auto desktop = screen()->availableGeometry();
+	const auto desktop = ScreenAvailableGeometry(this);
+	if (desktop.isEmpty()) {
+		updateControlsGeometry();
+		return 0;
+	}
 	auto inner = body()->mapToGlobal(body()->rect());
 	accumulate_min(
 		addToWidth,
@@ -1205,13 +1498,17 @@ QRect CountInitialGeometry(
 			> screenGeometry.y() + screenGeometry.height())) {
 		return initial.rect();
 	}
+	const auto result = widget->fitFrameInWorkArea(
+		position.rect(),
+		spaceForInner,
+		screen);
 	DEBUG_LOG(("%1 Pos: Resulting geometry is %2, %3, %4, %5"
 		).arg(name
-		).arg(position.x
-		).arg(position.y
-		).arg(position.w
-		).arg(position.h));
-	return position.rect();
+		).arg(result.x()
+		).arg(result.y()
+		).arg(result.width()
+		).arg(result.height()));
+	return result;
 }
 
 } // namespace Window

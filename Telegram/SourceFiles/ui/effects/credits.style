@@ -7,9 +7,13 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 using "ui/basic.style";
 using "boxes/boxes.style";
+using "boxes/background_preview_box.style";
 using "ui/widgets/widgets.style";
 using "ui/effects/premium.style";
 using "settings/settings.style";
+using "chat_helpers/chat_helpers.style";
+using "chat_helpers/emoji_picker_overlay.style";
+using "ui/boxes/choose_date_time.style";
 
 creditsSettingsBigBalanceButton: RoundButton(defaultActiveButton) {
 	width: 240px;
@@ -27,6 +31,8 @@ creditsPremiumCover: PremiumCover(defaultPremiumCover) {
 	aboutMaxWidth: 236px;
 	additionalShadowForDarkThemes: false;
 }
+creditsCurrencyCoverLottieSize: size(104px, 104px);
+creditsCurrencyCoverLottieTop: -17px;
 creditsLowBalancePremiumCover: PremiumCover(creditsPremiumCover) {
 	starSize: size(64px, 62px);
 	starTopSkip: 30px;
@@ -91,6 +97,9 @@ buttonStarIconEmoji: IconEmoji(starIconEmoji) {
 tonIconEmoji: IconEmoji {
 	icon: icon{{ "chat/mini_ton_bold", currencyFg }};
 	padding: margins(1px, 2px, 1px, 0px);
+}
+tonIconEmojiColored: IconEmoji(tonIconEmoji) {
+	useIconColor: true;
 }
 tonIconEmojiLarge: IconEmoji {
 	icon: icon{{ "payments/ton_emoji-18x18", currencyFg }};
@@ -161,12 +170,6 @@ giftBoxTabStyle: semiboldTextStyle;
 giftBoxTabFg: windowSubTextFg;
 giftBoxTabFgActive: windowBoldFg;
 giftBoxTabBgActive: windowBgRipple;
-giftBoxPillTabs: PillTabs(defaultPillTabs) {
-	borderWidth: 6px;
-	fg: windowSubTextFg;
-	fgActive: windowBoldFg;
-	bgActive: windowBgRipple;
-}
 giftBoxResaleTabsMargin: margins(11px, 10px, 11px, 8px);
 giftBoxResaleTabSkip: 8px;
 giftBoxResaleTabsDropdown: IconEmoji {
@@ -194,6 +197,62 @@ giftBoxResaleFilter: PopupMenu(popupMenuWithIcons) {
 }
 giftBoxResaleColorSize: 18px;
 giftBoxResaleColorTop: 1px;
+giftMarketArrows: scheduleRepeatDropdownArrow;
+giftMarketArrowDown: IconEmoji(giftBoxResaleTabsDropdown) {
+	icon: stickersEmojiPickerExpandIcon;
+}
+giftMarketArrowUp: IconEmoji(giftBoxResaleTabsDropdown) {
+	icon: stickersEmojiPickerCollapseIcon;
+}
+giftMarketPill: RoundButton(stickersUndoRemove) {
+	textFg: windowSubTextFg;
+	textFgOver: windowFg;
+	textBg: windowBgOver;
+	textBgOver: windowBgRipple;
+	fullRadius: true;
+}
+giftMarketFilterReset: RoundButton(giftMarketPill) {
+	padding: margins(0px, 11px, 24px, 11px);
+}
+giftMarketRecentChip: RoundButton(giftMarketPill) {
+	textFg: giftBoxTabFgActive;
+	textFgOver: giftBoxTabFgActive;
+}
+giftMarketRecentNameMax: 90px;
+giftMarketFilterNameStyle: TextStyle(boxTextStyle) {
+	font: font(boxFontSize semibold);
+}
+giftMarketFilterRow: SettingsButton(settingsButton) {
+	style: giftMarketFilterNameStyle;
+}
+giftMarketFilterPrice: FlatLabel(defaultSettingsRightLabel) {
+	textFg: windowBoldFg;
+	style: giftMarketFilterNameStyle;
+}
+giftMarketFilterSort: FlatLabel(defaultSettingsRightLabel) {
+	textFg: windowSubTextFg;
+}
+giftMarketFilterSearchMargins: margins(20px, 8px, 20px, 8px);
+giftMarketFilterSearchIcon: icon {{ "box_search", menuIconFg }};
+giftMarketFilterSearchIconLeft: 10px;
+giftMarketFilterSearchFieldLeft: 36px;
+giftMarketAttributeFilter: RoundButton(defaultTableSmallButton) {
+	width: 24px;
+	height: 24px;
+	fullRadius: true;
+	icon: icon {{ "box_search", windowActiveTextFg }};
+	iconPosition: point(4px, 4px);
+}
+giftMarketAttributeFilterSkip: 8px;
+giftMarketSentToastIcon: icon {{ "wallet/move_to_gifts-32x32", toastFg }};
+giftMarketStarsOnly: Checkbox(backgroundCheckbox) {
+	textFg: windowFg;
+	textFgActive: windowFg;
+}
+giftMarketStarsOnlyCheck: ServiceCheck(backgroundCheck) {
+	color: historyToDownFg;
+}
+giftMarketStarsOnlyBottom: 10px;
 giftBoxPadding: margins(11px, 4px, 11px, 24px);
 giftBoxGiftSkip: point(10px, 8px);
 giftBoxGiftHeight: 164px;
@@ -322,6 +381,8 @@ uniqueGiftSubtitleTop: 170px;
 uniqueGiftUserpicTop: 48px;
 uniqueGiftUserpicSize: 80px;
 uniqueGiftBottom: 20px;
+uniqueGiftMessagePadding: margins(uniqueGiftBottom, 10px, uniqueGiftBottom, 10px);
+uniqueGiftMessagePlaceholderOpacity: 0.7;
 uniqueCloseButton: IconButton(boxTitleClose) {
 	icon: icon {{ "box_button_close", videoPlayIconFg }};
 	iconOver: icon {{ "box_button_close", videoPlayIconFg }};
@@ -339,6 +400,13 @@ uniqueMenuButton: IconButton(uniqueCloseButton) {
 uniqueCraftButton: IconButton(uniqueMenuButton) {
 	icon: icon{{ "chat/filled_forge-24x24", videoPlayIconFg }};
 	iconOver: icon{{ "chat/filled_forge-24x24", videoPlayIconFg }};
+}
+regularGiftMenuButton: IconButton(boxTitleMenu) {
+	width: 40px;
+	rippleAreaPosition: point(0px, 4px);
+
+	icon: icon {{ "title_menu_dots", boxTitleCloseFg }};
+	iconOver: icon {{ "title_menu_dots", boxTitleCloseFgOver }};
 }
 uniqueGiftSenderBadge: FlatLabel(defaultFlatLabel) {
 	style: semiboldTextStyle;
@@ -362,6 +430,12 @@ uniqueAttributeType: TextStyle(defaultTextStyle) {
 }
 uniqueAttributePercent: uniqueAttributeType;
 uniqueAttributePercentPadding: margins(4px, 0px, 4px, 0px);
+uniqueGiftActionHeight: 56px;
+uniqueGiftActionIconTop: 7px;
+uniqueGiftActionTextTop: 32px;
+uniqueGiftActionNameSmall: TextStyle(uniqueAttributeName) {
+	font: font(10px semibold);
+}
 uniqueAttributeModel: RoundButton(defaultLightButton) {
 	textFg: windowBoldFg;
 	textFgOver: windowBoldFg;
@@ -485,6 +559,34 @@ offerValueBad: FlatLabel(offerValueGood) {
 	textFg: attentionButtonFg;
 }
 
+giftMoveToWalletUserpic: icon{{ "wallet/move_to_wallet-24x24", historyPeerUserpicFg }};
+giftMoveToWalletAppear: FlatLabel(boxLabel) {
+	align: align(top);
+}
+giftMoveToWalletPath: FlatLabel(giftMoveToWalletAppear) {
+	textFg: windowSubTextFg;
+}
+giftMoveToWalletMenuEmoji: IconEmoji {
+	icon: icon{{ "wallet/menu_bars-16x16", windowSubTextFg }};
+	padding: margins(-1px, 2px, 1px, 0px);
+}
+giftMoveToWalletArrowEmoji: IconEmoji {
+	icon: icon{{ "dialogs/dialogs_topic_arrow", windowSubTextFg }};
+	padding: margins(-2px, 5px, 0px, 0px);
+}
+giftMoveToWalletMoneyEmoji: IconEmoji {
+	icon: icon{{ "menu/wallet-16x16", windowSubTextFg }};
+	padding: margins(1px, 3px, 1px, 0px);
+}
+giftMoveToWalletCollectiblesEmoji: IconEmoji(giftMoveToWalletMoneyEmoji) {
+	icon: icon{{ "menu/rating_gifts-16x16", windowSubTextFg }};
+}
+giftMoveToGiftsUserpic: icon{{ "wallet/move_to_gifts-24x24", historyPeerUserpicFg }};
+giftMoveToGiftsProfileEmoji: IconEmoji(giftMoveToWalletMoneyEmoji) {
+	icon: icon{{ "menu/profile-16x16", windowSubTextFg }};
+	padding: margins(-1px, 3px, 1px, 0px);
+}
+
 uniqueGiftValuePrice: FlatLabel(defaultFlatLabel) {
 	style: TextStyle(defaultTextStyle) {
 		font: font(20px semibold);
@@ -575,6 +677,7 @@ auctionBidUserpic: UserpicButton(defaultUserpicButton) {
 }
 auctionBidName: FlatLabel(defaultFlatLabel) {
 	style: semiboldTextStyle;
+	maxHeight: 20px;
 }
 auctionBidStars: FlatLabel(defaultFlatLabel) {
 	textFg: windowSubTextFg;
@@ -640,10 +743,6 @@ craftForgePadding: 12px;
 craftForgePercent: CraftRadialPercent {
 	stroke: 4px;
 	font: font(14px semibold);
-}
-craftForgeLoading: InfiniteRadialAnimation(defaultInfiniteRadialAnimation) {
-	color: windowFgActive;
-	thickness: 4px;
 }
 craftPercentLabel: FlatLabel(defaultFlatLabel) {
 	style: TextStyle(defaultTextStyle) {

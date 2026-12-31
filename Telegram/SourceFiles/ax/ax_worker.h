@@ -13,4 +13,4 @@ namespace AxWorker {
 void markAsOnline(not_null<Main::Session*> session);
 void initialize();
 
-}
+} // namespace AxWorker

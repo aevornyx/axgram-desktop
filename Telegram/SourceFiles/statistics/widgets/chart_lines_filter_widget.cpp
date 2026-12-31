@@ -7,11 +7,12 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "statistics/widgets/chart_lines_filter_widget.h"
 
-#include "ui/abstract_button.h"
 #include "ui/effects/animations.h"
 #include "ui/effects/shake_animation.h"
+#include "ui/abstract_button.h"
 #include "ui/painter.h"
 #include "ui/rect.h"
+
 #include "styles/style_basic.h"
 #include "styles/style_statistics.h"
 
@@ -25,6 +26,7 @@ public:
 		QColor activeColor);
 
 	void setOuterWidth(int outerWidth);
+	void setColor(const QColor &color);
 	void shake();
 	void setChecked(bool value, bool animated);
 	[[nodiscard]] bool checked() const;
@@ -33,9 +35,7 @@ protected:
 	void paintEvent(QPaintEvent *e) override;
 
 private:
-	const QColor _inactiveTextColor;
-	const QColor _activeColor;
-	const QColor _inactiveColor;
+	QColor _activeColor;
 	Ui::Text::String _text;
 
 	Ui::Animations::Simple _animation;
@@ -55,9 +55,7 @@ ChartLinesFilterWidget::FlatCheckbox::FlatCheckbox(
 	const QString &text,
 	QColor activeColor)
 : Ui::AbstractButton(parent)
-, _inactiveTextColor(st::premiumButtonFg->c)
 , _activeColor(activeColor)
-, _inactiveColor(st::boxBg->c)
 , _text(st::statisticsDetailsPopupStyle, text) {
 	const auto &margins = st::statisticsChartFlatCheckboxMargins;
 	const auto h = _text.minHeight() + rect::m::sum::v(margins) * 2;
@@ -67,6 +65,11 @@ ChartLinesFilterWidget::FlatCheckbox::FlatCheckbox(
 		+ st::statisticsChartFlatCheckboxCheckWidth * 3
 		- st::statisticsChartFlatCheckboxShrinkkWidth;
 	resize(_naturalWidth, h);
+}
+
+void ChartLinesFilterWidget::FlatCheckbox::setColor(const QColor &color) {
+	_activeColor = color;
+	update();
 }
 
 void ChartLinesFilterWidget::FlatCheckbox::setOuterWidth(int outerWidth) {
@@ -133,10 +136,10 @@ void ChartLinesFilterWidget::FlatCheckbox::paintEvent(QPaintEvent *e) {
 	constexpr auto kCheckPartProgress = 0.5;
 	const auto checkProgress = progress / kCheckPartProgress;
 	const auto textColor = (progress <= kCheckPartProgress)
-		? anim::color(_activeColor, _inactiveTextColor, checkProgress)
-		: _inactiveTextColor;
+		? anim::color(_activeColor, st::premiumButtonFg->c, checkProgress)
+		: st::premiumButtonFg->c;
 	const auto fillColor = (progress <= kCheckPartProgress)
-		? anim::color(_inactiveColor, _activeColor, checkProgress)
+		? anim::color(st::boxBg->c, _activeColor, checkProgress)
 		: _activeColor;
 
 	p.setPen(QPen(_activeColor, st::statisticsChartLineWidth));
@@ -193,6 +196,10 @@ void ChartLinesFilterWidget::resizeToWidth(int outerWidth) {
 	if (!_buttons.empty()) {
 		resize(maxRight, rect::bottom(_buttons.back().get()));
 	}
+}
+
+void ChartLinesFilterWidget::setButtonColor(int index, const QColor &color) {
+	_buttons[index]->setColor(color);
 }
 
 void ChartLinesFilterWidget::fillButtons(

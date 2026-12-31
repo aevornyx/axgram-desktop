@@ -7,12 +7,13 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "iv/iv_controller.h"
 
-#include "base/event_filter.h"
 #include "base/platform/base_platform_info.h"
 #include "base/qt/qt_key_modifiers.h"
+#include "base/event_filter.h"
 #include "base/qt_signal_producer.h"
 #include "core/file_utilities.h"
 #include "lang/lang_keys.h"
+#include "styles/palette.h"
 #include "ui/chat/attach/attach_bot_webview.h"
 #include "ui/widgets/buttons.h"
 #include "ui/widgets/labels.h"
@@ -20,9 +21,10 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "ui/basic_click_handlers.h"
 #include "ui/painter.h"
 #include "ui/rect.h"
+#include "ui/webview_helpers.h"
 #include "webview/webview_embed.h"
 #include "webview/webview_interface.h"
-#include "styles/palette.h"
+
 #include "styles/style_iv.h"
 #include "styles/style_payments.h"
 #include "styles/style_window.h"
@@ -34,8 +36,6 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include <QtGui/QWindow>
 
 #include <string>
-
-#include <ada.h>
 
 // AxGram includes
 #include "ax/features/streamer_mode/streamer_mode.h"
@@ -50,12 +50,10 @@ constexpr auto kZoomStep = int(10);
 
 [[nodiscard]] QString TonsiteToHttps(QString value) {
 	const auto ChangeHost = [](QString tonsite) {
-		const auto fake = "http://" + tonsite.toStdString();
-		const auto parsed = ada::parse<ada::url>(fake);
-		if (!parsed) {
+		tonsite = QUrl("http://" + tonsite).host(QUrl::FullyEncoded);
+		if (tonsite.isEmpty()) {
 			return QString();
 		}
-		tonsite = QString::fromStdString(parsed->get_hostname());
 		tonsite = tonsite.replace('-', "-h");
 		tonsite = tonsite.replace('.', "-d");
 		return tonsite + ".magic.org";
@@ -82,17 +80,10 @@ constexpr auto kZoomStep = int(10);
 		https = https.mid(0, dot);
 		https = https.replace("-d", ".");
 		https = https.replace("-h", "-");
-		auto parts = https.split('.');
-		for (auto &part : parts) {
-			if (part.startsWith(u"xn--"_q)) {
-				const auto utf8 = part.mid(4).toStdString();
-				auto out = std::u32string();
-				if (ada::idna::punycode_to_utf32(utf8, out)) {
-					part = QString::fromUcs4(out.data(), out.size());
-				}
-			}
-		}
-		return parts.join('.');
+		const auto unicode = QUrl::fromAce(
+			https.toLatin1(),
+			QUrl::IgnoreIDNWhitelist);
+		return unicode.isEmpty() ? https : unicode;
 	};
 	const auto prefix = u"https://"_q;
 	if (!value.toLower().startsWith(prefix)) {
@@ -317,11 +308,11 @@ void Controller::createWebview(const Webview::StorageId &storageId) {
 			if (value > 0) {
 				_delegate->ivSetZoom(value);
 			}
-		}, lifetime());
+		}, raw->lifetime());
 		_delegate->ivZoomValue(
 		) | rpl::on_next([=](int value) {
 			webviewZoomController->setZoom(value);
-		}, lifetime());
+		}, raw->lifetime());
 		webviewZoomController->setZoom(_delegate->ivZoom());
 	}
 
@@ -335,16 +326,16 @@ void Controller::createWebview(const Webview::StorageId &storageId) {
 		showWebviewError();
 		return;
 	}
-	widget->show();
+	Ui::MarkWebview(widget);
 
 	QObject::connect(widget, &QObject::destroyed, [=] {
 		if (!_webview) {
 			return;
 		}
-		crl::on_main(window, [=] {
+		_webview->lifetime().destroy();
+		crl::on_main(window, [=, keepAlive = base::take(_webview)] {
 			showWebviewError({ "Error: WebView has crashed." });
 		});
-		base::take(_webview);
 	});
 
 	_container->sizeValue(
@@ -352,9 +343,10 @@ void Controller::createWebview(const Webview::StorageId &storageId) {
 		if (const auto widget = raw->widget()) {
 			widget->setGeometry(QRect(QPoint(), size));
 		}
-	}, _container->lifetime());
+	}, raw->lifetime());
+	widget->show();
 
-	raw->setNavigationStartHandler([=](const QString &uri, bool newWindow) {
+	raw->setNavigationPolicyHandler([=](const QString &uri, bool newWindow) {
 		Q_UNUSED(newWindow);
 
 		if (uri == u"about:blank"_q
@@ -406,6 +398,7 @@ void Controller::activate() {
 	_window->activateWindow();
 	_window->setFocus();
 	setInnerFocus();
+	_delegate->ivActivated(_window.get());
 }
 
 void Controller::setInnerFocus() {

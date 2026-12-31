@@ -10,39 +10,38 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "api/api_chat_participants.h"
 #include "api/api_invite_links.h"
 #include "api/api_premium.h"
+#include "apiwrap.h"
 #include "boxes/peers/edit_participant_box.h"
 #include "boxes/peers/edit_peer_type_box.h"
 #include "boxes/peers/replace_boost_box.h"
 #include "boxes/max_invite_box.h"
 #include "chat_helpers/message_field.h"
-#include "lang/lang_keys.h"
+#include "core/application.h"
+#include "data/data_changes.h"
 #include "data/data_channel.h"
 #include "data/data_chat.h"
-#include "data/data_user.h"
-#include "data/data_session.h"
 #include "data/data_folder.h"
-#include "data/data_changes.h"
 #include "data/data_peer_values.h"
+#include "data/data_session.h"
+#include "data/data_user.h"
+#include "dialogs/dialogs_indexed_list.h"
 #include "history/history.h"
 #include "history/history_item_helpers.h"
-#include "dialogs/dialogs_indexed_list.h"
+#include "info/profile/info_profile_icon.h"
+#include "lang/lang_keys.h"
+#include "main/main_session.h"
+#include "mtproto/mtproto_config.h"
+#include "settings/sections/settings_premium.h"
 #include "ui/boxes/confirm_box.h"
 #include "ui/boxes/show_or_premium_box.h"
 #include "ui/effects/premium_graphics.h"
-#include "ui/text/text_utilities.h" // tr::rich
-#include "ui/toast/toast.h"
 #include "ui/widgets/buttons.h"
 #include "ui/widgets/checkbox.h"
 #include "ui/widgets/gradient_round_button.h"
 #include "ui/wrap/padding_wrap.h"
 #include "ui/painter.h"
-#include "base/unixtime.h"
-#include "main/main_session.h"
-#include "mtproto/mtproto_config.h"
-#include "settings/sections/settings_premium.h"
 #include "window/window_session_controller.h"
-#include "info/profile/info_profile_icon.h"
-#include "apiwrap.h"
+
 #include "styles/style_boxes.h"
 #include "styles/style_edit_peer_members.h"
 #include "styles/style_layers.h"
@@ -69,7 +68,7 @@ public:
 
 	void preloadUserpic() override;
 	void paintUserpicOverlay(
-		Painter &p,
+		QPainter &p,
 		const style::PeerListItem &st,
 		int x,
 		int y,
@@ -92,7 +91,9 @@ private:
 
 };
 
-class InviteForbiddenController final : public PeerListController {
+class InviteForbiddenController final
+	: public PeerListController
+	, public base::has_weak_ptr {
 public:
 	InviteForbiddenController(
 		not_null<PeerData*> peer,
@@ -321,7 +322,7 @@ PaintRoundImageCallback ForbiddenRow::generatePaintUserpicCallback(
 		? Ui::PeerUserpicView()
 		: ensureUserpicView();
 	auto paint = [=](
-			Painter &p,
+			QPainter &p,
 			int x,
 			int y,
 			int outerWidth,
@@ -332,7 +333,7 @@ PaintRoundImageCallback ForbiddenRow::generatePaintUserpicCallback(
 		return paint;
 	}
 	return [=](
-			Painter &p,
+			QPainter &p,
 			int x,
 			int y,
 			int outerWidth,
@@ -358,7 +359,7 @@ PaintRoundImageCallback ForbiddenRow::generatePaintUserpicCallback(
 			_userpicKey = peer->userpicUniqueKey(userpic);
 
 			_disabledFrame.fill(Qt::transparent);
-			auto p = Painter(&_disabledFrame);
+			auto p = QPainter(&_disabledFrame);
 			paint(p, 0, 0, wide, size);
 
 			auto hq = PainterHighQualityEnabler(p);
@@ -404,7 +405,7 @@ void ForbiddenRow::setRestriction(Api::MessageMoneyRestriction restriction) {
 }
 
 void ForbiddenRow::paintUserpicOverlay(
-		Painter &p,
+		QPainter &p,
 		const style::PeerListItem &st,
 		int x,
 		int y,
@@ -646,11 +647,11 @@ void InviteForbiddenController::send(
 	}
 	_paymentCheckLifetime.destroy();
 
-	const auto withPaymentApproved = [=](int approved) {
+	const auto withPaymentApproved = crl::guard(this, [=](int approved) {
 		auto copy = options;
 		copy.starsApproved = approved;
 		send(list, show, close, copy);
-	};
+	});
 	const auto messagesCount = 1;
 	const auto alreadyApproved = options.starsApproved;
 	auto paid = std::vector<not_null<PeerData*>>();
@@ -712,9 +713,8 @@ void InviteForbiddenController::send(
 
 			const auto history = to->owner().history(to);
 			auto message = Api::MessageToSend(
-				Api::SendAction(history, copy));
+				Api::SendAction::FromOutsideChat(history, copy));
 			message.textWithTags = { link };
-			message.action.clearDraft = false;
 			api.sendMessage(std::move(message));
 		}
 		auto text = (list.size() == 1)
@@ -736,11 +736,11 @@ void InviteForbiddenController::send(
 		if (!sendLink()) {
 			_peer->session().api().inviteLinks().create({
 				_peer,
-				[=](auto) {
+				crl::guard(this, [=](auto) {
 					if (!sendLink()) {
 						close();
 					}
-				},
+				}),
 			});
 		}
 	};
@@ -838,9 +838,9 @@ int AddParticipantsBoxController::alreadyInCount() const {
 		return 1; // self
 	}
 	if (const auto chat = _peer->asChat()) {
-		return qMax(chat->count, 1);
+		return std::max(chat->count, 1);
 	} else if (const auto channel = _peer->asChannel()) {
-		return qMax(channel->membersCount(), int(_alreadyIn.size()));
+		return std::max(channel->membersCount(), int(_alreadyIn.size()));
 	}
 	Unexpected("User in AddParticipantsBoxController::alreadyInCount");
 }
@@ -1064,6 +1064,9 @@ void AddParticipantsBoxController::Start(
 		if (justCreated) {
 			const auto weak = base::make_weak(parent);
 			box->boxClosing() | rpl::on_next([=] {
+				if (Core::Quitting()) {
+					return;
+				}
 				auto params = Window::SectionShow();
 				params.activation = anim::activation::background;
 				if (const auto strong = weak.get()) {
@@ -1295,7 +1298,7 @@ void AddSpecialBoxController::rebuildChatRows(not_null<ChatData*> chat) {
 		return;
 	}
 
-	auto &participants = chat->participants;
+	const auto &participants = chat->participants;
 	auto count = delegate()->peerListFullRowsCount();
 	for (auto i = 0; i != count;) {
 		auto row = delegate()->peerListRowAt(i);

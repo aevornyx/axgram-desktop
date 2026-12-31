@@ -22,13 +22,13 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "settings/settings_common.h"
 #include "storage/storage_account.h"
 #include "ui/controls/location_picker.h"
-#include "ui/text/text_utilities.h"
 #include "ui/widgets/fields/input_field.h"
 #include "ui/widgets/buttons.h"
 #include "ui/wrap/slide_wrap.h"
 #include "ui/wrap/vertical_layout.h"
 #include "ui/vertical_list.h"
 #include "window/window_session_controller.h"
+
 #include "styles/style_chat.h"
 #include "styles/style_layers.h"
 #include "styles/style_menu_icons.h"
@@ -52,6 +52,7 @@ public:
 
 private:
 	void setupContent(not_null<Window::SessionController*> controller);
+	[[nodiscard]] Data::BusinessLocation collect() const;
 	void save();
 
 	void setupPicker(not_null<Ui::VerticalLayout*> content);
@@ -61,6 +62,7 @@ private:
 	void chooseOnMap();
 
 	const Ui::LocationPickerConfig _config;
+	Data::BusinessLocation _initial;
 	rpl::variable<Data::BusinessLocation> _data;
 	rpl::variable<Data::CloudImage*> _map = nullptr;
 	base::weak_ptr<Ui::LocationPicker> _picker;
@@ -111,6 +113,7 @@ void Location::setupContent(
 	} else {
 		setupUnsupported(content);
 	}
+	_initial = collect();
 
 	Ui::ResizeFitChild(this, content);
 }
@@ -138,7 +141,9 @@ void Location::setupPicker(not_null<Ui::VerticalLayout*> content) {
 
 	_data.value(
 	) | rpl::on_next([=](const Data::BusinessLocation &location) {
-		address->setText(location.address);
+		if (address->getLastText() != location.address) {
+			address->setText(location.address);
+		}
 	}, address->lifetime());
 
 	address->changes() | rpl::on_next([=] {
@@ -237,13 +242,12 @@ void Location::chooseOnMap() {
 		strong->activate();
 		return;
 	}
-	const auto callback = [=](Data::InputVenue venue) {
+	const auto callback = [=](
+			Data::LocationPoint point,
+			Core::GeoAddress address) {
 		auto copy = _data.current();
-		copy.point = Data::LocationPoint(
-			venue.lat,
-			venue.lon,
-			Data::LocationPoint::NoAccessHash);
-		copy.address = venue.address;
+		copy.point = point;
+		copy.address = std::move(address.name);
 		_data = std::move(copy);
 	};
 	const auto session = &controller()->session();
@@ -258,7 +262,6 @@ void Location::chooseOnMap() {
 		.parent = controller()->widget(),
 		.config = _config,
 		.chooseLabel = tr::lng_maps_point_set(),
-		.session = session,
 		.initial = initial,
 		.callback = crl::guard(this, callback),
 		.quit = [] { Shortcuts::Launch(Shortcuts::Command::Quit); },
@@ -279,11 +282,19 @@ void Location::setupUnsupported(not_null<Ui::VerticalLayout*> content) {
 	});
 }
 
+Data::BusinessLocation Location::collect() const {
+	auto result = _data.current();
+	result.address = result.address.trimmed();
+	return result;
+}
+
 void Location::save() {
+	const auto value = collect();
+	if (value == _initial) {
+		return;
+	}
 	const auto fail = [=](QString error) {
 	};
-	auto value = _data.current();
-	value.address = value.address.trimmed();
 	controller()->session().data().businessInfo().saveLocation(value, fail);
 }
 

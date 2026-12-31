@@ -7,11 +7,12 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "ui/widgets/continuous_sliders.h"
 
-#include "ui/painter.h"
-#include "ui/rect.h"
+#include "base/platform/base_platform_info.h"
 #include "base/timer.h"
 #include "base/weak_qptr.h"
-#include "base/platform/base_platform_info.h"
+#include "ui/painter.h"
+#include "ui/rect.h"
+
 #include "styles/style_widgets.h"
 
 namespace Ui {
@@ -127,7 +128,7 @@ void ContinuousSlider::wheelEvent(QWheelEvent *e) {
 	} else {
 		deltaX *= -1;
 	}
-	auto delta = (qAbs(deltaX) > qAbs(deltaY)) ? deltaX : deltaY;
+	auto delta = (std::abs(deltaX) > std::abs(deltaY)) ? deltaX : deltaY;
 	auto finalValue = std::clamp(_value + delta * coef, 0., 1.);
 	setValue(finalValue);
 	const auto weak = base::make_weak(this);
@@ -231,7 +232,7 @@ float64 FilledSlider::getOverDuration() const {
 
 void FilledSlider::paintEvent(QPaintEvent *e) {
 	auto p = QPainter(this);
-	PainterHighQualityEnabler hq(p);
+	auto hq = PainterHighQualityEnabler(p);
 
 	p.setPen(Qt::NoPen);
 
@@ -244,7 +245,7 @@ void FilledSlider::paintEvent(QPaintEvent *e) {
 	const auto seekRect = getSeekRect();
 	const auto value = getCurrentValue();
 	const auto from = seekRect.x();
-	const auto mid = qRound(from + value * seekRect.width());
+	const auto mid = int(base::SafeRound(from + value * seekRect.width()));
 	const auto end = from + seekRect.width();
 	if (mid > from) {
 		p.setOpacity(masterOpacity);
@@ -341,7 +342,7 @@ void MediaSlider::paintEvent(QPaintEvent *e) {
 		return;
 	}
 	auto p = QPainter(this);
-	PainterHighQualityEnabler hq(p);
+	auto hq = PainterHighQualityEnabler(p);
 
 	p.setPen(Qt::NoPen);
 	p.setOpacity(fadeOpacity());
@@ -374,12 +375,12 @@ void MediaSlider::paintEvent(QPaintEvent *e) {
 		? _st.seekSize.width()
 		: _st.seekSize.height();
 	const auto mid = _alwaysDisplayMarker
-		? qRound(from
+		? int(base::SafeRound(from
 			+ (alwaysSeekSize / 2.)
-			+ value * (length - alwaysSeekSize))
-		: qRound(from + value * length);
+			+ value * (length - alwaysSeekSize)))
+		: int(base::SafeRound(from + value * length));
 	const auto till = horizontal
-		? std::max(mid, qRound(from + receivedTill * length))
+		? std::max(mid, int(base::SafeRound(from + receivedTill * length)))
 		: mid;
 	const auto end = from + length;
 	const auto activeFg = disabled
@@ -510,7 +511,8 @@ void MediaSlider::paintEvent(QPaintEvent *e) {
 		? 0.
 		: (_alwaysDisplayMarker ? 1. : over);
 	if (markerSizeRatio > 0) {
-		const auto position = qRound(markerFrom + value * markerLength)
+		const auto exactPosition = markerFrom + value * markerLength;
+		const auto position = int(base::SafeRound(exactPosition))
 			- (horizontal
 				? (_st.seekSize.width() / 2)
 				: (_st.seekSize.height() / 2));

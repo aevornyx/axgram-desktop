@@ -8,21 +8,18 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "core/shortcuts.h"
 
 #include "base/platform/base_platform_info.h"
+#include "base/qt/qt_possible_keys.h"
 #include "base/event_filter.h"
 #include "base/parse_helper.h"
-#include "core/application.h"
 #include "core/version.h"
-#include "mainwindow.h"
-#include "mainwidget.h"
+#include "lang/lang_keys.h"
 #include "window/window_controller.h"
-#include "media/player/media_player_instance.h"
-#include "platform/platform_specific.h"
 
 #include <QAction>
 #include <QShortcut>
+#include <QtCore/QJsonArray>
 #include <QtCore/QJsonDocument>
 #include <QtCore/QJsonObject>
-#include <QtCore/QJsonArray>
 
 namespace Shortcuts {
 namespace {
@@ -72,68 +69,78 @@ const auto SupportCommands = base::flat_set<Command>{
 };
 
 const auto CommandByName = base::flat_map<QString, Command>{
-	{ u"close_telegram"_q    , Command::Close },
-	{ u"lock_telegram"_q     , Command::Lock },
-	{ u"minimize_telegram"_q , Command::Minimize },
-	{ u"quit_telegram"_q     , Command::Quit },
+	{ u"close_telegram"_q                , Command::Close },
+	{ u"lock_telegram"_q                 , Command::Lock },
+	{ u"minimize_telegram"_q             , Command::Minimize },
+	{ u"quit_telegram"_q                 , Command::Quit },
+	{ u"reopen_closed_window"_q          , Command::ReopenClosedWindow },
+	{ u"close_other_windows"_q           , Command::CloseOtherWindows },
 
-	{ u"media_play"_q        , Command::MediaPlay },
-	{ u"media_pause"_q       , Command::MediaPause },
-	{ u"media_playpause"_q   , Command::MediaPlayPause },
-	{ u"media_stop"_q        , Command::MediaStop },
-	{ u"media_previous"_q    , Command::MediaPrevious },
-	{ u"media_next"_q        , Command::MediaNext },
+	{ u"media_play"_q                    , Command::MediaPlay },
+	{ u"media_pause"_q                   , Command::MediaPause },
+	{ u"media_playpause"_q               , Command::MediaPlayPause },
+	{ u"media_stop"_q                    , Command::MediaStop },
+	{ u"media_previous"_q                , Command::MediaPrevious },
+	{ u"media_next"_q                    , Command::MediaNext },
 
-	{ u"search"_q            , Command::Search },
+	{ u"search"_q                        , Command::Search },
 
-	{ u"previous_chat"_q     , Command::ChatPrevious },
-	{ u"next_chat"_q         , Command::ChatNext },
-	{ u"first_chat"_q        , Command::ChatFirst },
-	{ u"last_chat"_q         , Command::ChatLast },
-	{ u"self_chat"_q         , Command::ChatSelf },
-	{ u"pinned_chat1"_q      , Command::ChatPinned1 },
-	{ u"pinned_chat2"_q      , Command::ChatPinned2 },
-	{ u"pinned_chat3"_q      , Command::ChatPinned3 },
-	{ u"pinned_chat4"_q      , Command::ChatPinned4 },
-	{ u"pinned_chat5"_q      , Command::ChatPinned5 },
-	{ u"pinned_chat6"_q      , Command::ChatPinned6 },
-	{ u"pinned_chat7"_q      , Command::ChatPinned7 },
-	{ u"pinned_chat8"_q      , Command::ChatPinned8 },
+	{ u"previous_chat"_q                 , Command::ChatPrevious },
+	{ u"next_chat"_q                     , Command::ChatNext },
+	{ u"first_chat"_q                    , Command::ChatFirst },
+	{ u"last_chat"_q                     , Command::ChatLast },
+	{ u"self_chat"_q                     , Command::ChatSelf },
+	{ u"pinned_chat1"_q                  , Command::ChatPinned1 },
+	{ u"pinned_chat2"_q                  , Command::ChatPinned2 },
+	{ u"pinned_chat3"_q                  , Command::ChatPinned3 },
+	{ u"pinned_chat4"_q                  , Command::ChatPinned4 },
+	{ u"pinned_chat5"_q                  , Command::ChatPinned5 },
+	{ u"pinned_chat6"_q                  , Command::ChatPinned6 },
+	{ u"pinned_chat7"_q                  , Command::ChatPinned7 },
+	{ u"pinned_chat8"_q                  , Command::ChatPinned8 },
 
-	{ u"previous_folder"_q   , Command::FolderPrevious },
-	{ u"next_folder"_q       , Command::FolderNext },
-	{ u"all_chats"_q         , Command::ShowAllChats },
+	{ u"previous_folder"_q               , Command::FolderPrevious },
+	{ u"next_folder"_q                   , Command::FolderNext },
+	{ u"all_chats"_q                     , Command::ShowAllChats },
 
-	{ u"account1"_q          , Command::ShowAccount1 },
-	{ u"account2"_q          , Command::ShowAccount2 },
-	{ u"account3"_q          , Command::ShowAccount3 },
-	{ u"account4"_q          , Command::ShowAccount4 },
-	{ u"account5"_q          , Command::ShowAccount5 },
-	{ u"account6"_q          , Command::ShowAccount6 },
+	{ u"account1"_q                      , Command::ShowAccount1 },
+	{ u"account2"_q                      , Command::ShowAccount2 },
+	{ u"account3"_q                      , Command::ShowAccount3 },
+	{ u"account4"_q                      , Command::ShowAccount4 },
+	{ u"account5"_q                      , Command::ShowAccount5 },
+	{ u"account6"_q                      , Command::ShowAccount6 },
 
-	{ u"folder1"_q           , Command::ShowFolder1 },
-	{ u"folder2"_q           , Command::ShowFolder2 },
-	{ u"folder3"_q           , Command::ShowFolder3 },
-	{ u"folder4"_q           , Command::ShowFolder4 },
-	{ u"folder5"_q           , Command::ShowFolder5 },
-	{ u"folder6"_q           , Command::ShowFolder6 },
-	{ u"last_folder"_q       , Command::ShowFolderLast },
+	{ u"folder1"_q                       , Command::ShowFolder1 },
+	{ u"folder2"_q                       , Command::ShowFolder2 },
+	{ u"folder3"_q                       , Command::ShowFolder3 },
+	{ u"folder4"_q                       , Command::ShowFolder4 },
+	{ u"folder5"_q                       , Command::ShowFolder5 },
+	{ u"folder6"_q                       , Command::ShowFolder6 },
+	{ u"last_folder"_q                   , Command::ShowFolderLast },
 
-	{ u"show_archive"_q      , Command::ShowArchive },
-	{ u"show_contacts"_q     , Command::ShowContacts },
+	{ u"show_archive"_q                  , Command::ShowArchive },
+	{ u"show_contacts"_q                 , Command::ShowContacts },
 
-	{ u"read_chat"_q         , Command::ReadChat },
+	{ u"read_chat"_q                     , Command::ReadChat },
 
-	{ u"show_chat_menu"_q    , Command::ShowChatMenu },
-	{ u"show_chat_preview"_q , Command::ShowChatPreview },
+	{ u"show_highlighted_message_menu"_q,
+		Command::ShowHighlightedMessageMenu },
+	{ u"show_chat_menu"_q                , Command::ShowChatMenu },
+	{ u"show_chat_preview"_q             , Command::ShowChatPreview },
 
-	{ u"record_voice"_q      , Command::RecordVoice },
+	{ u"record_voice"_q                  , Command::RecordVoice },
+	{ u"stash_message"_q                 , Command::StashMessage },
+
+	{ u"start_call"_q                    , Command::StartCall },
+	{ u"toggle_call_microphone"_q        , Command::ToggleCallMicrophone },
+	{ u"toggle_call_camera"_q            , Command::ToggleCallCamera },
 
 	// Shortcuts that have no default values.
 	{ u"message"_q                       , Command::JustSendMessage },
 	{ u"message_silently"_q              , Command::SendSilentMessage },
 	{ u"message_scheduled"_q             , Command::ScheduleMessage },
 	{ u"ai_compose_apply"_q              , Command::ComposeAiApplyInPlace },
+	{ u"show_rich_editor"_q              , Command::ShowRichEditor },
 	{ u"toggle_webpage_preview"_q        , Command::ToggleWebPagePreview },
 	{ u"media_viewer_video_fullscreen"_q , Command::MediaViewerFullscreen },
 	{ u"show_scheduled"_q                , Command::ShowScheduled },
@@ -159,6 +166,7 @@ const base::flat_map<Command, QString> &CommandNames() {
 	Command::SendSilentMessage,
 	Command::ScheduleMessage,
 	Command::ComposeAiApplyInPlace,
+	Command::ShowRichEditor,
 	Command::ToggleWebPagePreview,
 	Command::MediaViewerFullscreen,
 	Command::ShowScheduled,
@@ -175,8 +183,14 @@ public:
 		not_null<QObject*> object) const;
 	void toggleMedia(bool toggled);
 	void toggleSupport(bool toggled);
-	void listen(not_null<QWidget*> widget);
+	void listen(
+		not_null<QWidget*> widget,
+		Qt::ShortcutContext scope,
+		bool enabled);
 	[[nodiscard]] bool handles(const QKeySequence &sequence) const;
+	[[nodiscard]] bool matchesCommand(
+		not_null<QKeyEvent*> event,
+		Command command) const;
 
 	[[nodiscard]] const QStringList &errors() const;
 
@@ -191,6 +205,10 @@ public:
 		Command command,
 		std::optional<Command> restore);
 	void resetToDefaults();
+	void restoreDefaultFor(
+		QKeySequence was,
+		QKeySequence now,
+		Command command);
 
 private:
 	void fillDefaults();
@@ -205,16 +223,21 @@ private:
 	void remove(const QKeySequence &keys, Command command);
 	void unregister(base::unique_qptr<QAction> shortcut);
 
-	void pruneListened();
+	void bindAction(not_null<QAction*> action);
 
 	QStringList _errors;
 
 	base::flat_map<QKeySequence, base::unique_qptr<QAction>> _shortcuts;
 	base::flat_multi_map<not_null<QObject*>, Command> _commandByObject;
-	std::vector<QPointer<QWidget>> _listened;
+	struct Listener {
+		QPointer<QWidget> widget;
+		Qt::ShortcutContext scope;
+	};
+	std::vector<Listener> _listened;
 
 	base::flat_map<QKeySequence, base::flat_set<Command>> _defaults;
 
+	base::flat_set<QAction*> _highlightedMenuShortcuts;
 	base::flat_set<QAction*> _mediaShortcuts;
 	base::flat_set<QAction*> _supportShortcuts;
 
@@ -262,7 +285,7 @@ void WriteDefaultCustomFile() {
 	auto output = QFile(path);
 	if (input.open(QIODevice::ReadOnly)
 		&& output.open(QIODevice::WriteOnly)) {
-#ifdef Q_OS_MAC
+#ifdef Q_OS_MACOS
 		auto text = qs(input.readAll());
 		const auto note = R"(
 // Note:
@@ -277,7 +300,7 @@ void WriteDefaultCustomFile() {
 		output.write(text.toUtf8());
 #else
 		output.write(input.readAll());
-#endif // !Q_OS_MAC
+#endif // !Q_OS_MACOS
 	}
 }
 
@@ -296,6 +319,7 @@ void Manager::clear() {
 	_errors.clear();
 	_shortcuts.clear();
 	_commandByObject.clear();
+	_highlightedMenuShortcuts.clear();
 	_mediaShortcuts.clear();
 	_supportShortcuts.clear();
 }
@@ -352,6 +376,25 @@ void Manager::resetToDefaults() {
 	writeCustomFile();
 }
 
+void Manager::restoreDefaultFor(
+		QKeySequence was,
+		QKeySequence now,
+		Command command) {
+	if (!was.isEmpty()) {
+		remove(was, command);
+	}
+	if (now.isEmpty()) {
+		writeCustomFile();
+		return;
+	}
+	if (_shortcuts.contains(now)) {
+		set(now, command, false);
+	} else {
+		set(now, command, true);
+	}
+	writeCustomFile();
+}
+
 std::vector<Command> Manager::lookup(not_null<QObject*> object) const {
 	auto result = std::vector<Command>();
 	auto i = _commandByObject.findFirst(object);
@@ -374,11 +417,53 @@ void Manager::toggleSupport(bool toggled) {
 	}
 }
 
-void Manager::listen(not_null<QWidget*> widget) {
-	pruneListened();
-	_listened.push_back(widget.get());
-	for (const auto &[keys, shortcut] : _shortcuts) {
-		widget->addAction(shortcut.get());
+void Manager::listen(
+		not_null<QWidget*> widget,
+		Qt::ShortcutContext scope,
+		bool enabled) {
+	std::erase_if(_listened, [&](const Listener &entry) {
+		return !entry.widget
+			|| (entry.widget == widget.get() && entry.scope == scope);
+	});
+	if (enabled) {
+		_listened.push_back({ widget.get(), scope });
+	}
+	if (scope == Qt::WindowShortcut) {
+		for (const auto action : _highlightedMenuShortcuts) {
+			if (enabled) {
+				widget->addAction(action);
+			} else {
+				widget->removeAction(action);
+			}
+		}
+		return;
+	}
+	for (const auto &[keys, action] : _shortcuts) {
+		if (action->shortcutContext() == scope) {
+			widget->addAction(action.get());
+		}
+	}
+}
+
+void Manager::bindAction(not_null<QAction*> action) {
+	const auto commands = lookup(action.get());
+	const auto scoped = (commands.size() == 1)
+		&& (commands.front() == Command::ShowHighlightedMessageMenu);
+	const auto scope = scoped ? Qt::WindowShortcut : Qt::ApplicationShortcut;
+	if (scoped) {
+		_highlightedMenuShortcuts.emplace(action.get());
+	} else {
+		_highlightedMenuShortcuts.erase(action.get());
+	}
+	action->setShortcutContext(scope);
+	for (const auto &entry : _listened) {
+		if (!entry.widget) {
+			continue;
+		} else if (entry.scope == scope) {
+			entry.widget->addAction(action);
+		} else {
+			entry.widget->removeAction(action);
+		}
 	}
 }
 
@@ -386,14 +471,19 @@ bool Manager::handles(const QKeySequence &sequence) const {
 	return _shortcuts.contains(sequence);
 }
 
-void Manager::pruneListened() {
-	for (auto i = begin(_listened); i != end(_listened);) {
-		if (i->data()) {
-			++i;
-		} else {
-			i = _listened.erase(i);
+bool Manager::matchesCommand(
+		not_null<QKeyEvent*> event,
+		Command command) const {
+	for (const auto &combination : base::PossibleKeys(event)) {
+		const auto i = _shortcuts.find(QKeySequence(combination));
+		if (i == end(_shortcuts)) {
+			continue;
+		}
+		if (ranges::contains(lookup(i->second.get()), command)) {
+			return true;
 		}
 	}
+	return false;
 }
 
 bool Manager::readCustomFile() {
@@ -473,45 +563,47 @@ bool Manager::readCustomFile() {
 void Manager::fillDefaults() {
 	const auto ctrl = Platform::IsMac() ? u"meta"_q : u"ctrl"_q;
 
-	set(u"ctrl+w"_q, Command::Close);
-	set(u"ctrl+f4"_q, Command::Close);
-	set(u"ctrl+l"_q, Command::Lock);
-	set(u"ctrl+m"_q, Command::Minimize);
-	set(u"ctrl+q"_q, Command::Quit);
+	set(u"ctrl+w"_q                  , Command::Close);
+	set(u"ctrl+f4"_q                 , Command::Close);
+	set(u"ctrl+l"_q                  , Command::Lock);
+	set(u"ctrl+m"_q                  , Command::Minimize);
+	set(u"ctrl+q"_q                  , Command::Quit);
+	set(u"ctrl+shift+t"_q            , Command::ReopenClosedWindow);
+	set(u"ctrl+shift+w"_q            , Command::CloseOtherWindows);
 
-	set(u"media play"_q, Command::MediaPlay);
-	set(u"media pause"_q, Command::MediaPause);
-	set(u"toggle media play/pause"_q, Command::MediaPlayPause);
-	set(u"media stop"_q, Command::MediaStop);
-	set(u"media previous"_q, Command::MediaPrevious);
-	set(u"media next"_q, Command::MediaNext);
+	set(u"media play"_q              , Command::MediaPlay);
+	set(u"media pause"_q             , Command::MediaPause);
+	set(u"toggle media play/pause"_q , Command::MediaPlayPause);
+	set(u"media stop"_q              , Command::MediaStop);
+	set(u"media previous"_q          , Command::MediaPrevious);
+	set(u"media next"_q              , Command::MediaNext);
 
-	set(u"ctrl+f"_q, Command::Search);
-	set(u"search"_q, Command::Search);
-	set(u"find"_q, Command::Search);
+	set(u"ctrl+f"_q                  , Command::Search);
+	set(u"search"_q                  , Command::Search);
+	set(u"find"_q                    , Command::Search);
 
-	set(u"ctrl+pgdown"_q, Command::ChatNext);
-	set(u"alt+down"_q, Command::ChatNext);
-	set(u"ctrl+pgup"_q, Command::ChatPrevious);
-	set(u"alt+up"_q, Command::ChatPrevious);
+	set(u"ctrl+pgdown"_q             , Command::ChatNext);
+	set(u"alt+down"_q                , Command::ChatNext);
+	set(u"ctrl+pgup"_q               , Command::ChatPrevious);
+	set(u"alt+up"_q                  , Command::ChatPrevious);
 
-	set(u"ctrl+alt+home"_q, Command::ChatFirst);
-	set(u"ctrl+alt+end"_q, Command::ChatLast);
+	set(u"ctrl+alt+home"_q           , Command::ChatFirst);
+	set(u"ctrl+alt+end"_q            , Command::ChatLast);
 
-	set(u"f5"_q, Command::SupportReloadTemplates);
-	set(u"ctrl+delete"_q, Command::SupportToggleMuted);
-	set(u"ctrl+insert"_q, Command::SupportScrollToCurrent);
-	set(u"ctrl+shift+x"_q, Command::SupportHistoryBack);
-	set(u"ctrl+shift+c"_q, Command::SupportHistoryForward);
+	set(u"f5"_q                      , Command::SupportReloadTemplates);
+	set(u"ctrl+delete"_q             , Command::SupportToggleMuted);
+	set(u"ctrl+insert"_q             , Command::SupportScrollToCurrent);
+	set(u"ctrl+shift+x"_q            , Command::SupportHistoryBack);
+	set(u"ctrl+shift+c"_q            , Command::SupportHistoryForward);
 
-	set(u"ctrl+1"_q, Command::ChatPinned1);
-	set(u"ctrl+2"_q, Command::ChatPinned2);
-	set(u"ctrl+3"_q, Command::ChatPinned3);
-	set(u"ctrl+4"_q, Command::ChatPinned4);
-	set(u"ctrl+5"_q, Command::ChatPinned5);
-	set(u"ctrl+6"_q, Command::ChatPinned6);
-	set(u"ctrl+7"_q, Command::ChatPinned7);
-	set(u"ctrl+8"_q, Command::ChatPinned8);
+	set(u"ctrl+1"_q                  , Command::ChatPinned1);
+	set(u"ctrl+2"_q                  , Command::ChatPinned2);
+	set(u"ctrl+3"_q                  , Command::ChatPinned3);
+	set(u"ctrl+4"_q                  , Command::ChatPinned4);
+	set(u"ctrl+5"_q                  , Command::ChatPinned5);
+	set(u"ctrl+6"_q                  , Command::ChatPinned6);
+	set(u"ctrl+7"_q                  , Command::ChatPinned7);
+	set(u"ctrl+8"_q                  , Command::ChatPinned8);
 
 	auto &&folders = ranges::views::zip(
 		kShowFolder,
@@ -521,20 +613,27 @@ void Manager::fillDefaults() {
 		set(u"%1+%2"_q.arg(ctrl).arg(index), command);
 	}
 
-	set(u"%1+shift+down"_q.arg(ctrl), Command::FolderNext);
-	set(u"%1+shift+up"_q.arg(ctrl), Command::FolderPrevious);
+	set(u"%1+shift+down"_q.arg(ctrl) , Command::FolderNext);
+	set(u"%1+shift+up"_q.arg(ctrl)   , Command::FolderPrevious);
 
-	set(u"ctrl+0"_q, Command::ChatSelf);
+	set(u"ctrl+0"_q                  , Command::ChatSelf);
 
-	set(u"ctrl+9"_q, Command::ShowArchive);
-	set(u"ctrl+j"_q, Command::ShowContacts);
+	set(u"ctrl+9"_q                  , Command::ShowArchive);
+	set(u"ctrl+j"_q                  , Command::ShowContacts);
 
-	set(u"ctrl+r"_q, Command::ReadChat);
+	set(u"%1+space"_q.arg(ctrl)      , Command::ShowHighlightedMessageMenu);
+	set(u"ctrl+r"_q                  , Command::ReadChat);
 
-	set(u"ctrl+\\"_q, Command::ShowChatMenu);
-	set(u"ctrl+]"_q, Command::ShowChatPreview);
+	set(u"ctrl+\\"_q                 , Command::ShowChatMenu);
+	set(u"ctrl+]"_q                  , Command::ShowChatPreview);
 
-	set(u"ctrl+r"_q, Command::RecordVoice);
+	set(u"ctrl+r"_q                  , Command::RecordVoice);
+
+	set(u"ctrl+s"_q                  , Command::StashMessage);
+
+	set(u"ctrl+shift+k"_q            , Command::StartCall);
+	set(u"ctrl+shift+i"_q            , Command::ToggleCallMicrophone);
+	set(u"ctrl+shift+o"_q            , Command::ToggleCallCamera);
 
 	_defaults = keysCurrents();
 }
@@ -708,11 +807,8 @@ void Manager::set(
 		if (isSupportShortcut) {
 			_supportShortcuts.emplace(i->second.get());
 		}
-		pruneListened();
-		for (const auto &widget : _listened) {
-			widget->addAction(i->second.get());
-		}
 	}
+	bindAction(object);
 }
 
 void Manager::remove(const QString &keys) {
@@ -740,7 +836,9 @@ void Manager::remove(const QKeySequence &keys, Command command) {
 	const auto i = _shortcuts.find(keys);
 	if (i != end(_shortcuts)) {
 		_commandByObject.remove(i->second.get(), command);
-		if (!_commandByObject.contains(i->second.get())) {
+		if (_commandByObject.contains(i->second.get())) {
+			bindAction(i->second.get());
+		} else {
 			unregister(std::move(i->second));
 			_shortcuts.erase(i);
 		}
@@ -750,6 +848,7 @@ void Manager::remove(const QKeySequence &keys, Command command) {
 void Manager::unregister(base::unique_qptr<QAction> shortcut) {
 	if (shortcut) {
 		_commandByObject.removeAll(shortcut.get());
+		_highlightedMenuShortcuts.erase(shortcut.get());
 		_mediaShortcuts.erase(shortcut.get());
 		_supportShortcuts.erase(shortcut.get());
 	}
@@ -1016,6 +1115,17 @@ void ResetToDefaults() {
 	Data.resetToDefaults();
 }
 
+void RestoreDefaultFor(
+		QKeySequence was,
+		QKeySequence now,
+		Command command) {
+	Data.restoreDefaultFor(was, now, command);
+}
+
+bool MatchesCommand(not_null<QKeyEvent*> event, Command command) {
+	return Data.matchesCommand(event, command);
+}
+
 bool AllowWithoutModifiers(int key) {
 	const auto service = {
 		Qt::Key_Escape,
@@ -1049,12 +1159,50 @@ bool AllowWithoutModifiers(int key) {
 	return (key >= 0x80) && !ranges::contains(service, key);
 }
 
+QString ToDisplayString(const QKeySequence &sequence) {
+	static const auto names = QRegularExpression(
+		u"(?<=^|[+ ])(Up|Down|Left|Right|Space)(?=$|[+,])"_q);
+	auto result = QString();
+	const auto text = sequence.toString();
+	auto from = 0;
+	auto matches = names.globalMatch(text);
+	while (matches.hasNext()) {
+		const auto match = matches.next();
+		const auto name = match.capturedView(1);
+		result += QStringView(text).mid(from, match.capturedStart() - from);
+		result += (name == u"Up"_q)
+			? QString(QChar(0x2191))
+			: (name == u"Down"_q)
+			? QString(QChar(0x2193))
+			: (name == u"Left"_q)
+			? QString(QChar(0x2190))
+			: (name == u"Right"_q)
+			? QString(QChar(0x2192))
+			: tr::lng_keys_legend_space(tr::now);
+		from = match.capturedEnd();
+	}
+	result += QStringView(text).mid(from);
+	if (!Platform::IsMac()) {
+		return result;
+	}
+	// Qt swaps modifiers on mac: Cmd arrives as "Ctrl+", Control as "Meta+".
+	return result
+		.replace(u"Ctrl+"_q, QString(QChar(0x2318)))
+		.replace(u"Meta+"_q, QString(QChar(0x2303)))
+		.replace(u"Alt+"_q, QString(QChar(0x2325)))
+		.replace(u"Shift+"_q, QString(QChar(0x21E7)));
+}
+
 void Finish() {
 	Data.clear();
 }
 
+void SetHighlightedMenuShortcut(not_null<QWidget*> widget, bool enabled) {
+	Data.listen(widget, Qt::WindowShortcut, enabled);
+}
+
 void Listen(not_null<QWidget*> widget) {
-	Data.listen(widget);
+	Data.listen(widget, Qt::ApplicationShortcut, true);
 }
 
 } // namespace Shortcuts

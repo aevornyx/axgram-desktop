@@ -9,14 +9,15 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 
 #include "base/algorithm.h"
 #include "core/file_utilities.h"
-#include "ui/chat/attach/attach_bot_webview.h"
 #include "lang/lang_keys.h"
-#include "ui/cached_round_corners.h"
+#include "ui/chat/attach/attach_bot_webview.h"
 #include "ui/style/style_core_direction.h"
 #include "ui/text/text_utilities.h"
 #include "ui/widgets/buttons.h"
 #include "ui/widgets/labels.h"
 #include "ui/wrap/padding_wrap.h"
+#include "ui/cached_round_corners.h"
+#include "ui/webview_helpers.h"
 #include "webview/webview_data_stream_memory.h"
 #include "webview/webview_embed.h"
 #include "webview/webview_interface.h"
@@ -537,6 +538,7 @@ void EmbedOverlay::ensureWebview() {
 		showWebviewError();
 		return;
 	}
+	Ui::MarkWebview(widget);
 	widget->hide();
 	QObject::connect(widget, &QObject::destroyed, this, [=] {
 		if (_webviewGeneration != generation
@@ -569,7 +571,7 @@ void EmbedOverlay::ensureWebview() {
 		return handleDataRequest(std::move(request));
 	});
 	raw->init(EmbedInitScript());
-	raw->setNavigationStartHandler([=](const QString &uri, bool newWindow) {
+	raw->setNavigationPolicyHandler([=](const QString &uri, bool newWindow) {
 		if (uri == u"about:blank"_q) {
 			return true;
 		}
